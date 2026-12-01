@@ -62,16 +62,30 @@ export function renderHtml({ cspSource, nonce, cssUri, jsUri, state, title }) {
     </div>
 
     <div class="proto" id="proto" aria-label="${escapeHtml(tr('panel.prototypeAria'))}" data-i18n-aria-label="panel.prototypeAria"></div>
+    <div class="proto-note" id="proto-note" hidden data-i18n="panel.readonlyNote">${escapeHtml(tr('panel.readonlyNote'))}</div>
 
-    <div class="hint">
+    <section class="tree" id="structure" hidden aria-labelledby="structure-head">
+      <div class="tree-bar">
+        <button type="button" class="tree-toggle" id="structure-head" aria-expanded="false" aria-controls="structure-body" aria-label="${escapeHtml(tr('tree.toggleAria'))}" data-i18n-aria-label="tree.toggleAria" aria-keyshortcuts="Enter Space">
+          <span class="chev" aria-hidden="true">▾</span>
+          <span class="tree-title" data-i18n="tree.title">${escapeHtml(tr('tree.title'))}</span>
+          <span class="tree-count" id="structure-count"></span>
+        </button>
+        <button type="button" class="icon-btn tree-all" id="structure-all" title="${escapeHtml(tr('tree.expandAllAria'))}" aria-label="${escapeHtml(tr('tree.expandAllAria'))}" data-i18n-title="tree.expandAllAria" data-i18n-aria-label="tree.expandAllAria">⇕</button>
+      </div>
+      <div class="tree-body" id="structure-body" role="tree" aria-label="${escapeHtml(tr('tree.aria'))}" data-i18n-aria-label="tree.aria"></div>
+    </section>
+
+    <div class="hint" id="hints">
       <span><kbd data-i18n="panel.kbd.click">${escapeHtml(tr('panel.kbd.click'))}</kbd> <span data-i18n="panel.hint.editBox">${escapeHtml(tr('panel.hint.editBox'))}</span></span>
       <span><kbd data-i18n="panel.kbd.hold">${escapeHtml(tr('panel.kbd.hold'))}</kbd> <span data-i18n="panel.hint.dragGroup">${escapeHtml(tr('panel.hint.dragGroup'))}</span></span>
       <span><kbd data-i18n="panel.kbd.alt">${escapeHtml(tr('panel.kbd.alt'))}</kbd>+<kbd>←</kbd>/<kbd>→</kbd> <span data-i18n="panel.hint.moveGroup">${escapeHtml(tr('panel.hint.moveGroup'))}</span></span>
       <span><kbd data-i18n="panel.kbd.esc">${escapeHtml(tr('panel.kbd.esc'))}</kbd> <span data-i18n="panel.hint.cancel">${escapeHtml(tr('panel.hint.cancel'))}</span></span>
       <span><kbd data-i18n="panel.kbd.apply">${escapeHtml(tr('panel.kbd.apply'))}</kbd> <span data-i18n="panel.hint.apply">${escapeHtml(tr('panel.hint.apply'))}</span></span>
+      <span id="hint-structure" hidden><kbd>Ctrl+Shift+R</kbd> <kbd>Ctrl+Shift+L</kbd> <span data-i18n="panel.hint.structure">${escapeHtml(tr('panel.hint.structure'))}</span></span>
     </div>
 
-    <div class="legend">
+    <div class="legend" id="legend">
       <span class="legend-item"><span class="chip chip-type" data-i18n="panel.legend.type">${escapeHtml(tr('panel.legend.type'))}</span> <span data-i18n="panel.legend.typeHint">${escapeHtml(tr('panel.legend.typeHint'))}</span></span>
       <span class="legend-item"><span class="chip chip-name" data-i18n="panel.legend.name">${escapeHtml(tr('panel.legend.name'))}</span> <span data-i18n="panel.legend.nameHint">${escapeHtml(tr('panel.legend.nameHint'))}</span></span>
       <span class="legend-item"><span class="group"><span class="chip chip-type">int</span><span class="chip chip-name">a</span></span> <span data-i18n="panel.legend.dragHint">${escapeHtml(tr('panel.legend.dragHint'))}</span></span>

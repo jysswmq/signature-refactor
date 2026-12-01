@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -44,8 +44,16 @@ function openOn(text, needle, { languageId = 'cpp', fileName = '/ws/demo.cpp' } 
   return { document, host };
 }
 
-async function runCommand() {
-  await host.commands.get('signatureRefactor.open')();
+async function runCommand(command = 'signatureRefactor.open') {
+  await host.commands.get(command)();
+}
+
+function bootState(fake) {
+  const match = fake.panel.webview.html.match(
+    /<script[^>]*id="bootstrap"[^>]*>([\s\S]*?)<\/script>/,
+  );
+  assert.ok(match, 'bootstrap state found');
+  return JSON.parse(match[1]);
 }
 
 function lastValidation() {
@@ -265,8 +273,15 @@ test('configuration changes update the open panel live', async () => {
 
   fake.posted = [];
   fireConfigurationChange(
-    { language: 'en', fontSize: 18, accentColor: '#ff0000', colorTheme: 'light' },
-    ['language', 'fontSize', 'accentColor', 'colorTheme'],
+    {
+      language: 'en',
+      fontSize: 18,
+      accentColor: '#ff0000',
+      colorTheme: 'light',
+      showHierarchy: false,
+      expandHierarchy: true,
+    },
+    ['language', 'fontSize', 'accentColor', 'colorTheme', 'showHierarchy', 'expandHierarchy'],
   );
 
   assert.equal(fake.panel.title, 'Refactor combine()', 'panel title follows the locale');
@@ -277,6 +292,8 @@ test('configuration changes update the open panel live', async () => {
   assert.equal(settings.payload.fontSize, 18);
   assert.equal(settings.payload.accentColor, '#ff0000');
   assert.equal(settings.payload.colorTheme, 'light');
+  assert.equal(settings.payload.showHierarchy, false);
+  assert.equal(settings.payload.expandHierarchy, true);
   assert.ok(
     (fake.infoMessages || []).some((message) => /language/i.test(message)),
     'reload hint for manifest strings',
@@ -353,4 +370,89 @@ test('re-analyses after the document changed, and refuses when the function is g
   assert.ok(validation, 're-analysed and validated');
   assert.deepEqual(validation.payload.errors, []);
   assert.equal(validation.payload.stats.reorderedCalls, 2);
+});
+
+test('showStructure boots the hierarchy focused and read-only for nested returns', async () => {
+  const sample = readFileSync(new URL('../samples/question.c', import.meta.url), 'utf8');
+  const { host: fake } = openOn(sample, 'int (*Function_shift', {
+    languageId: 'c',
+    fileName: '/ws/question.c',
+  });
+  await runCommand('signatureRefactor.showStructure');
+
+  const state = bootState(fake);
+  assert.equal(state.name, 'Function_shift');
+  assert.equal(state.returnType, 'int (*)(int, int)');
+  assert.equal(state.structureOnly, true);
+  assert.equal(state.structureOpen, true, 'showStructure forces the section open');
+  assert.equal(state.structureForced, true);
+  assert.equal(
+    state.structuredSignature,
+    'int (*Function_shift(int (*srcF)(int,int), int shift))(int,int)',
+  );
+  assert.equal(state.structure.nestedCount, 2);
+  assert.equal(state.structure.root.name, 'Function_shift');
+  assert.equal(state.structure.root.children[0].kind, 'return');
+  assert.equal(state.structure.root.children[0].shape, 'fn-pointer');
+  assert.equal(state.structure.root.children[1].children[0].name, 'srcF');
+  assert.ok(state.warnings.some((warning) => warning.key === 'host.warn.structureOnly'));
+  assert.equal(state.ui.showHierarchy, true);
+  assert.equal(state.ui.expandHierarchy, false);
+});
+
+test('structure-only panels refuse to edit and stay open', async () => {
+  const sample = readFileSync(new URL('../samples/question.c', import.meta.url), 'utf8');
+  const { host: fake } = openOn(sample, 'int (*Function_shift', {
+    languageId: 'c',
+    fileName: '/ws/question.c',
+  });
+  await runCommand('signatureRefactor.open');
+  // The previous test left a panel open; opening this one disposes that old
+  // instance, so clear the flag before checking that *this* panel stays open.
+  fake.disposed = undefined;
+
+  await fake.messageHandler({
+    type: 'apply',
+    edited: {
+      name: 'Function_shift',
+      returnType: 'int (*)(int, int)',
+      params: [
+        { id: 0, name: 'srcF', type: 'int (*)(int, int)' },
+        { id: 1, name: 'shift', type: 'int' },
+      ],
+    },
+  });
+
+  assert.equal(fake.disposed, undefined, 'the panel is not closed by a refused edit');
+  assert.ok(
+    (fake.errorMessages || []).some((message) => /只读/.test(message)),
+    'a readable read-only message is shown',
+  );
+  assert.equal((fake.statusBarMessages || []).length, 0, 'nothing was applied');
+});
+
+test('showStructure warns when there is no nested structure to show', async () => {
+  const { host: fake } = openOn(CPP_SOURCE, 'int combine');
+  await runCommand('signatureRefactor.showStructure');
+
+  const state = bootState(fake);
+  assert.equal(state.structure, null);
+  assert.equal(state.structureForced, true);
+  assert.ok(state.warnings.some((warning) => warning.key === 'host.warn.noStructure'));
+});
+
+test('showHierarchy=false hides the section but expandHierarchy still opens it', async () => {
+  const { host: fake } = openOn(
+    'void (*signal(int signo, void (*handler)(int)))(int);\n',
+    'signal',
+    { languageId: 'c', fileName: '/ws/signal.c' },
+  );
+  fake.config = { showHierarchy: false, expandHierarchy: true };
+  await runCommand();
+
+  const state = bootState(fake);
+  assert.equal(state.structureEnabled, false);
+  assert.equal(state.structureOpen, true);
+  assert.equal(state.structureForced, false);
+  assert.equal(state.structure.nestedCount, 2);
 });

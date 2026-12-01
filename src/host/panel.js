@@ -6,6 +6,7 @@
 import * as vscode from 'vscode';
 import { analyzeText, computePlan, initialPreviews, relocateDeclaration, toEdited } from './session.js';
 import { previewSignature } from '../core/plan.js';
+import { buildHierarchy } from '../core/hierarchy.js';
 import { renderHtml } from '../webview/html.js';
 import { readConfig } from './config.js';
 import { getStrings, resolveLocale, setLocale, translate } from '../i18n.js';
@@ -41,6 +42,8 @@ function uiPayload(locale, settings) {
     groupBorderColor: settings.groupBorderColor,
     longPressMs: settings.longPressMs,
     maxImpactItems: settings.maxImpactItems,
+    showHierarchy: settings.showHierarchy,
+    expandHierarchy: settings.expandHierarchy,
   };
 }
 
@@ -58,7 +61,7 @@ function relativeName(document) {
 }
 
 /** Turn an analysis into the JSON payload the webview boots with. */
-function buildBootState(document, analysis, settings, locale) {
+function buildBootState(document, analysis, settings, locale, options = {}) {
   const { model, info } = analysis;
   const identityEdit = {
     name: model.name,
@@ -76,6 +79,14 @@ function buildBootState(document, analysis, settings, locale) {
   }
   if (analysis.fromCallSite) {
     warnings.push({ key: 'host.warn.fromCallSite' });
+  }
+  if (model.structureOnly) {
+    warnings.push({ key: 'host.warn.structureOnly' });
+  }
+
+  const structure = buildHierarchy(model);
+  if (options.focusStructure && !structure.available) {
+    warnings.push({ key: 'host.warn.noStructure' });
   }
 
   return {
@@ -100,6 +111,12 @@ function buildBootState(document, analysis, settings, locale) {
     maxImpactItems: settings.maxImpactItems,
     fileLine: `${file}:${line}`,
     subtitle: `${file}:${line} · ${signature}`,
+    structure: structure.available ? structure : null,
+    structureEnabled: settings.showHierarchy,
+    structureOpen: Boolean(options.focusStructure) || settings.expandHierarchy || Boolean(model.structureOnly),
+    structureForced: Boolean(options.focusStructure),
+    structureOnly: Boolean(model.structureOnly),
+    structuredSignature: model.signatureText || '',
     previews: initialPreviews(analysis, settings.maxImpactItems).slice(0, settings.maxImpactItems),
     warnings,
     ui: uiPayload(locale, settings),
@@ -108,8 +125,9 @@ function buildBootState(document, analysis, settings, locale) {
 
 /**
  * @param {vscode.ExtensionContext} context
+ * @param {{focusStructure?: boolean}} [options]
  */
-export async function openRefactorPanel(context) {
+export async function openRefactorPanel(context, options = {}) {
   const settings = readConfig();
   const locale = resolveLocale(settings.language, appLanguage());
   setLocale(locale);
@@ -164,7 +182,7 @@ export async function openRefactorPanel(context) {
     nonce: makeNonce(),
     cssUri: panel.webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'panel.css')).toString(),
     jsUri: panel.webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'panel.js')).toString(),
-    state: buildBootState(document, analysis, settings, locale),
+    state: buildBootState(document, analysis, settings, locale, options),
     title: panelTitle,
   });
 
@@ -190,6 +208,7 @@ export async function openRefactorPanel(context) {
       if (!next.ok) return false;
       if (next.model.name !== this.analysis.model.name) return false;
       if (next.model.params.length !== this.analysis.model.params.length) return false;
+      if (Boolean(next.model.structureOnly) !== Boolean(this.analysis.model.structureOnly)) return false;
       this.analysis = next;
       this.version = document.version;
       return true;
@@ -238,6 +257,11 @@ export async function openRefactorPanel(context) {
     if (!session.refresh()) {
       postBusy(false);
       vscode.window.showWarningMessage(tr('host.warn.relocateFailed'));
+      return;
+    }
+    if (session.analysis.model.structureOnly) {
+      postBusy(false);
+      vscode.window.showErrorMessage(tr('core.plan.structuredReadOnly'));
       return;
     }
     const edited = toEdited(session.analysis.model, editedPayload);

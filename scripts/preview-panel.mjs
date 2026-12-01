@@ -11,6 +11,8 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { renderHtml } from '../src/webview/html.js';
 import { getStrings } from '../src/i18n.js';
+import { analyzeAt } from '../src/core/signature.js';
+import { buildHierarchy } from '../src/core/hierarchy.js';
 
 const root = resolve(import.meta.dirname, '..');
 const outDir = resolve(root, '.preview');
@@ -111,6 +113,51 @@ const cppState = {
   ],
 };
 
+const nestedSource = 'int (*Function_shift(int (*srcF)(int,int), int shift))(int,int);\n';
+const nestedAnalysis = analyzeAt(nestedSource, nestedSource.indexOf('Function_shift'), 'c');
+const nestedDecl = nestedAnalysis.declarations[0];
+const nestedStructure = buildHierarchy(nestedDecl);
+
+const nestedState = {
+  langLabel: 'C',
+  style: 'cpp',
+  returnTypePosition: 'before',
+  syntax: 'function',
+  canEditName: true,
+  hasReturnType: true,
+  name: nestedDecl.name,
+  returnType: nestedDecl.returnType.text,
+  params: nestedDecl.params.map((param) => ({
+    id: param.index,
+    name: param.name,
+    type: param.type,
+    mode: param.mode,
+    variadic: param.variadic,
+    optional: param.optional,
+  })),
+  stats: null,
+  longPressMs: 200,
+  maxImpactItems: 20,
+  fileLine: 'samples/question.c:35',
+  subtitle: 'samples/question.c:35 · int (*Function_shift(int (*srcF)(int, int), int shift))(int, int)',
+  previews: [
+    {
+      line: 65,
+      status: 'unchanged',
+      before: 'int (*shifted)(int, int) = Function_shift(srcF, 3);',
+      after: '',
+      detail: '',
+    },
+  ],
+  warnings: [{ key: 'host.warn.structureOnly' }],
+  structure: nestedStructure,
+  structureEnabled: true,
+  structureOpen: true,
+  structureForced: true,
+  structureOnly: true,
+  structuredSignature: nestedDecl.signatureText,
+};
+
 const tsState = {
   langLabel: 'TypeScript',
   style: 'ts',
@@ -178,6 +225,13 @@ const scenes = [
   {
     name: 'cpp-light',
     state: cppState,
+    theme: LIGHT,
+    actions: "document.body.classList.add('vscode-light');",
+  },
+  { name: 'structure-dark', state: nestedState, theme: DARK, actions: '' },
+  {
+    name: 'structure-light',
+    state: nestedState,
     theme: LIGHT,
     actions: "document.body.classList.add('vscode-light');",
   },

@@ -19,18 +19,19 @@ C/C++ 与 TypeScript/JavaScript 一等支持；Java、C#、Rust、Go 等语言�
 - **拖动排序**：长按参数组 0.2 秒后拖动，或用 `Alt` + `←/→` 键盘移动。
 - **调用处自动重排**：`combine(1, 2)` → `subtract(2, 1)`，嵌套调用由内向外正确改写。
 - **只改能确定等价的地方**：实参个数对不上、可变参数位置不明确的调用会**保持原样**并在预览里说明原因。
+- **函数层级结构**：返回函数指针、参数是函数指针或函数指针数组时，额外展示可折叠的层级树；无法安全编辑的嵌套声明以只读结构视图打开。
 - **主题与配置**：跟随 VS Code 明暗主题，可单独配置字号、字体、语言、强调色；保存即生效。
 - **键盘可用、窄栏可用**：可见焦点环、`Esc` 统一取消、320px 起无横向滚动。
 
 ## 界面
 
-深色主题：
+深色主题（函数返回函数指针时的只读层级视图）：
 
-![深色主题下的函数原型卡片](https://raw.githubusercontent.com/jysswmq/signature-refactor/main/docs/screenshot-dark.png)
+![深色主题下的函数层级结构](https://raw.githubusercontent.com/jysswmq/signature-refactor/main/docs/screenshot-dark.png)
 
 浅色主题：
 
-![浅色主题下的函数原型卡片](https://raw.githubusercontent.com/jysswmq/signature-refactor/main/docs/screenshot-light.png)
+![浅色主题下的函数层级结构](https://raw.githubusercontent.com/jysswmq/signature-refactor/main/docs/screenshot-light.png)
 
 拖动排序时，蓝色竖线表示插入位置：
 
@@ -45,6 +46,9 @@ C/C++ 与 TypeScript/JavaScript 一等支持；Java、C#、Rust、Go 等语言�
 
 也可以从命令面板执行 `Signature Refactor: 重构函数原型（重命名 / 重排参数）…`，或在编辑器右键菜单中选择。
 
+只想查看嵌套声明时，把光标放在函数名上，连按 `Ctrl+Shift+R`、`Ctrl+Shift+L`（或执行
+`Signature Refactor: 查看函数层级结构…`），小窗会直接展开「函数层级结构」区域。
+
 ## 小窗里的操作
 
 | 操作 | 效果 |
@@ -56,6 +60,11 @@ C/C++ 与 TypeScript/JavaScript 一等支持；Java、C#、Rust、Go 等语言�
 | 拖动组左侧的 `⋮` 手柄 | 立即进入拖动，不用等长按 |
 | `Alt` + `←` / `→` | 键盘移动当前聚焦的参数组 |
 | 点击「受影响的调用处」标题 / 聚焦后 `Enter` 或空格 | 展开或折叠预览列表 |
+| 点击「函数层级结构」标题 / 聚焦后 `Enter` 或空格 | 展开或折叠整棵层级树 |
+| 层级树内 `↑` / `↓` / `Home` / `End` | 在可见节点间移动焦点 |
+| 层级树内 `←` / `→` | 折叠当前节点 / 展开当前节点或进入第一个子节点 |
+| 层级树内 `Enter` / 空格 | 展开或折叠当前节点 |
+| 点击层级树右上角的展开/折叠图标 | 一次展开或收起所有节点 |
 | `Esc`（不在编辑状态时） | 取消，什么都不改 |
 | `Ctrl/Cmd` + `Enter` | 应用修改 |
 | 单击「应用修改」 | 应用修改并关闭小窗 |
@@ -68,6 +77,40 @@ C/C++ 与 TypeScript/JavaScript 一等支持；Java、C#、Rust、Go 等语言�
 - **校验结果**：非法标识符、重复参数名、参数名与函数名相同、类型文本括号不配对等；出错时「应用修改」禁用。
 - **受影响的调用处**：逐条列出 `L行号  改前 → 改后`；无法安全改写的调用会标注原因并保持原样。
 - **加载状态**：应用期间按钮禁用并显示行内 spinner，同时用状态栏提示进度，不会弹出打扰式通知。
+
+## 函数层级结构（函数指针 / 嵌套声明符）
+
+C 的复杂声明按「右左法则」读。`samples/question.c` 里的
+
+```c
+int (*Function_shift(int (*srcF)(int,int), int shift))(int,int);
+```
+
+表示 `Function_shift` 是函数，参数 `srcF` 是指向 `int (int, int)` 的函数指针，
+返回类型也是指向 `int (int, int)` 的函数指针。小窗会在原型下方把这层关系画出来：
+
+```text
+Function_shift
+├─ 返回类型：指向函数的指针 int (*)(int, int)
+│  ├─ 参数 1：int
+│  └─ 参数 2：int
+└─ 参数
+   ├─ srcF：指向函数的指针 int (*)(int, int)
+   │  ├─ 参数 1：int
+   │  └─ 参数 2：int
+   └─ shift：int
+```
+
+层级树直接来自声明符语法树，不是针对示例写的规则；`void (*signal(int, void (*)(int)))(int);`、
+函数指针形参（具名/匿名）、函数指针数组 `int (*handlers[3])(int)`、
+返回「函数指针数组」的 `int (*(*factory(void))[4])(int)` 都会展开对应的子节点。
+
+- **只读结构视图**：当返回类型在 `*name(...)` 之外还有函数或数组后缀时（`Function_shift`、`signal`、`factory`），
+  改写返回值需要重写整个声明符；为了避免生成错误代码，小窗显示完整原型并说明原因，「应用修改」禁用，
+  请直接在编辑器里修改。普通函数即便带函数指针形参仍然可以重命名、重排参数，只是嵌套类型本身不能在这里重打。
+- **无障碍**：每个节点是一个 `treeitem`，带 `aria-level` / `aria-expanded`；树支持方向键、`Home` / `End`、
+  `Enter` / 空格与 roving tabindex，展开按钮是带 `aria-label` 的真实 `<button>`。
+- **配置热更新**：改语言、字体、字号、配色后已展开的树原地刷新，不丢展开状态。
 
 ## 应用修改时到底改了什么
 
@@ -91,15 +134,37 @@ C/C++ 与 TypeScript/JavaScript 一等支持；Java、C#、Rust、Go 等语言�
 
 | 语言 | 说明 |
 | --- | --- |
-| C / C++ / CUDA / Objective-C(++) | 完整支持：`Class::method`、构造函数初始化列表、`const`/`noexcept`/`override` 等后缀、模板、默认参数、函数指针形参、C 风格 `...` |
+| C / C++ / CUDA / Objective-C(++) | 主要支持：`Class::method`、构造函数初始化列表、`const`/`noexcept`/`override` 等后缀、模板、默认参数、函数指针形参与返回值、函数指针数组、C 风格 `...`；复杂声明细节见下 |
 | TypeScript / JavaScript / TSX / JSX | 完整支持：`function`、类方法、箭头函数（含单参数无括号）、返回类型注解、可选参数、剩余参数、泛型、解构参数（可整体拖动，不单独改名） |
 | 其它语言 | 用 C++ 风格 + 冒号类型回退解析；函数名/参数改名与调用处重排通常可用，语言特有语法可能解析失败并给出提示 |
+
+### C/C++ 复杂声明
+
+已覆盖（有单测与 `samples/question.c` 回归）：
+
+- 返回函数指针：`int (*Function_shift(int (*srcF)(int,int), int shift))(int,int);`
+- 经典 `signal` 及其匿名函数指针形参：`void (*signal(int, void (*)(int)))(int);`
+- 具名/匿名函数指针形参、函数指针数组形参：`int (*handlers[3])(const char *, int)`
+- 返回「函数指针数组」：`int (*(*factory(void))[4])(int);`
+- 括号声明符：`int (*p)[3]`、`int *f(int)`、`int (*f())(int)`
+- 多层嵌套会递归展开为层级树（最多 12 层 / 240 个节点，超出部分截断）。
+
+没有完整建模、会降级而不是乱改的情况：
+
+- 成员指针 `T C::*`、`decltype(...)` / `typeof(...)` 类型、带括号的属性 `__attribute__((...))`；
+- K&R 风格参数声明、`[]` 里含标识符的变长数组、宏展开后的声明文本；
+- 位域只作为参数/成员文本的一部分保留，不提供结构化的位宽编辑；
+- 单个参数类型无法结构化时，该参数仍按原文显示，只是不生成层级分支；
+- 整个声明符无法安全定位时不打开面板，直接给出可读原因；任何输入都不会让扩展崩溃或生成猜测性的编辑。
 
 ## 已知限制
 
 - **作用域是当前文件**（有意为之：快、可控）。跨文件重命名请使用语言服务器自带的 Rename。
 - 调用处按「函数名 + 实参个数」匹配；同名重载或另一个类的同名方法可能被一起改写，应用前请核对预览列表。
 - 文本级实现不会改注释和字符串里的文字，也无法区分 `Other::name(...)` 这类同名但不同类的成员函数。
+- 返回函数指针/函数指针数组、或带 `(*name(...))` 嵌套声明符的函数以**只读结构视图**打开，不能在小窗内改名、改返回类型或重排参数；请在编辑器中修改。
+- 嵌套的函数指针类型（如形参 `int (*cb)(int)`）会完整展示；但不支持在小窗里把该形参直接改成另一种嵌套类型。
+- 层级树最多展开 12 层 / 240 个节点，超出部分截断；类型别名不会展开到定义处。
 - VS Code 扩展无法创建真正的操作系统浮窗；小窗是一个编辑器标签页，`Esc` 关闭。
 - 全局字体、界面语言与整体主题由 VS Code 控制，扩展不能修改，详见下方「边界」。
 
@@ -115,6 +180,8 @@ C/C++ 与 TypeScript/JavaScript 一等支持；Java、C#、Rust、Go 等语言�
 | `signatureRefactor.longPressMs` | `200` | 长按多少毫秒后进入拖动状态（120–2000） |
 | `signatureRefactor.maxImpactItems` | `20` | 最多列出多少条调用处预览（`0` = 全部） |
 | `signatureRefactor.applyRecursivelyToCalls` | `true` | 关闭后只改函数声明本身，不动调用处 |
+| `signatureRefactor.showHierarchy` | `true` | 为返回函数指针、函数指针形参等声明显示「函数层级结构」区域；关闭后普通面板不显示，但仍可用「查看函数层级结构」命令打开 |
+| `signatureRefactor.expandHierarchy` | `false` | 打开面板时默认完全展开层级树；「查看函数层级结构」命令始终展开 |
 
 ### 字体
 
@@ -186,8 +253,8 @@ code --install-extension jysswmq.signature-refactor
 
 ```bash
 npm install
-npm run vsix          # 生成 signature-refactor-0.3.0.vsix
-code --install-extension signature-refactor-0.3.0.vsix
+npm run vsix          # 生成 signature-refactor-0.4.0.vsix
+code --install-extension signature-refactor-0.4.0.vsix
 ```
 
 也可以在 VS Code 里 `Ctrl+Shift+P` → `Extensions: Install from VSIX…` 选择该文件。
@@ -209,8 +276,8 @@ npm run build         # esbuild → dist/extension.js
 ## 开发
 
 ```bash
-npm test              # 59 个 node:test 用例：解析器、调用点扫描、编辑计划、i18n、宿主端到端
-npm run test:ui       # 41 项无头浏览器检查：26 项交互 + 320/400/640px 响应式布局（需要 Edge/Chrome）
+npm test              # 69 个 node:test 用例：解析器、嵌套声明符、层级树、编辑计划、i18n、宿主端到端
+npm run test:ui       # 71 项无头浏览器检查：47 项交互 + 24 项 320/400/640px 响应式布局（需要 Edge/Chrome）
 npm run watch         # esbuild watch
 npm run preview       # 生成 .preview/panel-*.html，可用浏览器查看小窗 UI
 ```
@@ -226,7 +293,9 @@ src/
     lex.js             注释/字符串/预处理/模板字符串屏蔽层
     text.js            偏移工具、括号匹配、顶层逗号切分
     lang.js            语言表、标识符与类型文本校验
-    signature.js       函数原型解析（C++ 风格 / TS 风格）
+    ctype.js           C/C++ 声明符递归下降解析（类型节点 + 原文偏移）
+    signature.js       函数原型解析（C++ 风格 / TS 风格、嵌套声明符、只读降级）
+    hierarchy.js       由类型节点构建可序列化的函数层级树
     callsites.js       调用点扫描 + 嵌套关系
     plan.js            编辑计划：重命名 + 重排 → 互不重叠的编辑集
   host/
@@ -247,7 +316,7 @@ test/
 scripts/
   build.mjs            esbuild 打包
   package.mjs          手写 zip 生成 .vsix（离线可用，不需要 vsce）
-  preview-panel.mjs    渲染 UI 预览页（多种场景 + 明暗主题）
+  preview-panel.mjs    渲染 UI 预览页（多种场景 + 明暗主题 + 层级视图）
   test-webview.mjs     无头浏览器里的 UI 交互测试
   test-responsive.mjs  320/400/640px 布局与溢出检查
   make-icon.py         用 Pillow 生成 256px 图标
@@ -277,7 +346,7 @@ package.nls.zh-cn.json 同上（简体中文）
 
 1. 在 [Marketplace 发布者管理页](https://marketplace.visualstudio.com/manage) 创建发布者（ID 需与 `package.json` 的 `publisher` 一致）。
 2. 在该发布者的 **Trusted Publishing** 页面创建策略：Repository owner = `jysswmq`，Repository = `signature-refactor`，Workflow = `publish.yml`。
-3. 推送 tag，例如 `git tag v0.3.0 && git push origin v0.3.0`。
+3. 推送 tag，例如 `git tag v0.4.0 && git push origin v0.4.0`。
 4. `.github/workflows/publish.yml` 会运行 `npm ci` / `npm test` / `npm run build`，生成 `.vsix` 附加到 GitHub Release，然后执行 `vsce publish --oidc` 发布到 Marketplace。
 
 注意：Azure DevOps 的全局 PAT 已于 **2026-12-01** 退役，官方建议使用上面的 Trusted Publishing。

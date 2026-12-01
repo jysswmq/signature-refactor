@@ -18,6 +18,7 @@
 
 import { validateTypeText, isValidIdentifier } from './lang.js';
 import { KIND } from './lex.js';
+import { spellType } from './ctype.js';
 import { t as m } from '../i18n.js';
 import { assertDisjoint, lineStarts, lineTextAt, splitTopLevel, trimRange } from './text.js';
 
@@ -245,6 +246,26 @@ export function buildPlan(input) {
     return { ok: false, errors, warnings, edits: [], previews: [], stats: emptyStats() };
   }
 
+  // A declaration whose return type is a function pointer cannot be rendered
+  // from flat text fields; the panel shows it in read-only structure mode.
+  if (model.structureOnly) {
+    const requestedChange =
+      edited.name !== model.name ||
+      edited.returnType.trim() !== model.returnType.text.trim() ||
+      !IDENTITY(permutation) ||
+      edited.params.some((param) => {
+        const original = originalParams[param.id];
+        return (
+          param.name.trim() !== original.name.trim() ||
+          param.type.trim() !== original.type.trim()
+        );
+      });
+    if (requestedChange) {
+      errors.push({ message: m('core.plan.structuredReadOnly') });
+      return { ok: false, errors, warnings, edits: [], previews: [], stats: emptyStats() };
+    }
+  }
+
   /** final names, used for duplicate detection */
   const finalNames = new Map();
   for (const param of edited.params) {
@@ -268,7 +289,11 @@ export function buildPlan(input) {
     }
     finalNames.set(name, true);
 
-    if (type !== original.type.trim()) {
+    if (type !== original.type.trim() && original.typeSynthetic) {
+      errors.push({
+        message: m('core.plan.nestedTypeEdit', { param: original.name || original.index + 1 }),
+      });
+    } else if (type !== original.type.trim()) {
       if (type === '' && original.type.trim() !== '') {
         errors.push({
           message: m('core.plan.paramTypeEmpty', { param: original.name || original.index + 1 }),
@@ -525,20 +550,43 @@ function emptyStats() {
 
 /** Human readable one-line signature, used in the panel subtitle and toasts. */
 export function previewSignature(model, edited) {
+  if (model.style === 'ts') {
+    const params = edited.params.map((param) => {
+      const name = param.name.trim();
+      const type = param.type.trim();
+      return type ? `${name}: ${type}` : name;
+    });
+    const returnType = edited.returnType.trim();
+    return `${edited.name}(${params.join(', ')})${returnType ? `: ${returnType}` : ''}`;
+  }
+
+  if (model.structured) {
+    // Spell the whole declaration from types so nested declarators such as
+    // `int (*f(int (*cb)(int)))(int)` stay grammatical.
+    const returnsNode =
+      model.structured.returns && model.structured.returns.kind !== 'base'
+        ? model.structured.returns
+        : { kind: 'base', text: edited.returnType.trim() };
+    const params = edited.params.map((param) => {
+      const original = model.params[param.id];
+      const name = param.name.trim();
+      const type = param.type.trim();
+      if (original && original.typeSynthetic && original.typeNode) {
+        return { name, typeNode: original.typeNode, variadic: original.variadic };
+      }
+      return { name, typeNode: { kind: 'base', text: type }, variadic: original?.variadic };
+    });
+    return spellType({ kind: 'function', returns: returnsNode, params }, edited.name.trim());
+  }
+
   const params = edited.params.map((param) => {
     const original = model.params[param.id];
     const name = param.name.trim();
     const type = param.type.trim();
-    if (model.style === 'ts') return type ? `${name}: ${type}` : name;
     if (!name && !type) return original.text;
     if (!name) return type;
     return `${type} ${name}`.trim();
   });
-  const args = params.join(', ');
-  if (model.style === 'ts') {
-    const returnType = edited.returnType.trim();
-    return `${edited.name}(${args})${returnType ? `: ${returnType}` : ''}`;
-  }
   const returnType = edited.returnType.trim();
-  return `${returnType ? `${returnType} ` : ''}${edited.name}(${args})`;
+  return `${returnType ? `${returnType} ` : ''}${edited.name}(${params.join(', ')})`;
 }

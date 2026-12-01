@@ -51,6 +51,8 @@ function pickEnum(value, allowed, fallback) {
  * @property {string} colorTheme      auto | light | dark | highContrast
  * @property {string} accentColor     empty = theme colour
  * @property {string} groupBorderColor empty = theme colour
+ * @property {boolean} showHierarchy  show the multi-level structure section
+ * @property {boolean} expandHierarchy start with every structure node expanded
  */
 
 /**
@@ -70,5 +72,7 @@ export function readConfig() {
     colorTheme: pickEnum(settings.get('colorTheme', 'auto'), COLOR_THEMES, 'auto'),
     accentColor: cleanColor(settings.get('accentColor', '')),
     groupBorderColor: cleanColor(settings.get('groupBorderColor', '')),
+    showHierarchy: settings.get('showHierarchy', true) !== false,
+    expandHierarchy: settings.get('expandHierarchy', false) === true,
   };
 }

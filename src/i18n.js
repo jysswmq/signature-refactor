@@ -46,6 +46,10 @@ const STRINGS = {
       'This file has multiple declarations with the same name (possibly overloads). Call sites are matched by name and argument count; check the preview list before applying.',
     'host.warn.fromCallSite':
       'The cursor was on a call site; the declaration in this file was selected automatically.',
+    'host.warn.structureOnly':
+      'This declaration returns a function pointer, so the panel opens in read-only structure mode. Editing nested declarators is not supported yet; please change it in the editor.',
+    'host.warn.noStructure':
+      'This function has no function-pointer parameters or return type, so there is no multi-level structure to show.',
     'host.info.languageChanged':
       'Panel language updated. Command titles and setting descriptions follow VS Code’s display language; reload the window if you also changed that.',
     'host.action.reloadWindow': 'Reload Window',
@@ -81,6 +85,22 @@ const STRINGS = {
     'panel.apply': 'Apply changes',
     'panel.sr.editHelp': 'Press Enter to confirm the edit, or Escape to cancel it.',
     'panel.applying': 'Applying changes…',
+    'panel.hint.structure': 'show structure',
+    'panel.readonlyNote': 'Read-only structure view — this declaration returns a function pointer.',
+    'tree.title': 'Function structure',
+    'tree.toggleAria': 'Expand or collapse the function structure',
+    'tree.expandAllAria': 'Expand or collapse every node',
+    'tree.toggleNode': 'Expand or collapse {label}',
+    'tree.sep': ': ',
+    'tree.aria': 'Function structure',
+    'tree.returnType': 'Return type',
+    'tree.params': 'Parameters',
+    'tree.param': 'Parameter {index}',
+    'tree.levels': '{count} nested type(s)',
+    'tree.fnPointer': 'function pointer',
+    'tree.fnArray': 'array of function pointers',
+    'tree.function': 'function type',
+    'summary.structureOnly': 'Shown in the read-only structure view',
 
     /* ---------------- dynamic panel text ---------------- */
     'chip.editAria': 'Edit',
@@ -130,6 +150,14 @@ const STRINGS = {
       'Place the cursor on the function name, e.g. the `function` in `void function(int a, int b)`.',
     'core.cursor.notFunction':
       'Could not parse “{word}” as a function declaration. Place the cursor on a function declaration or definition.',
+    'core.cursor.memberPointer': 'Pointer-to-member declarators (T C::*) are not supported yet.',
+    'core.cursor.decltypeType': 'decltype(...) / typeof(...) types are not supported yet.',
+    'core.cursor.unbalancedDeclarator':
+      'The declarator around “{word}” has unbalanced parentheses, so it cannot be parsed.',
+    'core.cursor.functionPointerShape':
+      '“{word}” belongs to a function-pointer variable declaration, not a function. Place the cursor on a function declaration.',
+    'core.cursor.internalParseError':
+      'The parser hit an unexpected shape and stopped. Please report this declaration.',
     'core.call.noParams': 'The function takes no parameters, but this call passes arguments',
     'core.call.tooManyArgs':
       '{argCount} argument(s) passed to a function with {paramCount} parameter(s); cannot reorder safely',
@@ -150,6 +178,10 @@ const STRINGS = {
     'core.plan.duplicateParam': 'Parameter name “{name}” is duplicated',
     'core.plan.paramTypeEmpty': 'The type of parameter {param} must not be empty',
     'core.plan.paramTypeError': 'Parameter “{param}”: {message}',
+    'core.plan.structuredReadOnly':
+      'Declarations that return a function pointer are read-only in this panel; edit them in the editor.',
+    'core.plan.nestedTypeEdit':
+      'Parameter {param} has a nested declarator type (function pointer / array); its type can only be changed in the editor.',
     'core.plan.variadicLast': 'A variadic parameter (...) must stay last',
     'core.plan.reorderUnsafe': 'The parameter list cannot be rebuilt safely; parameter order was left unchanged',
     'core.plan.callsDisabled': 'Call-site reordering is disabled in settings',
@@ -182,6 +214,9 @@ const STRINGS = {
     'host.warn.multipleDeclarations':
       '这个文件里有多个同名声明（可能是重载）。调用处按“名字 + 实参个数”匹配，请在预览列表里确认后再应用。',
     'host.warn.fromCallSite': '光标在调用处，已自动定位到本文件里的函数声明。',
+    'host.warn.structureOnly':
+      '这个声明的返回值是函数指针，面板以只读结构视图打开。暂不支持直接编辑嵌套声明符，请在编辑器中修改。',
+    'host.warn.noStructure': '这个函数没有函数指针参数或返回值，没有可展示的多层结构。',
     'host.info.languageChanged':
       '面板语言已更新。命令标题和设置说明跟随 VS Code 显示语言；如果你也切换了 VS Code 显示语言，请重新加载窗口。',
     'host.action.reloadWindow': '重新加载窗口',
@@ -217,6 +252,22 @@ const STRINGS = {
     'panel.apply': '应用修改',
     'panel.sr.editHelp': '按 Enter 确认修改，按 Escape 取消。',
     'panel.applying': '正在应用修改…',
+    'panel.hint.structure': '查看结构',
+    'panel.readonlyNote': '只读结构视图 — 这个声明的返回值是函数指针。',
+    'tree.title': '函数层级结构',
+    'tree.toggleAria': '展开或收起函数层级结构',
+    'tree.expandAllAria': '展开或收起所有节点',
+    'tree.toggleNode': '展开或收起 {label}',
+    'tree.sep': '：',
+    'tree.aria': '函数层级结构',
+    'tree.returnType': '返回类型',
+    'tree.params': '参数',
+    'tree.param': '参数 {index}',
+    'tree.levels': '{count} 层嵌套类型',
+    'tree.fnPointer': '指向函数的指针',
+    'tree.fnArray': '函数指针数组',
+    'tree.function': '函数类型',
+    'summary.structureOnly': '当前以只读结构视图展示',
 
     /* ---------------- dynamic panel text ---------------- */
     'chip.editAria': '编辑',
@@ -265,6 +316,12 @@ const STRINGS = {
     'core.cursor.placeOnName': '请把光标放在函数名上（例如 void function(int a, int b) 中的 function）。',
     'core.cursor.notFunction':
       '没能把 “{word}” 解析成函数声明。请把光标放在函数声明或定义的函数名上。',
+    'core.cursor.memberPointer': '暂不支持成员指针声明符（T C::*）。',
+    'core.cursor.decltypeType': '暂不支持 decltype(...) / typeof(...) 类型。',
+    'core.cursor.unbalancedDeclarator': '“{word}” 周围的声明符括号不匹配，无法解析。',
+    'core.cursor.functionPointerShape':
+      '“{word}” 属于函数指针变量的声明，不是函数。请把光标放在函数声明上。',
+    'core.cursor.internalParseError': '解析器遇到未预期的结构并停止，请反馈这个声明。',
     'core.call.noParams': '该函数没有参数，但调用处传了实参',
     'core.call.tooManyArgs': '实参 {argCount} 个，多于声明的 {paramCount} 个参数，无法安全重排',
     'core.call.tooFewArgs': '实参 {argCount} 个，至少需要 {fixedCount} 个，无法安全重排',
@@ -281,6 +338,9 @@ const STRINGS = {
     'core.plan.duplicateParam': '参数名 “{name}” 重复',
     'core.plan.paramTypeEmpty': '参数 {param} 的类型不能为空',
     'core.plan.paramTypeError': '参数 “{param}”：{message}',
+    'core.plan.structuredReadOnly': '返回函数指针的声明在这个面板里是只读的，请在编辑器中修改。',
+    'core.plan.nestedTypeEdit':
+      '参数 {param} 的类型是嵌套声明符（函数指针 / 数组），只能在编辑器中修改。',
     'core.plan.variadicLast': '可变参数（...）必须保持在参数列表最后',
     'core.plan.reorderUnsafe': '参数列表结构无法安全重排，已跳过参数顺序调整',
     'core.plan.callsDisabled': '配置已关闭“同步重排调用处”',

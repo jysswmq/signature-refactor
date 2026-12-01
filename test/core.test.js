@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { classifyCode, KIND } from '../src/core/lex.js';
 import {
@@ -11,7 +12,8 @@ import {
 } from '../src/core/text.js';
 import { analyzeAt, parseDeclaration } from '../src/core/signature.js';
 import { findCallSites } from '../src/core/callsites.js';
-import { buildPlan } from '../src/core/plan.js';
+import { buildPlan, previewSignature } from '../src/core/plan.js';
+import { buildHierarchy } from '../src/core/hierarchy.js';
 import { langInfo } from '../src/core/lang.js';
 
 /* ------------------------------------------------------------------ */
@@ -218,7 +220,212 @@ test('parses template functions and pointer parameters', () => {
   assert.equal(model.returnType.text, 'std::vector<T>');
   assert.equal(model.params.length, 2);
   assert.equal(model.params[0].name, 'item');
-  assert.equal(model.params[1].name, '', 'function-pointer parameter stays unnamed');
+  // Nested declarators are now parsed structurally: the name `cb` is no longer
+  // swallowed by the parameter type.
+  assert.equal(model.params[1].name, 'cb');
+  assert.equal(model.params[1].type, 'int (*)(int)');
+  assert.equal(model.params[1].typeSynthetic, true, 'the fp type is not a flat range');
+  assert.equal(model.params[1].typeNode.kind, 'pointer');
+  assert.equal(model.params[1].typeNode.to.kind, 'function');
+});
+
+test('parses the function-pointer-returning declaration from question.c', () => {
+  const text = readFileSync(new URL('../samples/question.c', import.meta.url), 'utf8');
+  const { model } = mustAnalyze(text, 'int (*Function_shift', 'c');
+
+  assert.equal(model.name, 'Function_shift');
+  assert.equal(model.returnType.text, 'int (*)(int, int)');
+  assert.equal(model.returnType.synthetic, true);
+  assert.equal(model.structureOnly, true);
+  assert.equal(
+    model.signatureText,
+    'int (*Function_shift(int (*srcF)(int,int), int shift))(int,int)',
+  );
+
+  assert.equal(model.params.length, 2);
+  assert.equal(model.params[0].name, 'srcF');
+  assert.equal(model.params[0].type, 'int (*)(int, int)');
+  assert.equal(model.params[0].typeSynthetic, true);
+  assert.equal(model.params[1].name, 'shift');
+  assert.equal(model.params[1].type, 'int');
+  assert.equal(model.params[1].typeSynthetic, false);
+
+  // The structured type keeps the pointer → function nesting instead of a string.
+  assert.equal(model.structured.returns.kind, 'pointer');
+  assert.equal(model.structured.returns.to.kind, 'function');
+  assert.equal(model.structured.returns.to.params.length, 2);
+  assert.equal(model.structured.params[0].kind, 'pointer');
+  assert.equal(model.structured.params[0].to.kind, 'function');
+  assert.equal(model.structured.params[1].kind, 'base');
+
+  // The call site resolves back to the same declaration.
+  const call = analyzeAt(text, text.indexOf('Function_shift(functionTable'), 'c');
+  assert.equal(call.ok, true, call.message);
+  assert.equal(call.fromCallSite, true);
+  assert.equal(call.model.name, 'Function_shift');
+  assert.equal(findCallSites(text, call.mask, call.info, call.model, call.declarations).length, 1);
+});
+
+test('parses signal() and unnamed function-pointer parameters', () => {
+  const named = mustAnalyze(
+    'void (*signal(int signo, void (*handler)(int)))(int);\n',
+    'signal',
+    'c',
+  ).model;
+  assert.equal(named.returnType.text, 'void (*)(int)');
+  assert.equal(named.structureOnly, true);
+  assert.equal(named.params.length, 2);
+  assert.equal(named.params[0].name, 'signo');
+  assert.equal(named.params[1].name, 'handler');
+  assert.equal(named.params[1].type, 'void (*)(int)');
+
+  const unnamed = mustAnalyze(
+    'void (*signal(int, void (*)(int)))(int);\n',
+    'signal',
+    'c',
+  ).model;
+  assert.deepEqual(
+    unnamed.params.map((param) => [param.name, param.type, param.typeSynthetic]),
+    [
+      ['', 'int', false],
+      ['', 'void (*)(int)', true],
+    ],
+  );
+
+  const hierarchy = buildHierarchy(unnamed);
+  assert.equal(hierarchy.available, true);
+  assert.equal(hierarchy.nestedCount, 2);
+  assert.equal(hierarchy.root.children[0].shape, 'fn-pointer');
+  assert.equal(hierarchy.root.children[0].children.length, 1);
+});
+
+test('parses function-pointer arrays and pointer-to-array returns', () => {
+  const array = mustAnalyze(
+    'void register_cb(int (*callbacks[3])(const char *, int), int count);\n',
+    'register_cb',
+    'c',
+  ).model;
+  assert.equal(array.returnType.text, 'void');
+  assert.equal(array.params[0].name, 'callbacks');
+  assert.equal(array.params[0].type, 'int (*[3])(const char *, int)');
+  assert.equal(array.params[0].typeSynthetic, true);
+  assert.equal(array.params[1].name, 'count');
+
+  const arrayTree = buildHierarchy(array);
+  const callbacksRow = arrayTree.root.children[1].children[0];
+  assert.equal(callbacksRow.shape, 'fn-array');
+  assert.equal(callbacksRow.typeText, 'int (*[3])(const char *, int)');
+  assert.deepEqual(
+    callbacksRow.children.map((row) => row.typeText),
+    ['const char *', 'int'],
+  );
+
+  const factory = mustAnalyze('int (*(*factory(void))[4])(int);\n', 'factory', 'c').model;
+  assert.equal(factory.name, 'factory');
+  assert.equal(factory.returnType.text, 'int (*(*)[4])(int)');
+  assert.equal(factory.returnType.synthetic, true);
+  assert.equal(factory.params.length, 0);
+  assert.equal(factory.signatureText, 'int (*(*factory(void))[4])(int)');
+
+  const factoryTree = buildHierarchy(factory);
+  assert.equal(factoryTree.root.children[0].shape, 'fn-array');
+  assert.equal(factoryTree.root.children[0].children.length, 1);
+  assert.equal(factoryTree.root.children[0].children[0].typeText, 'int');
+});
+
+test('builds the requested hierarchy tree for Function_shift', () => {
+  const text = readFileSync(new URL('../samples/question.c', import.meta.url), 'utf8');
+  const { model } = mustAnalyze(text, 'int (*Function_shift', 'c');
+  const hierarchy = buildHierarchy(model);
+
+  assert.equal(hierarchy.available, true);
+  assert.equal(hierarchy.nestedCount, 2);
+  assert.equal(hierarchy.root.kind, 'root');
+  assert.equal(hierarchy.root.name, 'Function_shift');
+
+  const [returnRow, paramsGroup] = hierarchy.root.children;
+  assert.equal(returnRow.kind, 'return');
+  assert.equal(returnRow.shape, 'fn-pointer');
+  assert.equal(returnRow.typeText, 'int (*)(int, int)');
+  assert.deepEqual(
+    returnRow.children.map((row) => [row.kind, row.labelMode, row.typeText]),
+    [
+      ['param', 'index', 'int'],
+      ['param', 'index', 'int'],
+    ],
+  );
+
+  assert.equal(paramsGroup.kind, 'params');
+  assert.deepEqual(
+    paramsGroup.children.map((row) => [row.name, row.typeText, row.shape, row.children.length]),
+    [
+      ['srcF', 'int (*)(int, int)', 'fn-pointer', 2],
+      ['shift', 'int', 'type', 0],
+    ],
+  );
+  assert.deepEqual(
+    paramsGroup.children[0].children.map((row) => row.typeText),
+    ['int', 'int'],
+  );
+
+  // Flat declarations have nothing extra to show.
+  const flat = mustAnalyze('int add(int a, int b);\n', 'add', 'c').model;
+  assert.equal(buildHierarchy(flat).available, false);
+  assert.equal(buildHierarchy({ ...model, style: 'ts' }).available, false);
+});
+
+test('explains unsupported declarators instead of failing silently', () => {
+  const member = analyze('struct Foo {};\nint (Foo::*member)(int);\n', 'Foo::*member', 'cpp');
+  assert.equal(member.ok, false);
+  assert.equal(member.code, 'unsupported-declarator');
+  assert.match(member.message, /成员指针|member pointer/i);
+
+  const fpVar = analyze('int (*callback)(int);\n', '(*callback)', 'c');
+  assert.equal(fpVar.ok, false);
+  assert.equal(fpVar.code, 'unsupported-declarator');
+  assert.match(fpVar.message, /函数指针变量|function-pointer variable/i);
+
+  const decltypeType = analyze('decltype(other) (*make())(int);\n', 'make', 'cpp');
+  assert.equal(decltypeType.ok, false);
+  assert.equal(decltypeType.code, 'unsupported-declarator');
+  assert.match(decltypeType.message, /decltype/);
+});
+
+test('keeps nested declarators read-only in the edit planner', () => {
+  const text = readFileSync(new URL('../samples/question.c', import.meta.url), 'utf8');
+
+  const identity = planFor(text, 'int (*Function_shift', 'c', (model) => edited(model));
+  assert.equal(identity.plan.ok, true, JSON.stringify(identity.plan.errors));
+  assert.equal(identity.plan.stats.changed, false);
+
+  const rename = planFor(text, 'int (*Function_shift', 'c', (model) =>
+    edited(model, { name: 'UseShift' }),
+  ).plan;
+  assert.equal(rename.ok, false);
+  assert.match(rename.errors[0].message, /只读|read-only/i);
+
+  const retype = planFor(
+    'int convert(int (*cb)(int), int value);\n',
+    'convert',
+    'c',
+    (model) => edited(model, { types: { 0: 'long' } }),
+  ).plan;
+  assert.equal(retype.ok, false);
+  assert.match(retype.errors[0].message, /嵌套声明符|nested declarator/i);
+
+  const preview = previewSignature(identity.analysis.model, {
+    name: identity.analysis.model.name,
+    returnType: identity.analysis.model.returnType.text,
+    params: identity.analysis.model.params.map((param, index) => ({
+      id: index,
+      name: param.name,
+      type: param.type,
+    })),
+  });
+  assert.equal(
+    preview,
+    'int (*Function_shift(int (*srcF)(int, int), int shift))(int, int)',
+  );
 });
 
 test('does not treat call statements as declarations', () => {

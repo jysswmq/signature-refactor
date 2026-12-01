@@ -20,7 +20,20 @@ export function activate(context) {
     }
   });
 
-  context.subscriptions.push(command);
+  const structureCommand = vscode.commands.registerCommand(
+    'signatureRefactor.showStructure',
+    async () => {
+      try {
+        await openRefactorPanel(context, { focusStructure: true });
+      } catch (error) {
+        const message = error && error.message ? error.message : String(error);
+        console.error('[signature-refactor]', error);
+        vscode.window.showErrorMessage(t('host.error.unexpected', { message }));
+      }
+    },
+  );
+
+  context.subscriptions.push(command, structureCommand);
 
   // Font, language and colour settings are applied live: the webview receives
   // a `settings` message from the panel layer and updates its CSS variables and

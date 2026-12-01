@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.4.0
+
+复杂 C/C++ 声明符：解析函数返回函数指针、函数指针形参与函数指针数组，并新增可折叠的函数层级视图。
+
+- **声明符解析**：新增递归下降的 C/C++ 声明符解析器（`ctype.js`），按右左法则处理
+  `int (*Function_shift(int (*srcF)(int,int), int shift))(int,int)`、`signal`、
+  函数指针形参（具名/匿名）、`int (*handlers[3])(int)`、`int (*(*factory(void))[4])(int)`
+  与 `int (*p)[3]` 等嵌套声明；每个类型节点保留原文偏移，解析失败不抛异常。
+- **层级视图**：`hierarchy.js` 从声明符类型节点生成可序列化的树，小窗新增可折叠的
+  「函数层级结构」区域。支持鼠标与 APG 键盘模式（方向键、`Home`/`End`、`Enter`/空格）、
+  `aria-expanded`/`aria-level` 与带 `aria-label` 的真实展开按钮；窄至 320px 无横向滚动。
+- **只读降级**：返回类型在 `*name(...)` 之外还有函数/数组后缀（`Function_shift`、`signal`、
+  `factory`）时，以只读结构视图展示完整原型并禁用「应用修改」，避免重写整个声明符；
+  普通函数带函数指针形参仍可编辑，但嵌套类型本身不能重新输入。
+- **命令与配置**：新增 `signatureRefactor.showStructure`（`Ctrl+Shift+R Ctrl+Shift+L` / 右键菜单）、
+  `signatureRefactor.showHierarchy`（默认 `true`）与 `expandHierarchy`（默认 `false`），
+  均支持已打开小窗的热更新。
+- **可读错误**：成员指针、`decltype`/`typeof`、括号不配对等无法结构化时给出明确原因，
+  不再只报“不是函数”；单个参数无法结构化时仍按原文展示。
+- **测试与文档**：新增函数指针声明、层级树结构、只读计划与宿主端到端用例；共 69 个
+  `node:test` 用例、71 项无头 UI 检查（47 项交互 + 24 项响应式）。更新中英文案、README
+  （支持范围、已知限制、快捷键、配置）与明暗截图。
+
 ## 0.3.0
 
 发布前打磨：在不改变编辑行为的前提下统一视觉、补齐键盘/无障碍、加载反馈与窄栏布局，并把仓库整理为可发布状态。

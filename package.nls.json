@@ -2,6 +2,7 @@
   "displayName": "Signature Refactor — Visual Function Signature Editor",
   "description": "Pop up a compact card over a function prototype to rename the function, its return type and parameters, drag parameter groups to reorder them, then apply the change to the function body and every call site in the current file.",
   "command.open.title": "Refactor Function Signature (Rename / Reorder Parameters)…",
+  "command.showStructure.title": "Show Function Structure (Function-Pointer Hierarchy)…",
   "config.title": "Signature Refactor",
   "config.longPressMs.description": "How long (ms) to hold a parameter group before it can be dragged. Defaults to 200 ms.",
   "config.maxImpactItems.description": "Maximum number of affected call sites listed in the panel preview.",
@@ -20,5 +21,7 @@
   "config.colorTheme.enumDescription.dark": "Force the panel to use a dark palette.",
   "config.colorTheme.enumDescription.highContrast": "Force the panel to use a high-contrast palette.",
   "config.accentColor.description": "Optional accent colour for focus rings, hover and drag indicators (hex, e.g. #3b82f6). Leave empty to use the signatureRefactor.accent theme colour or the VS Code focus border.",
-  "config.groupBorderColor.description": "Optional dashed border colour for parameter groups (hex, e.g. #e8d896). Leave empty to use the signatureRefactor.groupBorder theme colour."
+  "config.groupBorderColor.description": "Optional dashed border colour for parameter groups (hex, e.g. #e8d896). Leave empty to use the signatureRefactor.groupBorder theme colour.",
+  "config.showHierarchy.description": "Show the collapsible “Function structure” section for declarations with function-pointer return types or parameters.",
+  "config.expandHierarchy.description": "Start the “Function structure” section fully expanded. The structure command always expands it."
 }

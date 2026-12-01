@@ -63,6 +63,15 @@
     focusKey: null,
     impactOpen: true,
     busy: false,
+    structure: boot.structure || null,
+    structureEnabled: boot.structureEnabled !== false,
+    structureOpen: boot.structureOpen === true,
+    structureForced: boot.structureForced === true,
+    structureOnly: boot.structureOnly === true,
+    structuredSignature: boot.structuredSignature || '',
+    /** Keys of nodes the user collapsed; everything else starts expanded. */
+    collapsed: new Set(),
+    treeFocusKey: 'root',
   };
 
   /* ---------------------------------------------------------------- */
@@ -276,6 +285,20 @@
   function renderProto() {
     const proto = $('proto');
     proto.textContent = '';
+    proto.classList.toggle('is-static', state.structureOnly);
+
+    // Declarations whose return type is itself a function pointer cannot be
+    // edited safely yet; show the canonical spelling instead of chips.
+    if (state.structureOnly) {
+      proto.append(
+        h('code', {
+          class: 'proto-static',
+          dir: 'ltr',
+          text: state.structuredSignature || state.subtitle || '',
+        }),
+      );
+      return;
+    }
 
     const nameChip = chip({
       key: 'name',
@@ -332,6 +355,263 @@
         h('span', { class: 'tail' }, h('span', { class: 'paren', text: ':' }), returnChip),
       );
     }
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* multi-level structure tree                                       */
+  /* ---------------------------------------------------------------- */
+
+  /** Localised name for a node, also used as the twisty's accessible label. */
+  function treeNodeLabel(node) {
+    if (node.kind === 'root') return node.name || '';
+    if (node.kind === 'params') return L('tree.params');
+    const sep = L('tree.sep');
+    const type = shapeLabel(node);
+    if (node.kind === 'return') return `${L('tree.returnType')}${sep}${type}`;
+    const name = node.name || L('tree.param', { index: (node.index || 0) + 1 });
+    return `${name}${sep}${type}`;
+  }
+
+  function shapeWord(shape) {
+    if (shape === 'fn-pointer') return L('tree.fnPointer');
+    if (shape === 'fn-array') return L('tree.fnArray');
+    if (shape === 'function') return L('tree.function');
+    return '';
+  }
+
+  /** `指向函数的指针 int (*)(int, int)` style label for a type node. */
+  function shapeLabel(node) {
+    const word = shapeWord(node.shape);
+    const typeText = node.typeText || '';
+    return word ? `${word} ${typeText}` : typeText;
+  }
+
+  /** Split prefix (`返回类型：`, `srcF：`, `参数 1：`) from the type text. */
+  function treeLabelEl(node) {
+    const label = h('span', { class: 'tree-label' });
+    if (node.kind === 'root') {
+      label.append(h('span', { class: 'tree-name', text: node.name || '' }));
+      return label;
+    }
+    if (node.kind === 'params') {
+      label.append(h('span', { class: 'tree-prefix', text: L('tree.params') }));
+      return label;
+    }
+    const sep = L('tree.sep');
+    let prefix = '';
+    if (node.kind === 'return') prefix = `${L('tree.returnType')}${sep}`;
+    else if (node.kind === 'param') {
+      prefix = `${node.name || L('tree.param', { index: (node.index || 0) + 1 })}${sep}`;
+    }
+    if (prefix) label.append(h('span', { class: 'tree-prefix', text: prefix }));
+    const word = shapeWord(node.shape);
+    if (word) {
+      label.append(
+        h('span', { class: 'tree-kind', text: word }),
+        document.createTextNode(' '),
+      );
+    }
+    label.append(
+      h('span', {
+        class: `tree-type tree-shape-${node.shape || 'type'}`,
+        text: node.typeText || '',
+      }),
+    );
+    return label;
+  }
+
+  function treeNodeEl(node, depth, isLast) {
+    const children = Array.isArray(node.children) ? node.children : [];
+    const hasChildren = children.length > 0;
+    const expanded = hasChildren && !state.collapsed.has(node.key);
+    const item = h(
+      'div',
+      {
+        class: `tree-node${hasChildren ? ' has-children' : ' is-leaf'}${
+          hasChildren && !expanded ? ' is-collapsed' : ''
+        }`,
+        role: 'treeitem',
+        'aria-level': String(depth + 1),
+        'aria-expanded': hasChildren ? String(expanded) : undefined,
+        'data-tree-key': node.key,
+        tabindex: node.key === state.treeFocusKey ? '0' : '-1',
+      },
+      h(
+        'div',
+        { class: 'tree-row', style: `--tree-depth:${depth}` },
+        depth > 0
+          ? h('span', {
+              class: 'tree-branch',
+              'aria-hidden': 'true',
+              text: isLast ? '└─' : '├─',
+            })
+          : null,
+        hasChildren
+          ? h(
+              'button',
+              {
+                type: 'button',
+                class: 'tree-twisty',
+                tabindex: '-1',
+                'aria-expanded': String(expanded),
+                'aria-label': L('tree.toggleNode', { label: treeNodeLabel(node) }),
+                on: {
+                  click: (event) => {
+                    event.stopPropagation();
+                    toggleTreeNode(node.key);
+                  },
+                },
+              },
+              h('span', { class: 'chev', 'aria-hidden': 'true', text: '▾' }),
+            )
+          : h('span', { class: 'tree-twisty is-leaf', 'aria-hidden': 'true' }),
+        treeLabelEl(node),
+      ),
+    );
+
+    item.firstChild.addEventListener('click', () => {
+      state.treeFocusKey = node.key;
+      item.focus();
+    });
+
+    if (hasChildren) {
+      const group = h('div', { class: 'tree-children', role: 'group' });
+      if (expanded) {
+        children.forEach((child, index) =>
+          group.append(treeNodeEl(child, depth + 1, index === children.length - 1)),
+        );
+      }
+      item.append(group);
+    }
+    return item;
+  }
+
+  function collectExpandableKeys(node, out) {
+    if (!node || !Array.isArray(node.children) || node.children.length === 0) return out;
+    out.push(node.key);
+    for (const child of node.children) collectExpandableKeys(child, out);
+    return out;
+  }
+
+  function treeItems() {
+    return Array.from($('structure-body').querySelectorAll('[role="treeitem"]'));
+  }
+
+  function focusTreeKey(key) {
+    const target = $('structure-body').querySelector(`[data-tree-key="${key}"]`);
+    if (!target) return;
+    state.treeFocusKey = key;
+    for (const item of treeItems()) item.tabIndex = item === target ? 0 : -1;
+    target.focus();
+  }
+
+  function toggleTreeNode(key) {
+    if (state.collapsed.has(key)) state.collapsed.delete(key);
+    else state.collapsed.add(key);
+    state.treeFocusKey = key;
+    renderStructure();
+    focusTreeKey(key);
+  }
+
+  function toggleAllNodes() {
+    const structure = state.structure;
+    if (!structure || !structure.root) return;
+    const keys = collectExpandableKeys(structure.root, []);
+    const anyCollapsed = keys.some((key) => state.collapsed.has(key));
+    for (const key of keys) {
+      if (anyCollapsed) state.collapsed.delete(key);
+      else state.collapsed.add(key);
+    }
+    renderStructure();
+    focusTreeKey(state.treeFocusKey);
+  }
+
+  function toggleStructure() {
+    state.structureOpen = !state.structureOpen;
+    renderStructure();
+    $('structure-head').focus();
+  }
+
+  /** Roving-tabindex tree keyboard support (APG tree view pattern). */
+  function onTreeKeydown(event) {
+    const target = event.target;
+    const item = target && target.closest ? target.closest('[role="treeitem"]') : null;
+    if (!item) return;
+    if (target.closest('.tree-twisty') && (event.key === 'Enter' || event.key === ' ')) {
+      return; // let the native button click fire exactly once
+    }
+
+    const items = treeItems();
+    const index = items.indexOf(item);
+    const key = item.dataset.treeKey;
+    const expandable = item.hasAttribute('aria-expanded');
+    const expanded = item.getAttribute('aria-expanded') === 'true';
+
+    const moveTo = (next) => {
+      const bounded = Math.max(0, Math.min(items.length - 1, next));
+      const targetItem = items[bounded];
+      if (targetItem) focusTreeKey(targetItem.dataset.treeKey);
+    };
+
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      moveTo(index + 1);
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      moveTo(index - 1);
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      moveTo(0);
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      moveTo(items.length - 1);
+    } else if (event.key === 'ArrowRight') {
+      if (!expandable) return;
+      event.preventDefault();
+      if (!expanded) toggleTreeNode(key);
+      else moveTo(index + 1);
+    } else if (event.key === 'ArrowLeft') {
+      if (expandable && expanded) {
+        event.preventDefault();
+        toggleTreeNode(key);
+        return;
+      }
+      const parentGroup = item.parentElement;
+      const parentItem = parentGroup ? parentGroup.closest('[role="treeitem"]') : null;
+      if (parentItem) {
+        event.preventDefault();
+        focusTreeKey(parentItem.dataset.treeKey);
+      }
+    } else if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
+      if (!expandable) return;
+      event.preventDefault();
+      toggleTreeNode(key);
+    }
+  }
+
+  function renderStructure() {
+    const section = $('structure');
+    const structure = state.structure;
+    const available = Boolean(structure && structure.root);
+    const visible = available && (state.structureEnabled || state.structureForced);
+
+    section.hidden = !visible;
+    $('hint-structure').hidden = !available;
+    if (!visible) return;
+
+    section.classList.toggle('is-open', state.structureOpen);
+    $('structure-head').setAttribute('aria-expanded', String(state.structureOpen));
+    $('structure-body').hidden = !state.structureOpen;
+    $('structure-body').setAttribute('aria-label', L('tree.aria'));
+    $('structure-count').textContent = L('tree.levels', {
+      count: structure.nestedCount || 0,
+    });
+
+    if (!state.structureOpen) return;
+
+    const body = $('structure-body');
+    body.textContent = '';
+    body.append(treeNodeEl(structure.root, 0, true));
   }
 
   function groupEl(param, index) {
@@ -628,6 +908,10 @@
   function renderSummary() {
     const stats = state.stats;
     const summary = $('summary');
+    if (state.structureOnly) {
+      summary.textContent = L('summary.structureOnly');
+      return;
+    }
     if (!stats) {
       summary.textContent = L('summary.hint');
       return;
@@ -656,14 +940,16 @@
     const apply = $('apply');
     const hasErrors = state.errors.length > 0;
     const changed = Boolean(state.stats && state.stats.changed);
-    apply.disabled = state.busy || hasErrors || !changed;
-    apply.title = state.busy
-      ? L('panel.applying')
-      : hasErrors
-        ? L('apply.errors')
-        : changed
-          ? L('apply.ready')
-          : L('apply.none');
+    apply.disabled = state.busy || hasErrors || !changed || state.structureOnly;
+    apply.title = state.structureOnly
+      ? L('summary.structureOnly')
+      : state.busy
+        ? L('panel.applying')
+        : hasErrors
+          ? L('apply.errors')
+          : changed
+            ? L('apply.ready')
+            : L('apply.none');
   }
 
   function setBusy(value) {
@@ -674,6 +960,10 @@
 
   function render() {
     renderProto();
+    $('proto-note').hidden = !state.structureOnly;
+    $('hints').hidden = state.structureOnly;
+    $('legend').hidden = state.structureOnly;
+    renderStructure();
     renderMessages();
     renderImpact();
     renderSummary();
@@ -742,6 +1032,8 @@
       if (payload.strings) state.strings = payload.strings;
       if (typeof payload.longPressMs === 'number') state.longPressMs = payload.longPressMs;
       if (typeof payload.maxImpactItems === 'number') state.maxImpactItems = payload.maxImpactItems;
+      if (typeof payload.showHierarchy === 'boolean') state.structureEnabled = payload.showHierarchy;
+      if (payload.expandHierarchy === true) state.structureOpen = true;
 
       applyUiSettings(payload);
       applyStaticStrings();
@@ -793,6 +1085,10 @@
       toggleImpact();
     }
   });
+
+  $('structure-head').addEventListener('click', toggleStructure);
+  $('structure-all').addEventListener('click', toggleAllNodes);
+  $('structure-body').addEventListener('keydown', onTreeKeydown);
 
   applyUiSettings(bootUi);
   applyStaticStrings();

@@ -2,7 +2,7 @@
   "name": "signature-refactor",
   "displayName": "%displayName%",
   "description": "%description%",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "Goldfishjysswmq",
   "license": "MIT",
   "repository": {
@@ -48,12 +48,22 @@
         "command": "signatureRefactor.open",
         "title": "%command.open.title%",
         "category": "Signature Refactor"
+      },
+      {
+        "command": "signatureRefactor.showStructure",
+        "title": "%command.showStructure.title%",
+        "category": "Signature Refactor"
       }
     ],
     "keybindings": [
       {
         "command": "signatureRefactor.open",
         "key": "ctrl+shift+r ctrl+shift+r",
+        "when": "editorTextFocus && !editorReadonly"
+      },
+      {
+        "command": "signatureRefactor.showStructure",
+        "key": "ctrl+shift+r ctrl+shift+l",
         "when": "editorTextFocus && !editorReadonly"
       }
     ],
@@ -63,6 +73,11 @@
           "command": "signatureRefactor.open",
           "when": "editorTextFocus && !editorReadonly",
           "group": "1_modification@9"
+        },
+        {
+          "command": "signatureRefactor.showStructure",
+          "when": "editorTextFocus && !editorReadonly",
+          "group": "1_modification@10"
         }
       ]
     },
@@ -166,6 +181,18 @@
           "pattern": "^$|^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
           "scope": "window",
           "description": "%config.groupBorderColor.description%"
+        },
+        "signatureRefactor.showHierarchy": {
+          "type": "boolean",
+          "default": true,
+          "scope": "window",
+          "description": "%config.showHierarchy.description%"
+        },
+        "signatureRefactor.expandHierarchy": {
+          "type": "boolean",
+          "default": false,
+          "scope": "window",
+          "description": "%config.expandHierarchy.description%"
         }
       }
     },

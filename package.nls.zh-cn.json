@@ -2,6 +2,7 @@
   "displayName": "Signature Refactor — 函数原型重排",
   "description": "在函数原型上弹出小窗，可视化重命名函数名 / 返回类型 / 参数名 / 参数类型，并拖动参数组重排顺序；应用后同步修改函数体引用与当前文件内所有调用处的实参顺序。",
   "command.open.title": "重构函数原型（重命名 / 重排参数）…",
+  "command.showStructure.title": "查看函数层级结构（函数指针 / 嵌套声明符）…",
   "config.title": "Signature Refactor",
   "config.longPressMs.description": "长按参数组多少毫秒后进入拖动排序状态（默认 0.2 秒）。",
   "config.maxImpactItems.description": "小窗中最多列出多少条“受影响的调用处”预览。",
@@ -20,5 +21,7 @@
   "config.colorTheme.enumDescription.dark": "强制小窗使用深色配色。",
   "config.colorTheme.enumDescription.highContrast": "强制小窗使用高对比度配色。",
   "config.accentColor.description": "可选强调色，用于焦点框、悬停与拖动指示（十六进制，例如 #3b82f6）。留空使用 signatureRefactor.accent 主题色或 VS Code 焦点边框色。",
-  "config.groupBorderColor.description": "参数组虚线边框的可选颜色（十六进制，例如 #e8d896）。留空使用 signatureRefactor.groupBorder 主题色。"
+  "config.groupBorderColor.description": "参数组虚线边框的可选颜色（十六进制，例如 #e8d896）。留空使用 signatureRefactor.groupBorder 主题色。",
+  "config.showHierarchy.description": "当函数返回函数指针或参数是函数指针时，显示可折叠的“函数层级结构”区域。",
+  "config.expandHierarchy.description": "打开面板时默认完全展开“函数层级结构”。使用“查看函数层级结构”命令时始终展开。"
 }

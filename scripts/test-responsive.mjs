@@ -15,6 +15,8 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { renderHtml } from '../src/webview/html.js';
 import { getStrings } from '../src/i18n.js';
+import { analyzeAt } from '../src/core/signature.js';
+import { buildHierarchy } from '../src/core/hierarchy.js';
 
 const root = resolve(import.meta.dirname, '..');
 const outDir = resolve(root, '.preview');
@@ -35,6 +37,15 @@ if (!edge) {
 
 const nonce = 'responsive-nonce-0123456789ab';
 const WIDTHS = [320, 400, 640];
+
+// A deep function-pointer chain so tree indentation is actually exercised.
+const deepSource =
+  'std::optional<RenderPipelineResult> render_pipeline_with_a_long_name(int (*pipeline)(int (*stage)(const std::vector<RenderPassDescription> &, int (*callback)(int, int))), int flags);\n';
+const deepAnalysis = analyzeAt(deepSource, deepSource.indexOf('render_pipeline'), 'cpp');
+const deepHierarchy = buildHierarchy(deepAnalysis.model);
+if (!deepAnalysis.ok || !deepHierarchy.available) {
+  throw new Error('responsive fixture must parse into a nested hierarchy');
+}
 
 const longType = 'const std::unordered_map<std::string, std::vector<RenderPassDescription>>&';
 const state = {
@@ -77,6 +88,12 @@ const state = {
     },
   ],
   warnings: [],
+  structure: deepHierarchy,
+  structureEnabled: true,
+  structureOpen: true,
+  structureForced: false,
+  structureOnly: false,
+  structuredSignature: '',
   ui: {
     locale: 'zh-cn',
     strings: getStrings('zh-cn'),
@@ -115,6 +132,8 @@ window.addEventListener('load', function () {
     const overlap = rects.length === 2 &&
       rects[0].left < rects[1].right && rects[1].left < rects[0].right &&
       rects[0].top < rects[1].bottom && rects[1].top < rects[0].bottom;
+    const treeSection = document.getElementById('structure');
+    const treeBody = document.getElementById('structure-body');
     const metrics = {
       width: doc.clientWidth,
       innerWidth: window.innerWidth,
@@ -127,6 +146,17 @@ window.addEventListener('load', function () {
       buttonsOverlap: overlap,
       applyDisabled: document.getElementById('apply').disabled,
       legendDisplay: getComputedStyle(document.querySelector('.legend')).display,
+      tree: {
+        hidden: treeSection.hidden,
+        bodyHidden: treeBody.hidden,
+        clientWidth: treeBody.clientWidth,
+        scrollWidth: treeBody.scrollWidth,
+        section: treeSection.getBoundingClientRect().toJSON(),
+        rows: treeBody.querySelectorAll('[role="treeitem"]').length,
+        depth: Math.max.apply(null, Array.from(treeBody.querySelectorAll('.tree-row')).map(function (row) {
+          return parseInt(row.style.getPropertyValue('--tree-depth'), 10) || 0;
+        })),
+      },
     };
     parent.postMessage({ source: 'sr-responsive', width: ${width}, metrics: metrics }, '*');
   }, 250);
@@ -244,6 +274,35 @@ for (const width of WIDTHS) {
       name: `${width}px: prototype does not overflow`,
       ok: metrics.proto.scrollWidth <= metrics.proto.clientWidth + 1,
       detail: `client=${metrics.proto.clientWidth} scroll=${metrics.proto.scrollWidth}`,
+    },
+    {
+      name: `${width}px: structure tree is visible, expanded and deep`,
+      ok:
+        metrics.tree.hidden === false &&
+        metrics.tree.bodyHidden === false &&
+        metrics.tree.rows >= 5 &&
+        metrics.tree.depth >= 2,
+      detail: JSON.stringify({
+        hidden: metrics.tree.hidden,
+        bodyHidden: metrics.tree.bodyHidden,
+        rows: metrics.tree.rows,
+        depth: metrics.tree.depth,
+      }),
+    },
+    {
+      name: `${width}px: structure tree does not scroll horizontally`,
+      ok: metrics.tree.scrollWidth <= metrics.tree.clientWidth + 1,
+      detail: `client=${metrics.tree.clientWidth} scroll=${metrics.tree.scrollWidth}`,
+    },
+    {
+      name: `${width}px: structure section stays inside the card`,
+      ok:
+        metrics.tree.section.left >= -1 &&
+        metrics.tree.section.right <= metrics.width + 1 &&
+        metrics.tree.section.width <= metrics.card.width + 1,
+      detail: `l=${metrics.tree.section.left.toFixed(1)} r=${metrics.tree.section.right.toFixed(
+        1,
+      )} w=${metrics.tree.section.width.toFixed(1)} card=${metrics.card.width.toFixed(1)}`,
     },
     {
       name: `${width}px: footer buttons stay inside and do not overlap`,

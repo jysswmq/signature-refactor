@@ -30,6 +30,12 @@ import {
   splitTopLevel,
   trimRange,
 } from './text.js';
+import {
+  isPrefixSpellable,
+  parseCParameter,
+  parseDeclarationChunk,
+  spellType,
+} from './ctype.js';
 
 export const PARAM_MODES = Object.freeze({ named: 'named', unnamed: 'unnamed', pattern: 'pattern' });
 
@@ -245,7 +251,43 @@ function findCppDeclaratorName(text, mask, start, end) {
   return null;
 }
 
+/**
+ * Parse a C/C++ parameter with the recursive-descent declarator parser.
+ * Returns `null` when the chunk has an exotic shape, so the legacy heuristic
+ * below can degrade exactly like before.
+ */
+function parseCppParamNested(text, mask, start, end, index) {
+  const raw = parseCParameter(text, mask, start, end, index);
+  if (!raw.usable) return null;
+
+  const param = makeParam(text, index, start, end);
+  param.text = raw.text;
+  param.start = raw.start;
+  param.end = raw.end;
+  param.name = raw.name;
+  param.nameStart = raw.nameStart;
+  param.nameEnd = raw.nameEnd;
+  param.type = raw.type;
+  param.typeNode = raw.typeNode;
+  param.typeSynthetic = raw.typeSynthetic;
+  param.typeStart = raw.typeStart;
+  param.typeEnd = raw.typeEnd;
+  param.nameInsertPos = raw.nameInsertPos;
+  param.suffix = raw.suffix;
+  param.defaultValue = raw.defaultValue;
+  param.optional = raw.optional;
+  param.variadic = raw.variadic;
+  param.mode = raw.mode === 'named' ? PARAM_MODES.named : PARAM_MODES.unnamed;
+  return param;
+}
+
 function parseCppParam(text, mask, start, end, index) {
+  const nested = parseCppParamNested(text, mask, start, end, index);
+  if (nested) return nested;
+  return parseCppParamLegacy(text, mask, start, end, index);
+}
+
+function parseCppParamLegacy(text, mask, start, end, index) {
   const param = makeParam(text, index, start, end);
 
   // default argument
@@ -680,7 +722,12 @@ export function parseDeclaration(text, mask, info, nameStart, nameEnd) {
   }
 
   if (text[p] === '(') {
-    return parseParenDeclaration(text, mask, info, { name, nameStart, nameEnd, openParen: p, style });
+    const plain = parseParenDeclaration(text, mask, info, { name, nameStart, nameEnd, openParen: p, style });
+    if (plain) return plain;
+    if (style === 'cpp') {
+      return parseNestedDeclarator(text, mask, info, { name, nameStart, nameEnd });
+    }
+    return null;
   }
 
   if (style === 'ts' && text[p] === '=' && text[p + 1] !== '=' && text[p + 1] !== '>') {
@@ -688,6 +735,181 @@ export function parseDeclaration(text, mask, info, nameStart, nameEnd) {
   }
 
   return null;
+}
+
+/**
+ * Find the `(` that opens the parenthesised declarator around `nameStart`,
+ * e.g. the `(` in `int (*name(...))(int)`. Only pointer-ish prefixes
+ * (`*`, `&`, qualifiers) are accepted before the name.
+ */
+function findDeclaratorGroup(text, mask, nameStart) {
+  let depth = 0;
+  let sawPointer = false;
+  for (let i = nameStart - 1; i >= 0; i--) {
+    if (mask[i] !== KIND.CODE) continue;
+    const ch = text[i];
+    if (ch === ')' || ch === ']') {
+      depth++;
+      continue;
+    }
+    if (ch === '(' || ch === '[') {
+      if (depth > 0) {
+        depth--;
+        continue;
+      }
+      return ch === '(' && sawPointer ? i : -1;
+    }
+    if (depth > 0) continue;
+    if (ch === '*' || ch === '&') {
+      sawPointer = true;
+      continue;
+    }
+    if (isWordChar(ch)) {
+      let start = i;
+      while (start > 0 && isWordChar(text[start - 1])) start--;
+      const word = text.slice(start, i + 1);
+      if (word === 'const' || word === 'volatile' || word === 'restrict' || word === '__restrict') {
+        i = start;
+        continue;
+      }
+      return -1;
+    }
+    if (ch === ':' && text[i - 1] === ':') return -1;
+    if (!/\s/.test(ch)) return -1;
+  }
+  return -1;
+}
+
+/** Index of the next top-level `;`, `{`, `}` or `=` at or after `start`. */
+function declarationTerminator(text, mask, start) {
+  let depth = 0;
+  for (let i = start; i < text.length; i++) {
+    if (mask[i] !== KIND.CODE) continue;
+    const ch = text[i];
+    if (ch === '(' || ch === '[') depth++;
+    else if (ch === ')' || ch === ']') {
+      if (depth === 0) return null;
+      depth--;
+    } else if (depth === 0) {
+      if (ch === ';' || ch === '{' || ch === '}' || ch === '=') return { at: i, ch };
+    }
+  }
+  return null;
+}
+
+/**
+ * Start of the declaration head when the name is nested inside one or more
+ * parenthesised declarators (`int (*name(...))(...)`, `int (*(*name(...))[4])(int)`).
+ * Unlike `declarationHeadStart`, an unmatched `(`/`[` is treated as the opening
+ * of an enclosing group instead of a statement boundary, so the scan reaches
+ * the specifiers that precede the outermost group.
+ */
+function declarationStartBefore(text, mask, nameStart) {
+  let depth = 0;
+  let outerGroup = -1;
+  let i = nameStart - 1;
+  while (i >= 0) {
+    if (mask[i] !== KIND.CODE) {
+      i--;
+      continue;
+    }
+    const ch = text[i];
+    if (ch === ')' || ch === ']' || ch === '>') {
+      depth++;
+    } else if (ch === '(' || ch === '[' || ch === '<') {
+      if (depth > 0) depth--;
+      else if (ch === '(') outerGroup = i; // outermost enclosing group wins
+      // depth === 0: we are inside this group, so keep scanning for the head.
+    } else if (depth === 0) {
+      if (ch === ';' || ch === '{' || ch === '}' || ch === '=') break;
+      if (ch === ':' && text[i - 1] !== ':' && text[i + 1] !== ':') break;
+    }
+    i--;
+  }
+  return { start: trimRange(text, i + 1, nameStart).start, outerGroup };
+}
+
+/**
+ * Parse declarations whose name sits inside a parenthesised declarator, e.g.
+ *
+ *   int (*Function_shift(int (*srcF)(int,int), int shift))(int,int) { … }
+ *   void (*signal(int, void (*)(int)))(int);
+ *
+ * The declaration is parsed by the recursive-descent declarator parser; the
+ * derived type at the name yields the parameter list and the (function
+ * pointer) return type. These declarations open in read-only structure mode
+ * because their declarator cannot be rewritten from flat text fields.
+ */
+function parseNestedDeclarator(text, mask, info, { name, nameStart, nameEnd }) {
+  const groupOpen = findDeclaratorGroup(text, mask, nameStart);
+  if (groupOpen < 0) return null;
+
+  const context = declarationStartBefore(text, mask, nameStart);
+  const prefixStart = context.start;
+  if (prefixStart >= groupOpen) return null;
+
+  const term = declarationTerminator(
+    text,
+    mask,
+    context.outerGroup >= 0 ? context.outerGroup : groupOpen,
+  );
+  if (!term) return null;
+
+  const head = parseDeclarationChunk(text, mask, prefixStart, term.at);
+  if (!head.ok) return null;
+  if (head.name !== name || head.nameStart !== nameStart || head.nameEnd !== nameEnd) return null;
+  if (!head.type || head.type.kind !== 'function') return null;
+  if (!head.specifierText || NOT_A_TYPE_WORD.test(head.specifierText)) return null;
+  if (!head.params || !head.paramList) return null;
+
+  let kind;
+  let bodyStart = -1;
+  let bodyEnd = -1;
+  if (term.ch === '{') {
+    kind = 'definition';
+    bodyStart = term.at;
+    bodyEnd = matchClose(text, bodyStart, mask, '{', '}');
+  } else if (term.ch === ';' || term.ch === '=') {
+    kind = 'declaration';
+  } else {
+    return null;
+  }
+
+  const params = head.params;
+  const chunks =
+    params.length > 0
+      ? splitTopLevel(text, head.paramList.open + 1, head.paramList.close, mask, { angles: true })
+      : [];
+  const returns = head.type.returns;
+  const structureOnly = !isPrefixSpellable(returns);
+
+  return {
+    name,
+    nameStart,
+    nameEnd,
+    qualifier: '',
+    headStart: prefixStart,
+    headEnd: head.declaratorEnd,
+    returnType: {
+      text: spellType(returns),
+      start: head.typeStart,
+      end: head.typeEnd,
+      synthetic: structureOnly,
+    },
+    returnTypePosition: 'before',
+    params,
+    paramChunks: chunks,
+    paramListOpen: head.paramList.open,
+    paramListClose: head.paramList.close,
+    kind,
+    syntax: 'function',
+    bodyStart,
+    bodyEnd,
+    style: 'cpp',
+    structured: { returns, params: params.map((param) => param.typeNode) },
+    structureOnly,
+    signatureText: text.slice(prefixStart, head.declaratorEnd).replace(/\s+/g, ' ').trim(),
+  };
 }
 
 function parseParenDeclaration(text, mask, info, { name, nameStart, nameEnd, openParen, style }) {
@@ -779,6 +1001,15 @@ function parseParenDeclaration(text, mask, info, { name, nameStart, nameEnd, ope
     bodyStart,
     bodyEnd,
     style,
+    structured:
+      style === 'cpp'
+        ? {
+            returns: { kind: 'base', text: returnType.text },
+            params: params.map((param) => param.typeNode || null),
+          }
+        : undefined,
+    structureOnly: false,
+    signatureText: '',
   };
 }
 
@@ -940,6 +1171,37 @@ function dedupeModels(models) {
  */
 
 /**
+ * Explain why a plausible declaration was rejected, so the UI can show a
+ * readable reason instead of a generic error.
+ * @returns {{code:string,message:string}|null}
+ */
+function explainFailure(text, mask, info, word) {
+  if (info.style !== 'cpp') return null;
+  const around = text.slice(Math.max(0, word.start - 240), Math.min(text.length, word.end + 240));
+  if (/[A-Za-z0-9_$]\s*::\s*\*/.test(around)) {
+    return { code: 'unsupported-declarator', message: m('core.cursor.memberPointer') };
+  }
+  if (/(?:\bdecltype|\b__typeof__?|\btypeof)\s*\(/.test(around)) {
+    return { code: 'unsupported-declarator', message: m('core.cursor.decltypeType') };
+  }
+  const groupOpen = findDeclaratorGroup(text, mask, word.start);
+  if (groupOpen >= 0) {
+    const close = matchClose(text, groupOpen, mask);
+    if (close < 0) {
+      return {
+        code: 'unbalanced-declarator',
+        message: m('core.cursor.unbalancedDeclarator', { word: word.word }),
+      };
+    }
+    return {
+      code: 'unsupported-declarator',
+      message: m('core.cursor.functionPointerShape', { word: word.word }),
+    };
+  }
+  return null;
+}
+
+/**
  * Main entry point: analyse the document around `offset`.
  * @param {string} text
  * @param {number} offset
@@ -948,6 +1210,23 @@ function dedupeModels(models) {
  * @returns {Analysis}
  */
 export function analyzeAt(text, offset, langId, cachedMask) {
+  try {
+    return analyzeAtCore(text, offset, langId, cachedMask);
+  } catch {
+    // A malformed document must never crash the panel; degrade to a message.
+    return {
+      ok: false,
+      code: 'internal-parse-error',
+      message: m('core.cursor.internalParseError'),
+      langId,
+      mask: cachedMask || null,
+      declarations: [],
+      multipleDeclarations: false,
+    };
+  }
+}
+
+function analyzeAtCore(text, offset, langId, cachedMask) {
   const info = langInfo(langId);
   const mask = cachedMask || classifyCode(text, info.family);
   const base = { langId, mask, info, declarations: [], multipleDeclarations: false };
@@ -969,6 +1248,10 @@ export function analyzeAt(text, offset, langId, cachedMask) {
     // Cursor may be on a call site: look for the matching declaration.
     const declarations = findDeclarations(text, mask, info, word.word);
     if (declarations.length === 0) {
+      const reason = explainFailure(text, mask, info, word);
+      if (reason) {
+        return { ...base, ok: false, code: reason.code, message: reason.message };
+      }
       return {
         ...base,
         ok: false,
