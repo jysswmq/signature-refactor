@@ -1,0 +1,1011 @@
+/**
+ * Function-signature parser.
+ *
+ * Given a document text and a cursor offset it produces a *model* of the
+ * function declaration the cursor touches: name range, return-type range,
+ * parameters with their own name/type ranges, the body range and the kind of
+ * declaration (definition / prototype / arrow function).
+ *
+ * Two styles are supported:
+ *   - `cpp`  C / C++ / CUDA / Objective-C:  `ret Class::name(args) [const|noexcept] [{]`
+ *   - `ts`   TypeScript / JavaScript:       `function name(args): ret {` , `name(args): ret {`,
+ *                                           `const name = (args): ret => ...`
+ * Anything else falls back to the C++ style and is refined when a `:` typed
+ * parameter list is detected.
+ *
+ * The parser is deliberately heuristic but conservative: whenever it cannot
+ * prove a shape it returns `null` instead of guessing, and the caller degrades
+ * to a friendly error message.
+ */
+
+import { KIND, classifyCode } from './lex.js';
+import { langInfo } from './lang.js';
+import { t as m } from '../i18n.js';
+import {
+  findWordAt,
+  isWordChar,
+  matchClose,
+  skipSpaceBackward,
+  skipSpaceForward,
+  splitTopLevel,
+  trimRange,
+} from './text.js';
+
+export const PARAM_MODES = Object.freeze({ named: 'named', unnamed: 'unnamed', pattern: 'pattern' });
+
+const CPP_TYPE_WORDS = new Set([
+  'void', 'bool', 'char', 'short', 'int', 'long', 'float', 'double', 'signed', 'unsigned', 'auto',
+  'wchar_t', 'char8_t', 'char16_t', 'char32_t', 'const', 'volatile', 'struct', 'class', 'enum',
+  'typename', 'register', 'mutable', 'static', 'constexpr', 'inline', 'restrict', '__restrict',
+]);
+
+const CPP_PREFIX_SPECIFIERS =
+  /^(?:\s*(?:static|inline|virtual|explicit|constexpr|consteval|constinit|extern|friend|thread_local|mutable|register|__inline|__forceinline|__declspec\s*\([^()]*\)|__attribute__\s*\(\((?:[^()]|\([^()]*\))*\)\))(?![A-Za-z0-9_$]))+/;
+
+const TS_KEYWORDS_BEFORE_NAME = new Set([
+  'type', 'interface', 'class', 'enum', 'namespace', 'module', 'import', 'declare', 'extends',
+  'implements', 'abstract',
+]);
+
+/**
+ * Words that can never appear inside a *type*, but do appear right before a call
+ * that is the body of a statement:
+ *
+ *   else square_of_distance(x, y, z);
+ *   return compute(a, b);
+ *   if (ready) flush();
+ *
+ * The backwards return-type scan happily walks over `else`, so without this
+ * guard `else` was parsed as the return type and the call never resolved to its
+ * declaration (which also made the call site unreorderable).
+ */
+const NOT_A_TYPE_WORD =
+  /\b(?:else|return|do|case|default|goto|throw|break|continue|if|while|for|switch|sizeof|new|delete|co_return|co_await|co_yield|using|namespace|typedef|public|private|protected|operator|this|template|static_assert|friend)\b/;
+
+/**
+ * @typedef {Object} Param
+ * @property {number} index
+ * @property {string} text        full parameter text
+ * @property {number} start
+ * @property {number} end
+ * @property {string} name        '' when the parameter has no name
+ * @property {number} nameStart   -1 when unnamed
+ * @property {number} nameEnd
+ * @property {string} type
+ * @property {number} typeStart
+ * @property {number} typeEnd
+ * @property {number} nameInsertPos where a name would be inserted when unnamed
+ * @property {string} suffix      e.g. '[3]' or ': 3' (bitfield)
+ * @property {string} defaultValue
+ * @property {boolean} optional
+ * @property {boolean} variadic
+ * @property {'named'|'unnamed'|'pattern'} mode
+ */
+
+/**
+ * @typedef {Object} FunctionModel
+ * @property {string} name
+ * @property {number} nameStart
+ * @property {number} nameEnd
+ * @property {string} qualifier      e.g. 'Foo::'
+ * @property {number} headStart
+ * @property {number} headEnd
+ * @property {{text: string, start: number, end: number}} returnType
+ * @property {'before'|'after'} returnTypePosition
+ * @property {Param[]} params
+ * @property {number} paramListOpen
+ * @property {number} paramListClose
+ * @property {'definition'|'declaration'|'arrow'} kind
+ * @property {'function'|'method'|'arrow'|'constructor'} syntax
+ * @property {number} bodyStart
+ * @property {number} bodyEnd
+ * @property {'cpp'|'ts'} style
+ */
+
+/* ------------------------------------------------------------------ */
+/* small helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+/** First index >= start with a code character, or `end`. */
+function nextCode(text, mask, start, end) {
+  let i = start;
+  while (i < end && mask[i] !== KIND.CODE) i++;
+  return i;
+}
+
+/** First code character at or after `start` (skipping ws/comments), or -1. */
+function nextSignificant(text, mask, start, limit = text.length) {
+  let i = start;
+  while (i < limit) {
+    if (mask[i] !== KIND.CODE) {
+      i++;
+      continue;
+    }
+    if (/\s/.test(text[i])) {
+      i++;
+      continue;
+    }
+    return i;
+  }
+  return -1;
+}
+
+/** Index of the first top-level `ch` in [start, end), or -1. */
+function findTopLevelChar(text, mask, start, end, ch, { angles = false } = {}) {
+  let depth = 0;
+  let angleDepth = 0;
+  let prevSig = '';
+  for (let i = start; i < end; i++) {
+    if (mask[i] !== KIND.CODE) {
+      let j = i;
+      while (j < end && mask[j] !== KIND.CODE) j++;
+      i = j - 1;
+      continue;
+    }
+    const c = text[i];
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') {
+      if (depth > 0) depth--;
+    } else if (angles && depth === 0) {
+      if (c === '<' && (isWordChar(prevSig) || prevSig === '>' || prevSig === ':')) angleDepth++;
+      else if (c === '>' && angleDepth > 0) angleDepth--;
+    }
+    if (c === ch && depth === 0 && angleDepth === 0) {
+      // do not mistake ==, <=, >=, != , => or :: for the operator we want
+      const nextChar = text[i + 1];
+      if (ch === '=' && (nextChar === '=' || nextChar === '>')) {
+        prevSig = c;
+        continue;
+      }
+      if ((c === '=' || c === '>') && '=!<>+-*/%&|^'.includes(text[i - 1])) {
+        prevSig = c;
+        continue;
+      }
+      if (ch === ':' && (text[i + 1] === ':' || text[i - 1] === ':')) {
+        prevSig = c;
+        continue;
+      }
+      return i;
+    }
+    if (!/\s/.test(c)) prevSig = c;
+  }
+  return -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* parameter parsing                                                   */
+/* ------------------------------------------------------------------ */
+
+/** @returns {Param|null} */
+function makeParam(text, index, start, end) {
+  return {
+    index,
+    text: text.slice(start, end),
+    start,
+    end,
+    name: '',
+    nameStart: -1,
+    nameEnd: -1,
+    type: '',
+    typeStart: start,
+    typeEnd: start,
+    nameInsertPos: start,
+    suffix: '',
+    defaultValue: '',
+    optional: false,
+    variadic: false,
+    mode: PARAM_MODES.unnamed,
+  };
+}
+
+function isAllTypeWords(text) {
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return false;
+  return words.every((word) => CPP_TYPE_WORDS.has(word.replace(/[*&]+$/, '')));
+}
+
+/**
+ * Locate the declarator name inside a C/C++ parameter chunk.
+ * @returns {{start:number,end:number}|null} name range
+ */
+function findCppDeclaratorName(text, mask, start, end) {
+  let depth = 0;
+  for (let i = end - 1; i >= start; i--) {
+    if (mask[i] !== KIND.CODE) continue;
+    const ch = text[i];
+    if (ch === ')' || ch === ']' || ch === '}') {
+      depth++;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') {
+      if (depth > 0) depth--;
+      continue;
+    }
+    if (depth > 0 || !isWordChar(ch)) continue;
+
+    let wordStart = i;
+    while (wordStart > start && isWordChar(text[wordStart - 1])) wordStart--;
+    const token = text.slice(wordStart, i + 1);
+    if (/^[0-9]/.test(token)) continue;
+
+    const before = text.slice(start, wordStart);
+    const prevChar = before.replace(/\s+$/, '').slice(-1);
+    const tail = text.slice(i + 1, end);
+
+    // `std::string` — the token is the tail of a qualified type, not a name.
+    if (prevChar === ':') return null;
+    // `MyType*`, `MyType&&` — trailing declarator punctuation means no name.
+    if (!/^(?:\s*\[[^\]]*\]\s*)*(?::\s*\d+\s*)?$/.test(tail)) return null;
+    // Nothing precedes the token: the chunk is a bare type.
+    if (before.trim() === '') return null;
+    // `unsigned long`, `const int` — type keywords are never names.
+    if (CPP_TYPE_WORDS.has(token) && isAllTypeWords(before)) return null;
+    return { start: wordStart, end: i + 1 };
+  }
+  return null;
+}
+
+function parseCppParam(text, mask, start, end, index) {
+  const param = makeParam(text, index, start, end);
+
+  // default argument
+  const eq = findTopLevelChar(text, mask, start, end, '=', { angles: true });
+  let contentEnd = end;
+  if (eq > 0) {
+    const value = trimRange(text, eq + 1, end);
+    param.defaultValue = value.text;
+    contentEnd = eq;
+  }
+
+  const content = trimRange(text, start, contentEnd);
+  if (content.start >= content.end) return param;
+  const inner = text.slice(content.start, content.end);
+
+  // `...` alone (C varargs) or a trailing `...` pack
+  if (inner === '...') {
+    param.variadic = true;
+    param.type = '...';
+    param.typeStart = content.start;
+    param.typeEnd = content.end;
+    param.nameInsertPos = content.end;
+    return param;
+  }
+
+  const nameRange = findCppDeclaratorName(text, mask, content.start, content.end);
+  if (!nameRange) {
+    param.type = inner;
+    param.typeStart = content.start;
+    param.typeEnd = content.end;
+    param.nameInsertPos = content.end;
+    param.mode = inner.includes('...') ? PARAM_MODES.unnamed : PARAM_MODES.unnamed;
+    param.variadic = /\.\.\.\s*$/.test(inner);
+    return param;
+  }
+
+  const typeRange = trimRange(text, content.start, nameRange.start);
+  const suffixRange = trimRange(text, nameRange.end, content.end);
+
+  param.name = text.slice(nameRange.start, nameRange.end);
+  param.nameStart = nameRange.start;
+  param.nameEnd = nameRange.end;
+  param.type = typeRange.text;
+  param.typeStart = typeRange.start;
+  param.typeEnd = typeRange.end;
+  param.nameInsertPos = nameRange.start;
+  param.suffix = suffixRange.text;
+  param.mode = PARAM_MODES.named;
+  if (param.suffix.startsWith(':')) param.optional = true;
+  return param;
+}
+
+function parseTsParam(text, mask, start, end, index) {
+  const param = makeParam(text, index, start, end);
+
+  const eq = findTopLevelChar(text, mask, start, end, '=');
+  let contentEnd = end;
+  if (eq > 0) {
+    const value = trimRange(text, eq + 1, end);
+    param.defaultValue = value.text;
+    contentEnd = eq;
+  }
+
+  const content = trimRange(text, start, contentEnd);
+  if (content.start >= content.end) return param;
+
+  const colon = findTopLevelChar(text, mask, content.start, content.end, ':');
+
+  let nameStart = content.start;
+  let nameEnd = colon > 0 ? colon : content.end;
+  const nameRange = trimRange(text, nameStart, nameEnd);
+
+  let typeText = '';
+  if (colon > 0) {
+    const typeRange = trimRange(text, colon + 1, content.end);
+    typeText = typeRange.text;
+    param.typeStart = typeRange.start;
+    param.typeEnd = typeRange.end;
+  } else {
+    param.typeStart = content.start;
+    param.typeEnd = content.start;
+  }
+  param.type = typeText;
+
+  let rawName = text.slice(nameRange.start, nameRange.end);
+  // `...rest`
+  if (rawName.startsWith('...')) {
+    param.variadic = true;
+    rawName = rawName.slice(3).trimStart();
+    nameStart = nameRange.end - rawName.length;
+  }
+  // `name?: T` / `name!: T`
+  if (rawName.endsWith('?') || rawName.endsWith('!')) {
+    param.optional = rawName.endsWith('?');
+    rawName = rawName.slice(0, -1).trimEnd();
+    nameEnd = nameStart + rawName.length;
+  }
+
+  param.name = rawName;
+  param.nameInsertPos = nameStart;
+  if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(rawName)) {
+    param.nameStart = nameStart;
+    param.nameEnd = nameEnd;
+    param.mode = PARAM_MODES.named;
+  } else if (rawName.length > 0) {
+    // destructuring pattern or similar: displayed but not directly renameable
+    param.nameStart = nameStart;
+    param.nameEnd = nameEnd;
+    param.mode = PARAM_MODES.pattern;
+  }
+  return param;
+}
+
+/**
+ * @returns {{params: Param[], chunks: {start:number,end:number}[]}}
+ */
+export function parseParamList(text, mask, style, open, close) {
+  /** @type {Param[]} */
+  const params = [];
+  if (open < 0 || close < 0 || close <= open + 1) {
+    return { params, chunks: [] };
+  }
+  const chunks = splitTopLevel(text, open + 1, close, mask, { angles: true });
+  for (const chunk of chunks) {
+    const trimmed = trimRange(text, chunk.start, chunk.end);
+    if (trimmed.start >= trimmed.end) continue;
+    const param =
+      style === 'cpp'
+        ? parseCppParam(text, mask, trimmed.start, trimmed.end, params.length)
+        : parseTsParam(text, mask, trimmed.start, trimmed.end, params.length);
+    if (!param) continue;
+    params.push(param);
+  }
+  // C/C++ `f(void)` means "no parameters"
+  if (
+    style === 'cpp' &&
+    params.length === 1 &&
+    params[0].mode === PARAM_MODES.unnamed &&
+    params[0].type === 'void'
+  ) {
+    return { params: [], chunks: [] };
+  }
+  return { params, chunks };
+}
+
+/* ------------------------------------------------------------------ */
+/* post-parameter classification                                       */
+/* ------------------------------------------------------------------ */
+
+/** Scan forward to the `{` that opens the body, ignoring () [] <> */
+function scanToBody(text, mask, start) {
+  let depth = 0;
+  for (let i = start; i < text.length; i++) {
+    if (mask[i] !== KIND.CODE) {
+      let j = i;
+      while (j < text.length && mask[j] !== KIND.CODE) j++;
+      i = j - 1;
+      continue;
+    }
+    const ch = text[i];
+    if (ch === '(' || ch === '[') depth++;
+    else if (ch === ')' || ch === ']') {
+      if (depth > 0) depth--;
+    } else if (depth === 0) {
+      if (ch === '{') return i;
+      if (ch === ';') return -1;
+      if (ch === '}') return -1;
+    }
+  }
+  return -1;
+}
+
+/** `-> ret` trailing return type used by C++11 functions: returns range after `->`. */
+function parseTrailingReturn(text, mask, start) {
+  let i = start;
+  let angleDepth = 0;
+  while (i < text.length) {
+    if (mask[i] !== KIND.CODE) {
+      i++;
+      continue;
+    }
+    const ch = text[i];
+    if (ch === '<') angleDepth++;
+    else if (ch === '>' && angleDepth > 0) angleDepth--;
+    else if (angleDepth === 0 && (ch === '{' || ch === ';')) break;
+    i++;
+  }
+  const range = trimRange(text, start, i);
+  return range.start >= range.end ? null : range;
+}
+
+const CPP_POST_MODIFIERS = ['const', 'volatile', 'override', 'final', 'noexcept', 'throw'];
+
+function classifyAfterParamsCpp(text, mask, index) {
+  let i = index;
+  for (let guard = 0; guard < 64; guard++) {
+    const p = nextSignificant(text, mask, i);
+    if (p < 0) return null;
+    const ch = text[p];
+
+    if (ch === ';') return { kind: 'declaration', returnType: null, end: p + 1 };
+    if (ch === '{') return { kind: 'definition', returnType: null, bodyOpen: p };
+    if (ch === '=') return { kind: 'declaration', returnType: null, end: p + 1 };
+    if (ch === ':') {
+      const bodyOpen = scanToBody(text, mask, p + 1);
+      return bodyOpen < 0
+        ? { kind: 'declaration', returnType: null, end: p + 1 }
+        : { kind: 'definition', returnType: null, bodyOpen };
+    }
+    if (text.startsWith('->', p)) {
+      const range = parseTrailingReturn(text, mask, p + 2);
+      if (!range) return null;
+      const after = nextSignificant(text, mask, range.end);
+      if (after < 0) return null;
+      if (text[after] === '{') return { kind: 'definition', returnType: range, bodyOpen: after };
+      if (text[after] === ';') return { kind: 'declaration', returnType: range, end: after + 1 };
+      i = after;
+      continue;
+    }
+    if (text.startsWith('[[', p)) {
+      const close = text.indexOf(']]', p);
+      if (close < 0) return null;
+      i = close + 2;
+      continue;
+    }
+    let matched = false;
+    for (const modifier of CPP_POST_MODIFIERS) {
+      if (text.startsWith(modifier, p) && !isWordChar(text[p + modifier.length])) {
+        let after = p + modifier.length;
+        const q = nextSignificant(text, mask, after);
+        if (text[q] === '(') {
+          const close = matchClose(text, q, mask);
+          if (close < 0) return null;
+          after = close + 1;
+        }
+        i = after;
+        matched = true;
+        break;
+      }
+    }
+    if (matched) continue;
+    if (text.startsWith('&&', p) || ch === '&') {
+      i = p + (text.startsWith('&&', p) ? 2 : 1);
+      continue;
+    }
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Parse a TS return type annotation starting right after the `:`.
+ * Stops at the body `{` or `;` that belongs to the function itself.
+ * When `stopAtArrow` is set the annotation ends at the `=>` of an arrow
+ * function (the arrow is not part of the type).
+ */
+function parseTsReturnType(text, mask, start, { stopAtArrow = false } = {}) {
+  let depth = 0;
+  let angleDepth = 0;
+  let i = start;
+  let lastSig = ':';
+  while (i < text.length) {
+    if (mask[i] !== KIND.CODE) {
+      i++;
+      continue;
+    }
+    const ch = text[i];
+    if (ch === '(' || ch === '[') {
+      depth++;
+    } else if (ch === ')' || ch === ']') {
+      if (depth === 0) break;
+      depth--;
+    } else if (ch === '<') {
+      angleDepth++;
+    } else if (ch === '>' && angleDepth > 0) {
+      angleDepth--;
+    } else if (depth === 0 && angleDepth === 0) {
+      if (ch === '{') {
+        const objectType = [':', '|', '&', '(', ',', '<'].includes(lastSig);
+        if (objectType) {
+          const close = matchClose(text, i, mask, '{', '}');
+          if (close < 0) break;
+          i = close + 1;
+          lastSig = '}';
+          continue;
+        }
+        break;
+      }
+      if (ch === ';') break;
+      if (ch === '=' && text[i + 1] === '>') {
+        if (stopAtArrow) break;
+        // `() => void` inside a function type: keep it as part of the type
+        lastSig = '>';
+        i += 2;
+        continue;
+      }
+      if (ch === '=') break;
+    }
+    if (!/\s/.test(ch)) lastSig = ch;
+    i++;
+  }
+  const range = trimRange(text, start, i);
+  return range.start >= range.end ? null : range;
+}
+
+function classifyAfterParamsTs(text, mask, index) {
+  let i = skipSpaceForward(text, index);
+  let returnType = null;
+  if (text[i] === ':') {
+    returnType = parseTsReturnType(text, mask, i + 1);
+    if (!returnType) return null;
+    i = skipSpaceForward(text, returnType.end);
+  }
+  if (text[i] === '{') return { kind: 'definition', returnType, bodyOpen: i };
+  if (text[i] === ';') return { kind: 'declaration', returnType, end: i + 1 };
+  if (text.startsWith('=>', i)) return { kind: 'arrow', returnType, arrowAt: i };
+  return null;
+}
+
+/* ------------------------------------------------------------------ */
+/* C++ declaration prefix → return type                                */
+/* ------------------------------------------------------------------ */
+
+/** Start of the declaration head (return type + specifiers) that precedes `nameAt`. */
+function declarationHeadStart(text, mask, nameAt) {
+  let depth = 0;
+  let i = nameAt - 1;
+  while (i >= 0) {
+    if (mask[i] !== KIND.CODE) {
+      let j = i;
+      while (j >= 0 && mask[j] !== KIND.CODE) j--;
+      // A comment between the type and the name: keep scanning before it.
+      i = j;
+      continue;
+    }
+    const ch = text[i];
+    if (ch === ')' || ch === ']' || ch === '>') depth++;
+    else if (ch === '(' || ch === '[' || ch === '<') {
+      if (depth === 0) break;
+      depth--;
+    } else if (depth === 0) {
+      if (ch === ';' || ch === '{' || ch === '}' || ch === '=') break;
+      if (ch === ':') {
+        // `public:` / `case x:` is a statement boundary, but `std::string` is not.
+        if (text[i - 1] !== ':' && text[i + 1] !== ':') break;
+      }
+    }
+    i--;
+  }
+  return i + 1;
+}
+
+function stripPrefixSpecifiers(text, mask, start, end) {
+  let cursor = start;
+  for (let guard = 0; guard < 16; guard++) {
+    cursor = nextCode(text, mask, cursor, end);
+    const rest = text.slice(cursor, end);
+    const templateMatch = rest.match(/^\s*template\s*</);
+    if (templateMatch) {
+      const open = cursor + rest.indexOf('<');
+      const close = matchClose(text, open, mask, '<', '>');
+      if (close < 0) break;
+      cursor = close + 1;
+      continue;
+    }
+    const attrMatch = rest.match(/^\s*\[\[/);
+    if (attrMatch) {
+      const close = text.indexOf(']]', cursor);
+      if (close < 0) break;
+      cursor = close + 2;
+      continue;
+    }
+    const specMatch = rest.match(CPP_PREFIX_SPECIFIERS);
+    if (specMatch && specMatch[0].length > 0) {
+      cursor += specMatch[0].length;
+      continue;
+    }
+    const externMatch = rest.match(/^\s*extern\s*"[^"]*"/);
+    if (externMatch) {
+      cursor += externMatch[0].length;
+      continue;
+    }
+    break;
+  }
+  return trimRange(text, cursor, end);
+}
+
+/* ------------------------------------------------------------------ */
+/* declaration parsing                                                 */
+/* ------------------------------------------------------------------ */
+
+/** Words that must not directly precede a function name for `name(` to be a declaration. */
+function previousWord(text, mask, nameStart) {
+  const p = skipSpaceBackward(text, nameStart);
+  if (p <= 0) return '';
+  let end = p;
+  let start = end;
+  while (start > 0 && isWordChar(text[start - 1])) start--;
+  if (start === end) return '';
+  return text.slice(start, end);
+}
+
+function hasFunctionKeyword(text, mask, nameStart) {
+  const word = previousWord(text, mask, nameStart);
+  if (word === 'function') return true;
+  // `export default async function name(` etc.
+  const before = text.slice(Math.max(0, nameStart - 120), nameStart);
+  return /\bfunction\s*$/.test(before.replace(/\s+$/, '')) || /\bfunction\s+$/.test(before);
+}
+
+/**
+ * Try to read a declaration whose name occupies [nameStart, nameEnd).
+ * @returns {FunctionModel|null}
+ */
+export function parseDeclaration(text, mask, info, nameStart, nameEnd) {
+  if (mask[nameStart] !== KIND.CODE) return null;
+  const name = text.slice(nameStart, nameEnd);
+  if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name)) return null;
+
+  const style = info.style;
+
+  // TS: `const x = ...` is not a declaration of a function called x.
+  const beforeWord = previousWord(text, mask, nameStart);
+  if (style === 'ts' && TS_KEYWORDS_BEFORE_NAME.has(beforeWord)) return null;
+
+  let p = skipSpaceForward(text, nameEnd);
+
+  // C++ template arguments on the name itself, e.g. `void Foo<T>::bar(...)`
+  if (style === 'cpp' && text[p] === '<') {
+    const close = matchClose(text, p, mask, '<', '>');
+    if (close > 0) p = skipSpaceForward(text, close + 1);
+  }
+
+  if (text[p] === '(') {
+    return parseParenDeclaration(text, mask, info, { name, nameStart, nameEnd, openParen: p, style });
+  }
+
+  if (style === 'ts' && text[p] === '=' && text[p + 1] !== '=' && text[p + 1] !== '>') {
+    return parseArrowDeclaration(text, mask, info, { name, nameStart, nameEnd, eqAt: p });
+  }
+
+  return null;
+}
+
+function parseParenDeclaration(text, mask, info, { name, nameStart, nameEnd, openParen, style }) {
+  const close = matchClose(text, openParen, mask);
+  if (close < 0) return null;
+
+  const after =
+    style === 'cpp'
+      ? classifyAfterParamsCpp(text, mask, close + 1)
+      : classifyAfterParamsTs(text, mask, close + 1);
+  if (!after) return null;
+
+  // Reject call statements such as `f(a);` / `foo(x) { }` that have no return type.
+  let qualifier = '';
+  let returnType = { text: '', start: nameStart, end: nameStart };
+  let headStart = nameStart;
+  let isMethod = false;
+
+  if (style === 'cpp') {
+    const qualifierMatch = text
+      .slice(Math.max(0, nameStart - 240), nameStart)
+      .match(/(?:[A-Za-z_$][\w$]*\s*::\s*)+$/);
+    if (qualifierMatch) {
+      qualifier = qualifierMatch[0].trim();
+      headStart = nameStart - qualifierMatch[0].length;
+    }
+    const prefixStart = declarationHeadStart(text, mask, headStart);
+    const typeRange = stripPrefixSpecifiers(text, mask, prefixStart, headStart);
+    // `else f(x);` / `return f(x);`: what precedes the name is a statement
+    // keyword, not a type, so this is a call and not a declaration.
+    if (NOT_A_TYPE_WORD.test(typeRange.text)) return null;
+    returnType = { text: typeRange.text, start: typeRange.start, end: typeRange.end };
+    headStart = prefixStart;
+
+    const hasPrefixType = returnType.text.length > 0;
+    if (!hasPrefixType && !qualifier) return null;
+    if (!hasPrefixType && qualifier) {
+      // constructor: `Foo::Foo(...)`
+    } else if (!hasPrefixType) {
+      return null;
+    }
+  } else {
+    if (after.returnType) {
+      returnType = {
+        text: after.returnType.text !== undefined
+          ? after.returnType.text
+          : text.slice(after.returnType.start, after.returnType.end),
+        start: after.returnType.start,
+        end: after.returnType.end,
+      };
+    }
+    const hasKeyword = hasFunctionKeyword(text, mask, nameStart);
+    if (after.kind === 'declaration' && !returnType.text && !hasKeyword) {
+      return null;
+    }
+    if (after.kind === 'definition' && !hasKeyword) isMethod = true;
+  }
+
+  if (after.kind !== 'definition' && after.kind !== 'arrow') {
+    // A `{`-less TS declaration must be introduced by `function` or carry a type.
+    if (style === 'ts' && !hasFunctionKeyword(text, mask, nameStart) && !returnType.text) return null;
+  }
+
+  const { params, chunks } = parseParamList(text, mask, style, openParen, close);
+
+  let bodyStart = -1;
+  let bodyEnd = -1;
+  if (after.kind === 'definition') {
+    bodyStart = after.bodyOpen;
+    bodyEnd = matchClose(text, bodyStart, mask, '{', '}');
+  }
+
+  const syntax = qualifier || isMethod ? 'method' : 'function';
+  return {
+    name,
+    nameStart,
+    nameEnd,
+    qualifier,
+    headStart,
+    headEnd: Math.max(close + 1, returnType.end),
+    returnType,
+    returnTypePosition: style === 'ts' ? 'after' : 'before',
+    params,
+    paramChunks: chunks,
+    paramListOpen: openParen,
+    paramListClose: close,
+    kind: after.kind === 'arrow' ? 'arrow' : after.kind,
+    syntax: !returnType.text && qualifier ? 'constructor' : syntax,
+    bodyStart,
+    bodyEnd,
+    style,
+  };
+}
+
+function parseArrowDeclaration(text, mask, info, { name, nameStart, nameEnd, eqAt }) {
+  let i = skipSpaceForward(text, eqAt + 1);
+  if (text.startsWith('async', i) && !isWordChar(text[i + 5])) i = skipSpaceForward(text, i + 5);
+
+  if (text[i] === '(') {
+    const close = matchClose(text, i, mask);
+    if (close < 0) return null;
+    let p = skipSpaceForward(text, close + 1);
+    let returnType = { text: '', start: close + 1, end: close + 1 };
+    if (text[p] === ':') {
+      const range = parseTsReturnType(text, mask, p + 1, { stopAtArrow: true });
+      if (!range) return null;
+      returnType = { text: text.slice(range.start, range.end), start: range.start, end: range.end };
+      p = skipSpaceForward(text, range.end);
+    }
+    if (!text.startsWith('=>', p)) return null;
+    const body = arrowBody(text, mask, p + 2);
+    const { params, chunks } = parseParamList(text, mask, 'ts', i, close);
+    return {
+      name,
+      nameStart,
+      nameEnd,
+      qualifier: '',
+      headStart: nameStart,
+      headEnd: Math.max(close + 1, returnType.end),
+      returnType,
+      returnTypePosition: 'after',
+      params,
+      paramChunks: chunks,
+      paramListOpen: i,
+      paramListClose: close,
+      kind: 'arrow',
+      syntax: 'arrow',
+      bodyStart: body.start,
+      bodyEnd: body.end,
+      style: 'ts',
+    };
+  }
+
+  // single unparenthesised parameter:  const f = a => ...
+  const word = findWordAt(text, i);
+  if (!word) return null;
+  const p = skipSpaceForward(text, word.end);
+  let returnType = { text: '', start: word.end, end: word.end };
+  let arrowAt = p;
+  if (text[p] === ':') {
+    // ambiguous with `x => ...` — a type annotation needs a parenthesised param list
+    return null;
+  }
+  if (!text.startsWith('=>', arrowAt)) return null;
+  const body = arrowBody(text, mask, arrowAt + 2);
+  return {
+    name,
+    nameStart,
+    nameEnd,
+    qualifier: '',
+    headStart: nameStart,
+    headEnd: word.end,
+    returnType,
+    returnTypePosition: 'after',
+    params: [
+      {
+        index: 0,
+        text: word.word,
+        start: word.start,
+        end: word.end,
+        name: word.word,
+        nameStart: word.start,
+        nameEnd: word.end,
+        type: '',
+        typeStart: word.start,
+        typeEnd: word.start,
+        nameInsertPos: word.start,
+        suffix: '',
+        defaultValue: '',
+        optional: false,
+        variadic: false,
+        mode: PARAM_MODES.named,
+      },
+    ],
+    paramChunks: [{ start: word.start, end: word.end }],
+    paramListOpen: -1,
+    paramListClose: -1,
+    kind: 'arrow',
+    syntax: 'arrow',
+    bodyStart: body.start,
+    bodyEnd: body.end,
+    style: 'ts',
+  };
+}
+
+function arrowBody(text, mask, start) {
+  const i = skipSpaceForward(text, start);
+  if (text[i] === '{') {
+    const close = matchClose(text, i, mask, '{', '}');
+    return { start: i, end: close < 0 ? text.length : close + 1 };
+  }
+  // expression body: up to `;` or an unbalanced `)` / `,` / `}`
+  let depth = 0;
+  for (let k = i; k < text.length; k++) {
+    if (mask[k] !== KIND.CODE) continue;
+    const ch = text[k];
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') {
+      if (depth === 0) return { start: i, end: k };
+      depth--;
+    } else if (ch === ';' && depth === 0) {
+      return { start: i, end: k };
+    }
+  }
+  return { start: i, end: text.length };
+}
+
+/* ------------------------------------------------------------------ */
+/* public entry points                                                 */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Find every declaration of `name` in the document.
+ * @returns {FunctionModel[]}
+ */
+export function findDeclarations(text, mask, info, name) {
+  const models = [];
+  const pattern = new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'g');
+  let match;
+  while ((match = pattern.exec(text)) !== null) {
+    if (mask[match.index] !== KIND.CODE) continue;
+    const model = parseDeclaration(text, mask, info, match.index, match.index + name.length);
+    if (model) models.push(model);
+  }
+  return dedupeModels(models);
+}
+
+function dedupeModels(models) {
+  const seen = new Set();
+  const out = [];
+  for (const model of models) {
+    const key = `${model.nameStart}:${model.paramListClose}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(model);
+  }
+  return out;
+}
+
+/**
+ * @typedef {Object} Analysis
+ * @property {boolean} ok
+ * @property {string} [code] machine-readable failure code
+ * @property {string} [message] human readable failure message
+ * @property {string} langId
+ * @property {import('./lang.js').MaskCache|Uint8Array} mask
+ * @property {FunctionModel} [model]
+ * @property {FunctionModel[]} [declarations]
+ * @property {boolean} multipleDeclarations
+ */
+
+/**
+ * Main entry point: analyse the document around `offset`.
+ * @param {string} text
+ * @param {number} offset
+ * @param {string} langId
+ * @param {Uint8Array} [cachedMask]
+ * @returns {Analysis}
+ */
+export function analyzeAt(text, offset, langId, cachedMask) {
+  const info = langInfo(langId);
+  const mask = cachedMask || classifyCode(text, info.family);
+  const base = { langId, mask, info, declarations: [], multipleDeclarations: false };
+
+  const word = findWordAt(text, offset);
+  if (!word) {
+    return {
+      ...base,
+      ok: false,
+      code: 'no-identifier',
+      message: m('core.cursor.placeOnName'),
+    };
+  }
+
+  const direct = parseDeclaration(text, mask, info, word.start, word.end);
+  let model = direct;
+
+  if (!model) {
+    // Cursor may be on a call site: look for the matching declaration.
+    const declarations = findDeclarations(text, mask, info, word.word);
+    if (declarations.length === 0) {
+      return {
+        ...base,
+        ok: false,
+        code: 'not-a-function',
+        message: m('core.cursor.notFunction', { word: word.word }),
+      };
+    }
+    model = pickDeclarationByCursor(text, mask, declarations, offset);
+    return {
+      ...base,
+      ok: true,
+      model,
+      declarations,
+      multipleDeclarations: declarations.length > 1,
+      fromCallSite: true,
+    };
+  }
+
+  const declarations = findDeclarations(text, mask, info, model.name);
+  return {
+    ...base,
+    ok: true,
+    model,
+    declarations,
+    multipleDeclarations: declarations.length > 1,
+    fromCallSite: false,
+  };
+}
+
+/** Prefer the overload whose parenthesis range contains the cursor. */
+function pickDeclarationByCursor(text, mask, declarations, offset) {
+  for (const decl of declarations) {
+    if (decl.paramListOpen < 0) continue;
+    if (offset > decl.paramListOpen && offset <= decl.paramListClose) return decl;
+  }
+  for (const decl of declarations) {
+    if (decl.bodyStart >= 0 && offset > decl.bodyStart && offset <= decl.bodyEnd) return decl;
+  }
+  return declarations[0];
+}

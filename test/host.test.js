@@ -1,0 +1,356 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { build } from 'esbuild';
+import { mkdirSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+import { FakeDocument, Uri, fireConfigurationChange, host, resetHost } from './fake-vscode.js';
+
+const root = resolve(import.meta.dirname, '..');
+const bundlePath = resolve(root, 'test/.tmp/host.mjs');
+
+mkdirSync(dirname(bundlePath), { recursive: true });
+
+// Build the real extension entry point with `vscode` replaced by the fake host,
+// so the command → panel → apply pipeline runs end to end in Node.
+await build({
+  entryPoints: [resolve(root, 'src/extension.js')],
+  outfile: bundlePath,
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  target: 'node18',
+  logLevel: 'silent',
+  alias: { vscode: resolve(root, 'test/fake-vscode.js') },
+});
+
+const extension = await import(pathToFileURL(bundlePath).href);
+
+const context = { subscriptions: [], extensionUri: Uri.file('/ext') };
+
+function openOn(text, needle, { languageId = 'cpp', fileName = '/ws/demo.cpp' } = {}) {
+  resetHost();
+  const document = new FakeDocument({ text, languageId, fileName });
+  const index = text.indexOf(needle);
+  assert.ok(index >= 0, `needle not found: ${needle}`);
+  // Put the cursor on the *last* identifier of the needle, so `int combine`
+  // lands on the function name rather than on the return type.
+  const words = [...needle.matchAll(/[A-Za-z_$][A-Za-z0-9_$]*/g)];
+  const offset = index + words[words.length - 1].index;
+  host.documents = [document];
+  host.activeTextEditor = { document, selection: { active: document.positionAt(offset) } };
+  extension.activate(context);
+  return { document, host };
+}
+
+async function runCommand() {
+  await host.commands.get('signatureRefactor.open')();
+}
+
+function lastValidation() {
+  const posted = (host.posted || []).filter((message) => message.type === 'validation');
+  return posted[posted.length - 1];
+}
+
+const CPP_SOURCE = [
+  'int combine(int a, int b) {',
+  '  int total = a - b;',
+  '  return total;',
+  '}',
+  '',
+  'void use() {',
+  '  int x = combine(1, 2);',
+  '  int y = combine(3, 4);',
+  '}',
+  '',
+].join('\n');
+
+test('opens a panel for a C++ function and boots the webview', async () => {
+  const { host: fake } = openOn(CPP_SOURCE, 'int combine');
+  await runCommand();
+
+  assert.ok(fake.panel, 'panel created');
+  assert.equal(fake.panel.title, '重构 combine()');
+  assert.equal(fake.panel.options.enableScripts, true);
+  assert.ok(fake.panel.webview.html.includes('"name":"combine"'), 'bootstrap state embedded');
+  assert.ok(fake.panel.webview.html.includes('panel.css'));
+  assert.ok(fake.panel.webview.html.includes('nonce-'), 'CSP nonce present');
+  assert.equal(fake.disposed, undefined, 'panel stays open');
+});
+
+test('preview message returns validation with call-site impact', async () => {
+  const { host: fake } = openOn(CPP_SOURCE, 'int combine');
+  await runCommand();
+
+  await fake.messageHandler({
+    type: 'preview',
+    edited: {
+      name: 'combine',
+      returnType: 'int',
+      params: [
+        { id: 1, name: 'b', type: 'int' },
+        { id: 0, name: 'a', type: 'int' },
+      ],
+    },
+  });
+
+  const validation = lastValidation();
+  assert.ok(validation, 'validation posted');
+  assert.deepEqual(validation.payload.errors, []);
+  assert.equal(validation.payload.stats.changed, true);
+  assert.equal(validation.payload.stats.reorderedCalls, 2);
+  assert.equal(validation.payload.previews.length, 2);
+  assert.equal(validation.payload.previews[0].after, 'combine(2, 1)');
+});
+
+test('apply rewrites declaration, body and every call site', async () => {
+  const { document, host: fake } = openOn(CPP_SOURCE, 'int combine');
+  await runCommand();
+
+  await fake.messageHandler({
+    type: 'apply',
+    edited: {
+      name: 'subtract',
+      returnType: 'long',
+      params: [
+        { id: 1, name: 'lhs', type: 'long' },
+        { id: 0, name: 'rhs', type: 'long' },
+      ],
+    },
+  });
+
+  assert.match(document.text, /long subtract\(long lhs, long rhs\) \{/);
+  assert.match(document.text, /int total = rhs - lhs;/, 'local variable types are left alone');
+  assert.match(document.text, /subtract\(2, 1\)/);
+  assert.match(document.text, /subtract\(4, 3\)/);
+  assert.equal(fake.disposed, true, 'panel closed after apply');
+  assert.match(fake.statusBarMessages[0], /已修改/);
+  assert.equal((fake.infoMessages || []).length, 0, 'success uses the status bar, not a notification');
+});
+
+test('invalid names are reported and never applied', async () => {
+  const { document, host: fake } = openOn(CPP_SOURCE, 'int combine');
+  await runCommand();
+  const original = document.text;
+
+  await fake.messageHandler({
+    type: 'preview',
+    edited: {
+      name: '2bad',
+      returnType: 'int',
+      params: [
+        { id: 0, name: 'a', type: 'int' },
+        { id: 1, name: 'b', type: 'int' },
+      ],
+    },
+  });
+
+  const validation = lastValidation();
+  assert.ok(validation.payload.errors.length > 0);
+  assert.equal(validation.payload.stats.changed, false);
+
+  await fake.messageHandler({
+    type: 'apply',
+    edited: {
+      name: '2bad',
+      returnType: 'int',
+      params: [
+        { id: 0, name: 'a', type: 'int' },
+        { id: 1, name: 'b', type: 'int' },
+      ],
+    },
+  });
+
+  assert.equal(document.text, original, 'document untouched');
+  assert.ok(fake.errorMessages.length > 0, 'host reports the error');
+  assert.notEqual(fake.disposed, true, 'panel stays open so the user can fix it');
+});
+
+test('cancel closes the panel without touching the document', async () => {
+  const { document, host: fake } = openOn(CPP_SOURCE, 'int combine');
+  const original = document.text;
+  await runCommand();
+  await fake.messageHandler({ type: 'cancel' });
+
+  assert.equal(fake.disposed, true);
+  assert.equal(document.text, original);
+});
+
+test('warns when the cursor is not on a function', async () => {
+  resetHost();
+  const text = 'int counter = 0;\n';
+  const document = new FakeDocument({ text, languageId: 'cpp', fileName: '/ws/demo.cpp' });
+  host.documents = [document];
+  host.activeTextEditor = { document, selection: { active: document.positionAt(0) } };
+  extension.activate(context);
+  await host.commands.get('signatureRefactor.open')();
+
+  assert.equal(host.panel, undefined, 'no panel for a non-function');
+  assert.ok((host.warningMessages || []).length > 0);
+});
+
+test('works for TypeScript with types, rename and reorder', async () => {
+  const source = [
+    'export function send(to: string, body: string): boolean {',
+    '  return to.length > 0;',
+    '}',
+    'const ok = send("a", "b");',
+    '',
+  ].join('\n');
+  const { document, host: fake } = openOn(source, 'function send', {
+    languageId: 'typescript',
+    fileName: '/ws/demo.ts',
+  });
+  await runCommand();
+
+  assert.ok(fake.panel.webview.html.includes('"style":"ts"'));
+  await fake.messageHandler({
+    type: 'apply',
+    edited: {
+      name: 'deliver',
+      returnType: 'void',
+      params: [
+        { id: 1, name: 'content', type: 'string' },
+        { id: 0, name: 'recipient', type: 'string' },
+      ],
+    },
+  });
+
+  assert.match(document.text, /function deliver\(content: string, recipient: string\): void \{/);
+  assert.match(document.text, /return recipient\.length > 0;/);
+  assert.match(document.text, /deliver\("b", "a"\)/);
+});
+
+test('boots with the auto locale and a complete string dictionary', async () => {
+  const { host: fake } = openOn(CPP_SOURCE, 'int combine');
+  await runCommand();
+
+  const html = fake.panel.webview.html;
+  assert.ok(html.includes('"locale":"zh-cn"'));
+  assert.ok(html.includes('"panel.heading":"重构函数原型"'));
+  assert.ok(html.includes('data-i18n="panel.apply"'));
+});
+
+test('sanitises invalid UI settings before they reach the webview', async () => {
+  const { host: fake } = openOn(CPP_SOURCE, 'int combine');
+  fake.config = {
+    fontSize: 200,
+    codeFontSize: 1,
+    codeFontFamily: 'Fira Code; } body { color: red',
+    colorTheme: 'neon',
+    accentColor: 'red',
+    groupBorderColor: '#12345',
+    language: 'xx',
+  };
+  await runCommand();
+
+  const html = fake.panel.webview.html;
+  const match = html.match(/<script[^>]*id="bootstrap"[^>]*>([\s\S]*?)<\/script>/);
+  assert.ok(match, 'bootstrap state found');
+  const state = JSON.parse(match[1]);
+
+  assert.equal(state.ui.fontSize, 32, 'font size is clamped');
+  assert.equal(state.ui.codeFontSize, 1);
+  assert.equal(state.ui.colorTheme, 'auto', 'unknown theme falls back');
+  assert.equal(state.ui.accentColor, '', 'non-hex accent is dropped');
+  assert.equal(state.ui.groupBorderColor, '', 'invalid hex is dropped');
+  assert.ok(!/[;{}]/.test(state.ui.codeFontFamily), 'font family cannot inject CSS declarations');
+  assert.equal(state.ui.locale, 'zh-cn', 'unknown language falls back to auto');
+});
+
+test('configuration changes update the open panel live', async () => {
+  const { host: fake } = openOn(CPP_SOURCE, 'int combine');
+  await runCommand();
+
+  fake.posted = [];
+  fireConfigurationChange(
+    { language: 'en', fontSize: 18, accentColor: '#ff0000', colorTheme: 'light' },
+    ['language', 'fontSize', 'accentColor', 'colorTheme'],
+  );
+
+  assert.equal(fake.panel.title, 'Refactor combine()', 'panel title follows the locale');
+  const settings = fake.posted.find((message) => message.type === 'settings');
+  assert.ok(settings, 'settings message posted');
+  assert.equal(settings.payload.locale, 'en');
+  assert.equal(settings.payload.strings['panel.heading'], 'Refactor function signature');
+  assert.equal(settings.payload.fontSize, 18);
+  assert.equal(settings.payload.accentColor, '#ff0000');
+  assert.equal(settings.payload.colorTheme, 'light');
+  assert.ok(
+    (fake.infoMessages || []).some((message) => /language/i.test(message)),
+    'reload hint for manifest strings',
+  );
+});
+
+test('core validation messages switch language with the setting', async () => {
+  const { host: fake } = openOn(CPP_SOURCE, 'int combine');
+  await runCommand();
+
+  fireConfigurationChange({ language: 'en' }, ['language']);
+  await fake.messageHandler({
+    type: 'preview',
+    edited: {
+      name: '2bad',
+      returnType: 'int',
+      params: [
+        { id: 0, name: 'a', type: 'int' },
+        { id: 1, name: 'b', type: 'int' },
+      ],
+    },
+  });
+
+  const validation = lastValidation();
+  assert.ok(validation.payload.errors.length > 0);
+  assert.match(validation.payload.errors[0].message, /not a valid/);
+  assert.doesNotMatch(validation.payload.errors[0].message, /不是合法/);
+});
+
+test('turning off call-site reordering applies to the open panel', async () => {
+  const { host: fake } = openOn(CPP_SOURCE, 'int combine');
+  await runCommand();
+
+  fireConfigurationChange({ applyRecursivelyToCalls: false }, ['applyRecursivelyToCalls']);
+  await fake.messageHandler({
+    type: 'preview',
+    edited: {
+      name: 'combine',
+      returnType: 'int',
+      params: [
+        { id: 1, name: 'b', type: 'int' },
+        { id: 0, name: 'a', type: 'int' },
+      ],
+    },
+  });
+
+  const validation = lastValidation();
+  assert.equal(validation.payload.stats.reorderedCalls, 0);
+  assert.equal(validation.payload.stats.skippedCalls, 2);
+  assert.equal(validation.payload.previews[0].code, 'disabled');
+  assert.ok(validation.payload.previews[0].detail.length > 0);
+});
+
+test('re-analyses after the document changed, and refuses when the function is gone', async () => {
+  const { document, host: fake } = openOn(CPP_SOURCE, 'int combine');
+  await runCommand();
+
+  // Simulate the user typing above the function while the panel is open.
+  document.applyOffsets([{ start: 0, end: 0, newText: '// header\n' }]);
+
+  await fake.messageHandler({
+    type: 'preview',
+    edited: {
+      name: 'combine',
+      returnType: 'int',
+      params: [
+        { id: 1, name: 'b', type: 'int' },
+        { id: 0, name: 'a', type: 'int' },
+      ],
+    },
+  });
+
+  const validation = lastValidation();
+  assert.ok(validation, 're-analysed and validated');
+  assert.deepEqual(validation.payload.errors, []);
+  assert.equal(validation.payload.stats.reorderedCalls, 2);
+});

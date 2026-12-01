@@ -1,0 +1,292 @@
+# Signature Refactor — 函数原型重排
+
+> 在函数名上连按两次 `Ctrl+Shift+R`，像编辑卡片一样改函数名、返回类型和参数，
+> 应用后**声明、函数体引用与当前文件里的所有调用处一次改好**，一次 `Ctrl+Z` 全部撤销。
+
+C/C++ 与 TypeScript/JavaScript 一等支持；Java、C#、Rust、Go 等语言走通用启发式解析。
+
+安装：[Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=jysswmq.signature-refactor) ·
+[GitHub Releases](https://github.com/jysswmq/signature-refactor/releases) ·
+[MIT License](LICENSE)
+
+## 它解决什么问题
+
+改一个函数的参数顺序，本来要同步改声明、函数体、以及文件里每一处调用——漏一处就是编译错误，
+手工搬参数还容易把 `a, b` 抄成 `b, b`。这个扩展把函数原型画成一张卡片，改完直接给出**每个调用处的前后对照**，
+确认后再一次性写入：
+
+- **就地编辑**：单击返回类型、函数名、参数的类型/名字即可修改，`Enter` 确认、`Esc` 取消。
+- **拖动排序**：长按参数组 0.2 秒后拖动，或用 `Alt` + `←/→` 键盘移动。
+- **调用处自动重排**：`combine(1, 2)` → `subtract(2, 1)`，嵌套调用由内向外正确改写。
+- **只改能确定等价的地方**：实参个数对不上、可变参数位置不明确的调用会**保持原样**并在预览里说明原因。
+- **主题与配置**：跟随 VS Code 明暗主题，可单独配置字号、字体、语言、强调色；保存即生效。
+- **键盘可用、窄栏可用**：可见焦点环、`Esc` 统一取消、320px 起无横向滚动。
+
+## 界面
+
+深色主题：
+
+![深色主题下的函数原型卡片](https://raw.githubusercontent.com/jysswmq/signature-refactor/main/docs/screenshot-dark.png)
+
+浅色主题：
+
+![浅色主题下的函数原型卡片](https://raw.githubusercontent.com/jysswmq/signature-refactor/main/docs/screenshot-light.png)
+
+拖动排序时，蓝色竖线表示插入位置：
+
+![拖动参数组排序](https://raw.githubusercontent.com/jysswmq/signature-refactor/main/docs/screenshot-drag.png)
+
+## 快速开始
+
+1. 安装扩展（见下方「安装」）。
+2. 把光标放在函数名上，例如 `void function(int a, int b)` 的 `function` 处。
+3. 连按两次 `Ctrl+Shift+R`（双段快捷键：第一段按下后 1 秒内再按一次）。
+4. 在小窗里修改，确认下方调用处预览无误后点「应用修改」。
+
+也可以从命令面板执行 `Signature Refactor: 重构函数原型（重命名 / 重排参数）…`，或在编辑器右键菜单中选择。
+
+## 小窗里的操作
+
+| 操作 | 效果 |
+| --- | --- |
+| 单击圆角框 / 聚焦后按 `Enter`、`F2` 或空格 | 就地输入；未命名参数可以在这里补名字 |
+| 输入时 `Enter` / `Tab` | 确认当前编辑 |
+| 输入时 `Esc` | 放弃当前编辑，恢复原值 |
+| **长按参数组**（默认 0.2 秒）后拖动 | 调整参数顺序，蓝色竖线表示插入位置 |
+| 拖动组左侧的 `⋮` 手柄 | 立即进入拖动，不用等长按 |
+| `Alt` + `←` / `→` | 键盘移动当前聚焦的参数组 |
+| 点击「受影响的调用处」标题 / 聚焦后 `Enter` 或空格 | 展开或折叠预览列表 |
+| `Esc`（不在编辑状态时） | 取消，什么都不改 |
+| `Ctrl/Cmd` + `Enter` | 应用修改 |
+| 单击「应用修改」 | 应用修改并关闭小窗 |
+
+所有可交互元素都有可见焦点环（`--vscode-focusBorder`）；主按钮最小 44×44 CSS px，
+触控指针下参数组与拖动柄同样放大到 44px 高。
+
+小窗实时显示：
+
+- **校验结果**：非法标识符、重复参数名、参数名与函数名相同、类型文本括号不配对等；出错时「应用修改」禁用。
+- **受影响的调用处**：逐条列出 `L行号  改前 → 改后`；无法安全改写的调用会标注原因并保持原样。
+- **加载状态**：应用期间按钮禁用并显示行内 spinner，同时用状态栏提示进度，不会弹出打扰式通知。
+
+## 应用修改时到底改了什么
+
+以 `int combine(int a, int b)` 改成 `int subtract(int b, int a)` 为例：
+
+1. **函数声明**：返回类型、函数名、每个参数的类型和名字、参数顺序。
+2. **函数体与参数默认值**：所有对参数的引用按「旧名 → 新名」重命名；`obj.a`、`p->a`、`Ns::a` 不会被误改。
+3. **函数名的所有出现处**：声明、调用、`&f` 取地址、函数指针赋值等。
+4. **当前文件内每个调用处**：按新顺序重排实参；嵌套调用 `f(f(1, 2), 3)` 从内到外改写。
+
+所有修改合成**一次** `WorkspaceEdit`，一次撤销即可整体回退。
+
+## 安全性设计
+
+- 调用处只在「能确定等价」时改写：实参个数与形参个数一致（或可变参数足够多）才重排，否则跳过并说明原因。
+- 参数默认值里的表达式跟着参数一起移动，多行参数列表按**位置**保留缩进与换行。
+- 小窗打开期间文档被修改时，用「同名 + 参数个数 + 参数原文」重新定位函数；定位不到就提示重新打开，绝不猜测。
+- 构造函数不能单独改名；可变参数 `...` 必须保持在最后；违反时直接报错并禁用应用。
+
+## 支持范围
+
+| 语言 | 说明 |
+| --- | --- |
+| C / C++ / CUDA / Objective-C(++) | 完整支持：`Class::method`、构造函数初始化列表、`const`/`noexcept`/`override` 等后缀、模板、默认参数、函数指针形参、C 风格 `...` |
+| TypeScript / JavaScript / TSX / JSX | 完整支持：`function`、类方法、箭头函数（含单参数无括号）、返回类型注解、可选参数、剩余参数、泛型、解构参数（可整体拖动，不单独改名） |
+| 其它语言 | 用 C++ 风格 + 冒号类型回退解析；函数名/参数改名与调用处重排通常可用，语言特有语法可能解析失败并给出提示 |
+
+## 已知限制
+
+- **作用域是当前文件**（有意为之：快、可控）。跨文件重命名请使用语言服务器自带的 Rename。
+- 调用处按「函数名 + 实参个数」匹配；同名重载或另一个类的同名方法可能被一起改写，应用前请核对预览列表。
+- 文本级实现不会改注释和字符串里的文字，也无法区分 `Other::name(...)` 这类同名但不同类的成员函数。
+- VS Code 扩展无法创建真正的操作系统浮窗；小窗是一个编辑器标签页，`Esc` 关闭。
+- 全局字体、界面语言与整体主题由 VS Code 控制，扩展不能修改，详见下方「边界」。
+
+## 配置项
+
+所有配置都在 `settings.json` 或「设置 → 搜索 `signatureRefactor`」里修改，**保存后立即生效**；
+已打开的小窗会即时刷新字体、配色、文案、长按时间与预览条数。
+
+### 行为
+
+| 配置 | 默认 | 说明 |
+| --- | --- | --- |
+| `signatureRefactor.longPressMs` | `200` | 长按多少毫秒后进入拖动状态（120–2000） |
+| `signatureRefactor.maxImpactItems` | `20` | 最多列出多少条调用处预览（`0` = 全部） |
+| `signatureRefactor.applyRecursivelyToCalls` | `true` | 关闭后只改函数声明本身，不动调用处 |
+
+### 字体
+
+| 配置 | 默认 | 说明 |
+| --- | --- | --- |
+| `signatureRefactor.fontFamily` | `""` | 小窗 UI 字体。留空 = 跟随 VS Code 界面字体；支持字体栈 |
+| `signatureRefactor.fontSize` | `13` | 小窗基础字号（px，9–32），其余尺寸按比例缩放 |
+| `signatureRefactor.codeFontFamily` | `""` | 代码区域（原型、调用预览）字体。留空 = 跟随编辑器字体 |
+| `signatureRefactor.codeFontSize` | `0` | 代码字号（px，0–32）。`0` = 按基础字号自动推算 |
+
+### 语言
+
+| 配置 | 默认 | 说明 |
+| --- | --- | --- |
+| `signatureRefactor.language` | `"auto"` | `auto` / `en` / `zh-cn`；`auto` 跟随 VS Code 显示语言（任何 `zh*` 用简体中文） |
+
+### 颜色
+
+| 配置 | 默认 | 说明 |
+| --- | --- | --- |
+| `signatureRefactor.colorTheme` | `"auto"` | `auto` / `light` / `dark` / `highContrast`；只改小窗内部调色板 |
+| `signatureRefactor.accentColor` | `""` | 强调色（焦点、悬停、拖动指示线），`#rgb/#rgba/#rrggbb/#rrggbbaa`；留空用主题色 |
+| `signatureRefactor.groupBorderColor` | `""` | 参数组虚线边框颜色，格式同上；留空用主题色 |
+
+扩展还贡献了三个可被**任意主题**覆盖的颜色 ID：
+
+| 颜色 ID | 用途 | 默认（dark / light / HC） |
+| --- | --- | --- |
+| `signatureRefactor.accent` | 焦点环、悬停、拖动指示 | `#3794ff` / `#005fb8` / `#f38518` |
+| `signatureRefactor.groupBorder` | 参数组边框 | `#e8d896` / `#ae8c1a` / `#f4e6a8` |
+| `signatureRefactor.groupBackground` | 参数组底色 | `#e8d8961a` / `#ae8c1a12` / `#ffffff1f` |
+
+```jsonc
+"workbench.colorCustomizations": {
+  "signatureRefactor.accent": "#ff6600",
+  "signatureRefactor.groupBorder": "#66aaff"
+}
+```
+
+优先级：`signatureRefactor.accentColor` / `groupBorderColor` > 主题里的 `signatureRefactor.*` > 内置亮暗回退色。
+
+## 边界：哪些东西这个扩展改不了
+
+VS Code 的**全局**字体、界面语言和全局颜色主题由 VS Code 自身设置控制，扩展 API 不能替用户修改，
+本扩展也不会偷偷修改。它只负责**自己小窗内部**的可配置外观：
+
+- **字体**：`editor.fontFamily` / `editor.fontSize` 只影响编辑器；小窗使用 `signatureRefactor.fontFamily` / `fontSize` 独立配置。留空时读取 VS Code 注入的 `--vscode-font-family` / `--vscode-editor-font-family`，视觉上与界面一致。
+- **语言**：`signatureRefactor.language` 只切换**扩展运行时文案**（小窗、提示消息、校验错误）。命令面板标题和设置页描述由 VS Code 按**显示语言**渲染（走 `package.nls.json`），需要在 VS Code 里安装/切换语言包；扩展无法在运行时替换。切换本设置后小窗立即换语言，并会提示这一边界。
+- **颜色**：`signatureRefactor.colorTheme` 只在 webview 的 `<body>` 上覆盖 `--vscode-*` 变量，属于「小窗内部预览」；整个 VS Code 窗口的主题仍由 `workbench.colorTheme` 决定。要让自定义颜色在所有主题里稳定生效，请使用上面的 `workbench.colorCustomizations`。
+
+## 隐私
+
+- **不收集任何数据**：没有遥测、崩溃上报、账号体系或使用统计。
+- **不发起网络请求**：扩展运行时不下载、不上传任何内容。
+- 只读取当前编辑器中的文本来解析函数与调用处；只有在你点击「应用修改」后，才通过 VS Code 的 `WorkspaceEdit` 写入当前文件。
+- 配置项由 VS Code 的 settings 机制保存在本地，扩展不额外持久化用户数据。
+
+## 安装
+
+**从 Marketplace 安装**
+
+```bash
+code --install-extension jysswmq.signature-refactor
+```
+
+或在 VS Code 扩展视图搜索 **Signature Refactor**。
+
+**从 VSIX 安装**
+
+```bash
+npm install
+npm run vsix          # 生成 signature-refactor-0.3.0.vsix
+code --install-extension signature-refactor-0.3.0.vsix
+```
+
+也可以在 VS Code 里 `Ctrl+Shift+P` → `Extensions: Install from VSIX…` 选择该文件。
+官方 `vsce` 同样可用：
+
+```bash
+npx @vscode/vsce package
+```
+
+**开发模式**
+
+```bash
+npm install
+npm run build         # esbuild → dist/extension.js
+```
+
+用 VS Code 打开本目录，按 `F5`（Run Extension）启动加载了本扩展的扩展开发宿主窗口。
+
+## 开发
+
+```bash
+npm test              # 59 个 node:test 用例：解析器、调用点扫描、编辑计划、i18n、宿主端到端
+npm run test:ui       # 41 项无头浏览器检查：26 项交互 + 320/400/640px 响应式布局（需要 Edge/Chrome）
+npm run watch         # esbuild watch
+npm run preview       # 生成 .preview/panel-*.html，可用浏览器查看小窗 UI
+```
+
+响应式检查把真实小窗放进固定 320 / 400 / 640px 宽的 iframe，逐项验证无横向滚动、
+卡片不溢出、页脚按钮不重叠；无头浏览器找不到时会跳过而不是误报通过。
+
+### 代码结构
+
+```
+src/
+  core/                纯文本、无 vscode 依赖，可直接单测
+    lex.js             注释/字符串/预处理/模板字符串屏蔽层
+    text.js            偏移工具、括号匹配、顶层逗号切分
+    lang.js            语言表、标识符与类型文本校验
+    signature.js       函数原型解析（C++ 风格 / TS 风格）
+    callsites.js       调用点扫描 + 嵌套关系
+    plan.js            编辑计划：重命名 + 重排 → 互不重叠的编辑集
+  host/
+    config.js          读取并清洗 signatureRefactor.* 配置
+    session.js         文档 ↔ 计划的会话层（含重新定位函数）
+    panel.js           webview 面板、消息处理、应用编辑
+  webview/html.js      HTML 外壳（CSP nonce + 内嵌 bootstrap JSON + data-i18n）
+  i18n.js              运行时中英文字典（en / zh-cn）与 t() 翻译
+  extension.js         注册命令、监听配置变更
+media/
+  panel.css            主题化样式（设计令牌、焦点环、响应式断点）
+  panel.js             小窗交互：就地编辑、长按拖动、实时预览、热更新
+test/
+  core.test.js         解析与编辑计划单测
+  host.test.js         用假 vscode 模块跑完整「命令 → 面板 → 应用 / 配置热更新」链路
+  i18n.test.js         语言解析、字典完整性、核心层消息随语言切换
+  fake-vscode.js       vscode API 的替身（带真实 offset/position 换算）
+scripts/
+  build.mjs            esbuild 打包
+  package.mjs          手写 zip 生成 .vsix（离线可用，不需要 vsce）
+  preview-panel.mjs    渲染 UI 预览页（多种场景 + 明暗主题）
+  test-webview.mjs     无头浏览器里的 UI 交互测试
+  test-responsive.mjs  320/400/640px 布局与溢出检查
+  make-icon.py         用 Pillow 生成 256px 图标
+docs/
+  release-audit.md     发布前 UI/UX 审计记录
+.github/workflows/
+  publish.yml          PR 跑测试；打 tag 生成 GitHub Release 并用 OIDC 发布 Marketplace
+package.nls.json       命令标题 / 设置描述等 manifest 文案（英文）
+package.nls.zh-cn.json 同上（简体中文）
+```
+
+### 编辑计划是怎么保证不出错的
+
+一个函数原型上可能同时发生多件事：参数被重排、参数被改名、嵌套调用也要重排。
+把这些都拍平成「文本区间替换」必然互相重叠，所以计划器生成一棵**编辑树**：
+
+- `atom`：一小段替换（改名、改类型）；
+- `list`：整段列表按排列重排，并保留每个位置的空白（缩进）。
+
+渲染这棵树只会产出一层互不重叠的顶层编辑（`assertDisjoint` 兜底断言），
+既能表达 `f(f(1, 2), 3)` 这种由内向外改写，也能一次 `applyEdit` 完成。
+
+## 发布（维护者）
+
+版本号以 `package.json` 为准。发布流程使用 GitHub Actions + Marketplace Trusted Publishing，
+**不需要在仓库里保存 PAT**：
+
+1. 在 [Marketplace 发布者管理页](https://marketplace.visualstudio.com/manage) 创建发布者（ID 需与 `package.json` 的 `publisher` 一致）。
+2. 在该发布者的 **Trusted Publishing** 页面创建策略：Repository owner = `jysswmq`，Repository = `signature-refactor`，Workflow = `publish.yml`。
+3. 推送 tag，例如 `git tag v0.3.0 && git push origin v0.3.0`。
+4. `.github/workflows/publish.yml` 会运行 `npm ci` / `npm test` / `npm run build`，生成 `.vsix` 附加到 GitHub Release，然后执行 `vsce publish --oidc` 发布到 Marketplace。
+
+注意：Azure DevOps 的全局 PAT 已于 **2026-12-01** 退役，官方建议使用上面的 Trusted Publishing。
+如果暂时不配置策略，tag 流程仍会产出 GitHub Release 中的 `.vsix`，可手动上传到 Marketplace 管理页。
+
+## 反馈
+
+遇到问题请查看 [SUPPORT.md](SUPPORT.md)，或到 [GitHub Issues](https://github.com/jysswmq/signature-refactor/issues) 提交复现信息。
+
+## License
+
+[MIT](LICENSE)

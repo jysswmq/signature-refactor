@@ -1,0 +1,218 @@
+{
+  "name": "signature-refactor",
+  "displayName": "%displayName%",
+  "description": "%description%",
+  "version": "0.3.0",
+  "publisher": "Goldfish_jysswmq",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jysswmq/signature-refactor.git"
+  },
+  "homepage": "https://github.com/jysswmq/signature-refactor#readme",
+  "bugs": {
+    "url": "https://github.com/jysswmq/signature-refactor/issues"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Other"
+  ],
+  "keywords": [
+    "refactor",
+    "rename",
+    "signature",
+    "parameters",
+    "function",
+    "cpp",
+    "c++",
+    "csharp",
+    "java",
+    "typescript",
+    "javascript",
+    "python",
+    "webview"
+  ],
+  "galleryBanner": {
+    "color": "#1f2022",
+    "theme": "dark"
+  },
+  "icon": "media/icon.png",
+  "main": "./dist/extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "commands": [
+      {
+        "command": "signatureRefactor.open",
+        "title": "%command.open.title%",
+        "category": "Signature Refactor"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "signatureRefactor.open",
+        "key": "ctrl+shift+r ctrl+shift+r",
+        "when": "editorTextFocus && !editorReadonly"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "signatureRefactor.open",
+          "when": "editorTextFocus && !editorReadonly",
+          "group": "1_modification@9"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "%config.title%",
+      "properties": {
+        "signatureRefactor.longPressMs": {
+          "type": "number",
+          "default": 200,
+          "minimum": 120,
+          "maximum": 2000,
+          "scope": "window",
+          "description": "%config.longPressMs.description%"
+        },
+        "signatureRefactor.maxImpactItems": {
+          "type": "number",
+          "default": 20,
+          "minimum": 0,
+          "maximum": 200,
+          "scope": "window",
+          "description": "%config.maxImpactItems.description%"
+        },
+        "signatureRefactor.applyRecursivelyToCalls": {
+          "type": "boolean",
+          "default": true,
+          "scope": "window",
+          "description": "%config.applyRecursivelyToCalls.description%"
+        },
+        "signatureRefactor.fontFamily": {
+          "type": "string",
+          "default": "",
+          "scope": "window",
+          "description": "%config.fontFamily.description%"
+        },
+        "signatureRefactor.fontSize": {
+          "type": "number",
+          "default": 13,
+          "minimum": 9,
+          "maximum": 32,
+          "scope": "window",
+          "description": "%config.fontSize.description%"
+        },
+        "signatureRefactor.codeFontFamily": {
+          "type": "string",
+          "default": "",
+          "scope": "window",
+          "description": "%config.codeFontFamily.description%"
+        },
+        "signatureRefactor.codeFontSize": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 32,
+          "scope": "window",
+          "description": "%config.codeFontSize.description%"
+        },
+        "signatureRefactor.language": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "en",
+            "zh-cn"
+          ],
+          "enumDescriptions": [
+            "%config.language.enumDescription.auto%",
+            "%config.language.enumDescription.en%",
+            "%config.language.enumDescription.zh-cn%"
+          ],
+          "default": "auto",
+          "scope": "application",
+          "description": "%config.language.description%"
+        },
+        "signatureRefactor.colorTheme": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "light",
+            "dark",
+            "highContrast"
+          ],
+          "enumDescriptions": [
+            "%config.colorTheme.enumDescription.auto%",
+            "%config.colorTheme.enumDescription.light%",
+            "%config.colorTheme.enumDescription.dark%",
+            "%config.colorTheme.enumDescription.highContrast%"
+          ],
+          "default": "auto",
+          "scope": "window",
+          "description": "%config.colorTheme.description%"
+        },
+        "signatureRefactor.accentColor": {
+          "type": "string",
+          "default": "",
+          "pattern": "^$|^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "scope": "window",
+          "description": "%config.accentColor.description%"
+        },
+        "signatureRefactor.groupBorderColor": {
+          "type": "string",
+          "default": "",
+          "pattern": "^$|^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "scope": "window",
+          "description": "%config.groupBorderColor.description%"
+        }
+      }
+    },
+    "colors": [
+      {
+        "id": "signatureRefactor.accent",
+        "description": "Accent used by the Signature Refactor panel (focus rings, hover and drag indicators). Used when `signatureRefactor.accentColor` is empty.",
+        "defaults": {
+          "dark": "#3794ff",
+          "light": "#005fb8",
+          "highContrast": "#f38518",
+          "highContrastLight": "#005fb8"
+        }
+      },
+      {
+        "id": "signatureRefactor.groupBorder",
+        "description": "Dashed border around a parameter group in the Signature Refactor panel. Used when `signatureRefactor.groupBorderColor` is empty.",
+        "defaults": {
+          "dark": "#e8d896",
+          "light": "#ae8c1a",
+          "highContrast": "#f4e6a8",
+          "highContrastLight": "#6b5600"
+        }
+      },
+      {
+        "id": "signatureRefactor.groupBackground",
+        "description": "Background of a parameter group in the Signature Refactor panel.",
+        "defaults": {
+          "dark": "#e8d8961a",
+          "light": "#ae8c1a12",
+          "highContrast": "#ffffff1f",
+          "highContrastLight": "#00000014"
+        }
+      }
+    ]
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "watch": "node scripts/build.mjs --watch",
+    "test": "node --test \"test/**/*.test.js\"",
+    "preview": "node scripts/preview-panel.mjs",
+    "icon": "py -3 scripts/make-icon.py",
+    "vsix": "node scripts/build.mjs && node scripts/package.mjs",
+    "test:ui": "node scripts/test-webview.mjs && node scripts/test-responsive.mjs",
+    "smoke": "node scripts/smoke.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.21.5"
+  }
+}

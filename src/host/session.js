@@ -1,0 +1,147 @@
+/**
+ * Session layer: turns a document + cursor offset into an analysis, and a
+ * *desired* signature coming from the webview into a plan. Deliberately free of
+ * VS Code imports so it can be exercised from plain Node tests.
+ */
+
+import { analyzeAt, findDeclarations } from '../core/signature.js';
+import { findCallSites } from '../core/callsites.js';
+import { buildPlan, mapCallArguments } from '../core/plan.js';
+import { classifyCode } from '../core/lex.js';
+import { langInfo } from '../core/lang.js';
+import { lineAt, lineStarts } from '../core/text.js';
+
+/**
+ * @param {string} text
+ * @param {number} offset
+ * @param {string} langId
+ */
+export function analyzeText(text, offset, langId) {
+  const analysis = analyzeAt(text, offset, langId);
+  if (!analysis.ok) return analysis;
+  const sites = findCallSites(
+    text,
+    analysis.mask,
+    analysis.info,
+    analysis.model,
+    analysis.declarations,
+  );
+  const starts = lineStarts(text);
+  return {
+    ...analysis,
+    text,
+    sites,
+    lineOf: (target) => lineAt(starts, target) + 1,
+    lineCount: starts.length,
+  };
+}
+
+/**
+ * Re-find the declaration we were editing after the document changed.
+ *
+ * Offsets are useless once text was inserted above the function, so this looks
+ * the name up again and picks the candidate that looks most like the original
+ * declaration (same arity, same parameter text, same return type).
+ *
+ * @param {string} text
+ * @param {string} langId
+ * @param {import('../core/signature.js').FunctionModel} previous
+ * @returns {import('../core/signature.js').FunctionModel|null}
+ */
+export function relocateDeclaration(text, langId, previous) {
+  const info = langInfo(langId);
+  const mask = classifyCode(text, info.family);
+  const candidates = findDeclarations(text, mask, info, previous.name).filter(
+    (model) => model.params.length === previous.params.length || model.kind !== 'definition',
+  );
+  if (candidates.length === 0) return null;
+
+  const score = (model) => {
+    let value = 0;
+    if (model.params.length === previous.params.length) value += 4;
+    const shared = Math.min(model.params.length, previous.params.length);
+    for (let i = 0; i < shared; i++) {
+      if (model.params[i].text === previous.params[i].text) value += 2;
+      else if (model.params[i].name === previous.params[i].name) value += 1;
+    }
+    if (model.returnType.text === previous.returnType.text) value += 1;
+    if (model.qualifier === previous.qualifier) value += 1;
+    if (model.kind === previous.kind) value += 1;
+    return value;
+  };
+
+  return candidates.sort((a, b) => score(b) - score(a))[0];
+}
+
+/**
+ * Convert the webview payload into the planner's `edited` shape, dropping
+ * anything malformed so a stale panel can never corrupt the document.
+ *
+ * @param {import('../core/signature.js').FunctionModel} model
+ * @param {{name?:string, returnType?:string, params?:{id:number,name:string,type:string}[]}} payload
+ */
+export function toEdited(model, payload) {
+  const seen = new Map();
+  const order = [];
+  const rawParams = payload && Array.isArray(payload.params) ? payload.params : [];
+  for (const raw of rawParams) {
+    const id = Number(raw && raw.id);
+    if (!Number.isInteger(id) || id < 0 || id >= model.params.length) continue;
+    if (seen.has(id)) continue;
+    seen.set(id, {
+      name: typeof raw.name === 'string' ? raw.name : model.params[id].name,
+      type: typeof raw.type === 'string' ? raw.type : model.params[id].type,
+    });
+    order.push(id);
+  }
+  const params = order.map((id) => ({ id, name: seen.get(id).name, type: seen.get(id).type }));
+  // Defensive: a payload that lost a parameter keeps it at the end instead of
+  // silently deleting the parameter from the signature.
+  for (let id = 0; id < model.params.length; id++) {
+    if (!seen.has(id)) {
+      params.push({ id, name: model.params[id].name, type: model.params[id].type });
+    }
+  }
+  return {
+    name: typeof payload?.name === 'string' ? payload.name : model.name,
+    returnType: typeof payload?.returnType === 'string' ? payload.returnType : model.returnType.text,
+    params,
+  };
+}
+
+/**
+ * @param {ReturnType<typeof analyzeText> & {ok:true}} analysis
+ * @param {{name:string,returnType:string,params:{id:number,name:string,type:string}[]}} edited
+ * @param {{applyRecursivelyToCalls?:boolean}} [options]
+ */
+export function computePlan(analysis, edited, options = {}) {
+  return buildPlan({
+    text: analysis.text,
+    mask: analysis.mask,
+    info: analysis.info,
+    model: analysis.model,
+    edited,
+    sites: analysis.sites,
+    options,
+  });
+}
+
+/** Baseline rows shown before the user has changed anything. */
+export function initialPreviews(analysis, maxItems) {
+  const identity = analysis.model.params.map((param) => param.index);
+  const rows = [];
+  for (const site of analysis.sites) {
+    const mapped = mapCallArguments(analysis.model, site, identity);
+    const before = site.callText.replace(/\s+/g, ' ').trim();
+    rows.push({
+      line: analysis.lineOf(site.nameStart),
+      status: mapped.kind === 'skip' ? 'skipped' : 'unchanged',
+      before,
+      after: before,
+      detail: mapped.kind === 'skip' ? mapped.detail : '',
+      code: mapped.kind === 'skip' ? mapped.reason : 'none',
+    });
+    if (rows.length >= maxItems * 4) break;
+  }
+  return rows;
+}

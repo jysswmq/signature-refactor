@@ -1,0 +1,13 @@
+.vscode/**
+.github/**
+src/**
+test/**
+scripts/**
+docs/**
+samples/**
+.preview/**
+node_modules/**
+dist/**/*.map
+.gitignore
+*.vsix
+package-lock.json

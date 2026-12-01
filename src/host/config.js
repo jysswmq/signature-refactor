@@ -1,0 +1,74 @@
+/**
+ * Reads and sanitises every `signatureRefactor.*` setting.
+ *
+ * The webview receives the UI-related values as CSS values / dictionary data,
+ * so everything is clamped or validated here before it crosses the boundary.
+ * A malformed setting must never break the panel or inject arbitrary CSS.
+ */
+
+import * as vscode from 'vscode';
+import { LANGUAGE_OPTIONS } from '../i18n.js';
+
+export const CONFIG_SECTION = 'signatureRefactor';
+
+/** Accepted values of `signatureRefactor.colorTheme`. */
+export const COLOR_THEMES = ['auto', 'light', 'dark', 'highContrast'];
+
+const HEX_COLOR = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+
+function clampNumber(value, min, max, fallback) {
+  const number = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(number)) return fallback;
+  return Math.min(max, Math.max(min, number));
+}
+
+function cleanFamily(value) {
+  if (typeof value !== 'string') return '';
+  // Keep a CSS font family usable as a single custom-property value.
+  return value.replace(/[;{}]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200);
+}
+
+function cleanColor(value) {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  return HEX_COLOR.test(trimmed) ? trimmed : '';
+}
+
+function pickEnum(value, allowed, fallback) {
+  return allowed.includes(value) ? value : fallback;
+}
+
+/**
+ * @typedef {Object} ExtensionConfig
+ * @property {number} longPressMs
+ * @property {number} maxImpactItems
+ * @property {boolean} applyRecursivelyToCalls
+ * @property {string} fontFamily      empty = VS Code UI font
+ * @property {number} fontSize        px, 9..32
+ * @property {string} codeFontFamily  empty = VS Code editor font
+ * @property {number} codeFontSize    px, 0 = derive from fontSize
+ * @property {string} language        auto | en | zh-cn
+ * @property {string} colorTheme      auto | light | dark | highContrast
+ * @property {string} accentColor     empty = theme colour
+ * @property {string} groupBorderColor empty = theme colour
+ */
+
+/**
+ * @returns {ExtensionConfig}
+ */
+export function readConfig() {
+  const settings = vscode.workspace.getConfiguration(CONFIG_SECTION);
+  return {
+    longPressMs: clampNumber(settings.get('longPressMs', 200), 120, 2000, 200),
+    maxImpactItems: Math.round(clampNumber(settings.get('maxImpactItems', 20), 0, 200, 20)),
+    applyRecursivelyToCalls: settings.get('applyRecursivelyToCalls', true) !== false,
+    fontFamily: cleanFamily(settings.get('fontFamily', '')),
+    fontSize: clampNumber(settings.get('fontSize', 13), 9, 32, 13),
+    codeFontFamily: cleanFamily(settings.get('codeFontFamily', '')),
+    codeFontSize: clampNumber(settings.get('codeFontSize', 0), 0, 32, 0),
+    language: pickEnum(settings.get('language', 'auto'), LANGUAGE_OPTIONS, 'auto'),
+    colorTheme: pickEnum(settings.get('colorTheme', 'auto'), COLOR_THEMES, 'auto'),
+    accentColor: cleanColor(settings.get('accentColor', '')),
+    groupBorderColor: cleanColor(settings.get('groupBorderColor', '')),
+  };
+}

@@ -1,0 +1,8 @@
+node_modules/
+dist/
+*.vsix
+.DS_Store
+npm-debug.log*
+.preview/
+test/.tmp/
+samples/*.exe
