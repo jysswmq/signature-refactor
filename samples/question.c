@@ -34,7 +34,7 @@ FunctionEntry functionTable[] = {
     {divide, "divide"}
 };
 
-Function_Pointer Function_shift(int shift, Function_Pointer srcF) {
+Function_Pointer Function_shift(Function_Pointer srcF, int shift) {
     int srcFIndex = -1;
     for(int i = 0; i < FUNC_COUNT; i++) {
         if (functionTable[i].func == srcF) {
@@ -64,7 +64,7 @@ int main(){
     a+=shift;
     b+=shift;
     for(int i=0; i<FUNC_COUNT; i++){
-        Function_Pointer shiftedFunc = Function_shift(shift, functionTable[i].func);
+        Function_Pointer shiftedFunc = Function_shift(functionTable[i].func, shift);
         if(shiftedFunc != NULL) {
             int result = shiftedFunc(a, b);
             printf("Shifted %s(%d, %d) = %d\n", functionTable[i].name, a, b, result);

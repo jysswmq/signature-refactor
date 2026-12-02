@@ -1,5 +1,10 @@
 import * as vscode from 'vscode';
-import { openRefactorPanel, applyConfigurationChange, appLanguage } from './host/panel.js';
+import {
+  openRefactorPanel,
+  applyConfigurationChange,
+  appLanguage,
+  extractTypedefCommand,
+} from './host/panel.js';
 import { readConfig, CONFIG_SECTION } from './host/config.js';
 import { resolveLocale, setLocale, t } from './i18n.js';
 
@@ -33,7 +38,20 @@ export function activate(context) {
     },
   );
 
-  context.subscriptions.push(command, structureCommand);
+  const extractCommand = vscode.commands.registerCommand(
+    'signatureRefactor.extractTypedef',
+    async () => {
+      try {
+        await extractTypedefCommand();
+      } catch (error) {
+        const message = error && error.message ? error.message : String(error);
+        console.error('[signature-refactor]', error);
+        vscode.window.showErrorMessage(t('host.error.unexpected', { message }));
+      }
+    },
+  );
+
+  context.subscriptions.push(command, structureCommand, extractCommand);
 
   // Font, language and colour settings are applied live: the webview receives
   // a `settings` message from the panel layer and updates its CSS variables and

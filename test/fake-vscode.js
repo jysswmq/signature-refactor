@@ -159,6 +159,7 @@ export const workspace = {
     };
   },
   async applyEdit(edit) {
+    host.applyEditCalls = (host.applyEditCalls || 0) + 1;
     const entries = [];
     for (const item of edit.entries) {
       const document = findDocument(item.uri);
@@ -234,6 +235,24 @@ export const window = {
     host.errorMessages = host.errorMessages || [];
     host.errorMessages.push(message);
     return Promise.resolve(undefined);
+  },
+  showInputBox(options) {
+    host.inputBoxCalls = host.inputBoxCalls || [];
+    host.inputBoxCalls.push(options);
+    host.lastInputBox = options;
+    if (typeof host.inputBoxHandler === 'function') {
+      return Promise.resolve(host.inputBoxHandler(options));
+    }
+    return Promise.resolve(host.inputBoxResult);
+  },
+  showQuickPick(items, options) {
+    host.quickPickCalls = host.quickPickCalls || [];
+    host.quickPickCalls.push({ items, options });
+    host.lastQuickPick = { items, options };
+    if (typeof host.quickPickHandler === 'function') {
+      return Promise.resolve(host.quickPickHandler(items, options));
+    }
+    return Promise.resolve(host.quickPickResult);
   },
   setStatusBarMessage(message) {
     host.statusBarMessages = host.statusBarMessages || [];

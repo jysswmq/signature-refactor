@@ -3,6 +3,7 @@
   "description": "Pop up a compact card over a function prototype to rename the function, its return type and parameters, drag parameter groups to reorder them, then apply the change to the function body and every call site in the current file.",
   "command.open.title": "Refactor Function Signature (Rename / Reorder Parameters)…",
   "command.showStructure.title": "Show Function Structure (Function-Pointer Hierarchy)…",
+  "command.extractTypedef.title": "Extract Parameter Type into a Typedef…",
   "config.title": "Signature Refactor",
   "config.longPressMs.description": "How long (ms) to hold a parameter group before it can be dragged. Defaults to 200 ms.",
   "config.maxImpactItems.description": "Maximum number of affected call sites listed in the panel preview.",

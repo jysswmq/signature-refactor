@@ -3,6 +3,7 @@
   "description": "在函数原型上弹出小窗，可视化重命名函数名 / 返回类型 / 参数名 / 参数类型，并拖动参数组重排顺序；应用后同步修改函数体引用与当前文件内所有调用处的实参顺序。",
   "command.open.title": "重构函数原型（重命名 / 重排参数）…",
   "command.showStructure.title": "查看函数层级结构（函数指针 / 嵌套声明符）…",
+  "command.extractTypedef.title": "提取参数类型为 typedef…",
   "config.title": "Signature Refactor",
   "config.longPressMs.description": "长按参数组多少毫秒后进入拖动排序状态（默认 0.2 秒）。",
   "config.maxImpactItems.description": "小窗中最多列出多少条“受影响的调用处”预览。",

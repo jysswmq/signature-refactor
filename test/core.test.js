@@ -11,7 +11,7 @@ import {
   splitTopLevel,
   trimRange,
 } from '../src/core/text.js';
-import { analyzeAt, parseDeclaration } from '../src/core/signature.js';
+import { analyzeAt, findDeclarations, parseDeclaration } from '../src/core/signature.js';
 import { findCallSites } from '../src/core/callsites.js';
 import { buildPlan, describeEditable, previewSignature, verifyRendered } from '../src/core/plan.js';
 import { buildHierarchy } from '../src/core/hierarchy.js';
@@ -1112,6 +1112,72 @@ test('does not treat call statements as declarations', () => {
   assert.equal(analysis.fromCallSite, true);
   assert.equal(analysis.model.name, 'helper');
   assert.equal(analysis.model.params.length, 2);
+});
+
+test('banner comments are not parsed as types or as extra declarations', () => {
+  const text = readFixture('commented-prototype.c');
+  const info = langInfo('c');
+  const mask = classifyCode(text, info.family);
+  const declarations = findDeclarations(text, mask, info, 'render_pipeline');
+
+  assert.equal(declarations.length, 2);
+  for (const model of declarations) {
+    assert.equal(model.returnType.text, 'void');
+    assert.deepEqual(model.params.map((param) => param.name), ['stage', 'handler', 'flags']);
+    assert.equal(
+      text.slice(model.params[0].declaratorStart, model.params[0].declaratorEnd),
+      'int (*stage)(StageCallback, int)',
+    );
+  }
+
+  const prototype = declarations.find((model) => model.kind === 'declaration');
+  assert.ok(
+    prototype.headStart <= text.indexOf('void render_pipeline'),
+    'the declaration head starts before the function, never inside a previous body',
+  );
+  assert.ok(
+    prototype.headStart > text.indexOf('typedef StageCallback (*PipelineHandler)'),
+    'the declaration head does not absorb the previous typedef',
+  );
+
+  const analysis = analyzeAt(text, prototype.nameStart, 'c');
+  assert.equal(analysis.ok, true, analysis.message);
+  const sites = findCallSites(text, analysis.mask, analysis.info, analysis.model, analysis.declarations);
+  assert.equal(sites.length, 1, 'only the real call is a call site');
+  assert.match(sites[0].callText, /^render_pipeline\(NULL, NULL, 1\)$/);
+});
+
+test('a function-pointer returning declaration gets a clean signature and editable fields', () => {
+  const text = readFixture('commented-prototype.c');
+  const info = langInfo('c');
+  const mask = classifyCode(text, info.family);
+  const [model] = findDeclarations(text, mask, info, 'init_system');
+
+  assert.equal(model.returnType.text, 'int (*)(int)');
+  assert.equal(model.signatureText, 'int (*init_system(int (*cb)(int), int flag))(int)');
+
+  const analysis = analyzeAt(text, model.nameStart, 'c');
+  const editable = describeEditable(analysis.model, text, analysis.mask);
+  assert.deepEqual(editable, {
+    name: true,
+    paramNames: [true, true],
+    paramTypes: [false, true],
+    reorder: true,
+    returnType: false,
+    structureOnly: false,
+  });
+});
+
+test('reordering a commented prototype follows the call site', () => {
+  const text = readFixture('commented-prototype.c');
+  const { plan } = planFor(text, 'void render_pipeline', 'c', (model) =>
+    edited(model, { order: [2, 0, 1] }),
+  );
+
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.equal(plan.stats.reorderedCalls, 1);
+  const rendered = applyEdits(text, plan.edits);
+  assert.match(rendered, /render_pipeline\(1, NULL, NULL\)/);
 });
 
 /* ------------------------------------------------------------------ */

@@ -30,19 +30,23 @@ const extension = await import(pathToFileURL(bundlePath).href);
 
 const context = { subscriptions: [], extensionUri: Uri.file('/ext') };
 
-function openOn(text, needle, { languageId = 'cpp', fileName = '/ws/demo.cpp' } = {}) {
+function openAt(text, offset, { languageId = 'cpp', fileName = '/ws/demo.cpp' } = {}) {
   resetHost();
   const document = new FakeDocument({ text, languageId, fileName });
+  host.documents = [document];
+  host.activeTextEditor = { document, selection: { active: document.positionAt(offset) } };
+  extension.activate(context);
+  return { document, host };
+}
+
+function openOn(text, needle, { languageId = 'cpp', fileName = '/ws/demo.cpp' } = {}) {
   const index = text.indexOf(needle);
   assert.ok(index >= 0, `needle not found: ${needle}`);
   // Put the cursor on the *last* identifier of the needle, so `int combine`
   // lands on the function name rather than on the return type.
   const words = [...needle.matchAll(/[A-Za-z_$][A-Za-z0-9_$]*/g)];
   const offset = index + words[words.length - 1].index;
-  host.documents = [document];
-  host.activeTextEditor = { document, selection: { active: document.positionAt(offset) } };
-  extension.activate(context);
-  return { document, host };
+  return openAt(text, offset, { languageId, fileName });
 }
 
 async function runCommand(command = 'signatureRefactor.open') {
@@ -86,6 +90,33 @@ test('opens a panel for a C++ function and boots the webview', async () => {
   assert.ok(fake.panel.webview.html.includes('panel.css'));
   assert.ok(fake.panel.webview.html.includes('nonce-'), 'CSP nonce present');
   assert.equal(fake.disposed, undefined, 'panel stays open');
+});
+
+test('opening on a call resolves the declaration, not the preceding comment', async () => {
+  const text = readFixture('commented-prototype.c');
+  const callAt = text.indexOf('render_pipeline(', text.indexOf('int main'));
+  const { host: fake } = openAt(text, callAt, {
+    languageId: 'c',
+    fileName: '/ws/commented-prototype.c',
+  });
+  await runCommand();
+  const boot = bootState(fake);
+  const prototypeLine = text.slice(0, text.indexOf('void render_pipeline')).split('\n').length;
+
+  assert.ok(boot.fileLine.endsWith(`:${prototypeLine}`), boot.fileLine);
+  assert.equal(boot.returnType, 'void');
+  assert.deepEqual(boot.params.map((param) => param.name), ['stage', 'handler', 'flags']);
+  assert.deepEqual(boot.params.map((param) => param.type), [
+    'int (*)(StageCallback, int)',
+    'PipelineHandler',
+    'int',
+  ]);
+  assert.ok(!boot.subtitle.includes('//'), 'the preceding comment is not shown as a return type');
+  assert.ok(
+    boot.warnings.some((warning) => warning.key === 'host.warn.fromCallSite'),
+    'the panel tells the user it resolved a call site',
+  );
+  assert.equal(boot.previews[0].line, text.slice(0, callAt).split('\n').length);
 });
 
 test('preview message returns validation with call-site impact', async () => {
@@ -493,6 +524,139 @@ test('typedef-returning declarations boot editable with expanded alias rows', as
   assert.equal(srcF.name, 'srcF');
   assert.equal(srcF.aliasName, 'Function_Pointer');
   assert.equal(srcF.expandedTypeText, 'int (*)(int, int)');
+});
+
+const TYPEDEF_SOURCE = [
+  'void consume(void (*handler)(int), int count) {',
+  '  handler(count);',
+  '}',
+  '',
+].join('\n');
+
+test('typedef extraction accepts the suggested name in one atomic WorkspaceEdit', async () => {
+  const { document, host: fake } = openOn(TYPEDEF_SOURCE, 'void consume', {
+    languageId: 'c',
+    fileName: '/ws/typedef-demo.c',
+  });
+  await runCommand();
+
+  const state = bootState(fake);
+  assert.equal(state.params[0].canExtractTypedef, true);
+  assert.equal(state.params[1].canExtractTypedef, false);
+
+  fake.inputBoxHandler = (options) => options.value;
+  await fake.messageHandler({ type: 'extractTypedef', paramId: 0 });
+
+  assert.ok(fake.lastInputBox, 'input box opened');
+  assert.equal(fake.lastInputBox.value, 'HandlerType', 'default alias is prefilled');
+  assert.equal(fake.applyEditCalls, 1, 'exactly one WorkspaceEdit is applied');
+  assert.equal(fake.lastWorkspaceEdit.entries.length, 2, 'insert + replace stay atomic');
+  assert.match(document.text, /typedef void \(\*HandlerType\)\(int\);/);
+  assert.match(document.text, /void consume\(HandlerType handler, int count\) \{/);
+  assert.equal(fake.disposed, true, 'panel closes after a successful extraction');
+  assert.ok(
+    (fake.statusBarMessages || []).some((message) => /HandlerType/.test(message)),
+    'success reports the new alias',
+  );
+});
+
+test('typedef extraction writes a trimmed custom alias', async () => {
+  const { document, host: fake } = openOn(TYPEDEF_SOURCE, 'void consume', {
+    languageId: 'c',
+    fileName: '/ws/typedef-demo.c',
+  });
+  await runCommand();
+
+  fake.inputBoxHandler = () => '  HandlerFn  ';
+  await fake.messageHandler({ type: 'extractTypedef', paramId: 0 });
+
+  assert.equal(fake.lastWorkspaceEdit.entries.length, 2);
+  assert.match(document.text, /typedef void \(\*HandlerFn\)\(int\);/);
+  assert.match(document.text, /void consume\(HandlerFn handler, int count\) \{/);
+  assert.equal(fake.disposed, true);
+});
+
+test('cancelling typedef extraction leaves the panel and document untouched', async () => {
+  const { document, host: fake } = openOn(TYPEDEF_SOURCE, 'void consume', {
+    languageId: 'c',
+    fileName: '/ws/typedef-demo.c',
+  });
+  await runCommand();
+  const original = document.text;
+
+  fake.inputBoxHandler = () => undefined;
+  await fake.messageHandler({ type: 'extractTypedef', paramId: 0 });
+
+  assert.equal(document.text, original);
+  assert.equal(fake.applyEditCalls, undefined, 'no WorkspaceEdit was applied');
+  assert.notEqual(fake.disposed, true, 'the panel stays open');
+  assert.equal((fake.errorMessages || []).length, 0, 'cancel is not an error');
+});
+
+test('typedef extraction rejects invalid and conflicting names without writing', async () => {
+  const { document, host: fake } = openOn(TYPEDEF_SOURCE, 'void consume', {
+    languageId: 'c',
+    fileName: '/ws/typedef-demo.c',
+  });
+  await runCommand();
+  // The previous test intentionally left its panel open; opening this one
+  // disposed that old instance, which the shared fake reports as `disposed`.
+  fake.disposed = undefined;
+  const original = document.text;
+
+  let box;
+  fake.inputBoxHandler = (options) => {
+    box = options;
+    return undefined;
+  };
+  await fake.messageHandler({ type: 'extractTypedef', paramId: 0 });
+  assert.ok(box, 'input box opened');
+
+  assert.equal(box.validateInput(''), '请输入 typedef 名称。');
+  assert.match(box.validateInput('2bad'), /不是合法的 typedef 名字/);
+  assert.match(box.validateInput('consume'), /已被使用/);
+
+  fake.inputBoxHandler = () => 'consume';
+  await fake.messageHandler({ type: 'extractTypedef', paramId: 0 });
+
+  assert.equal(document.text, original, 'conflict never touches the document');
+  assert.equal(fake.applyEditCalls, undefined, 'conflict produces no WorkspaceEdit');
+  assert.notEqual(fake.disposed, true, 'the panel stays open');
+  assert.ok(
+    (fake.errorMessages || []).some((message) => /已被使用/.test(message)),
+    'the host reports the conflict',
+  );
+});
+
+test('extractTypedef command quick-picks a nested parameter and extracts it', async () => {
+  const { document, host: fake } = openOn(TYPEDEF_SOURCE, 'void consume', {
+    languageId: 'c',
+    fileName: '/ws/typedef-demo.c',
+  });
+  await runCommand();
+
+  fake.quickPickHandler = (items) => items.find((item) => item.index === 0);
+  fake.inputBoxHandler = (options) => options.value;
+  await runCommand('signatureRefactor.extractTypedef');
+
+  assert.ok(fake.lastQuickPick, 'quick pick opened');
+  assert.equal(fake.lastQuickPick.items.length, 1, 'only nested parameters are listed');
+  assert.match(fake.lastQuickPick.items[0].label, /handler: void \(\*\)\(int\)/);
+  assert.equal(fake.applyEditCalls, 1);
+  assert.equal(fake.lastWorkspaceEdit.entries.length, 2);
+  assert.match(document.text, /void consume\(HandlerType handler, int count\) \{/);
+});
+
+test('extractTypedef command asks for an open panel when none exists', async () => {
+  resetHost();
+  extension.activate(context);
+  await host.commands.get('signatureRefactor.extractTypedef')();
+
+  assert.equal(host.quickPickCalls, undefined, 'no quick pick without a panel');
+  assert.ok(
+    (host.warningMessages || []).some((message) => /请先在目标函数上打开重构面板/.test(message)),
+    'the user is told to open the panel first',
+  );
 });
 
 test('showHierarchy=false hides the section but expandHierarchy still opens it', async () => {

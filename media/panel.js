@@ -661,6 +661,38 @@
     body.append(treeNodeEl(structure.root, 0, true));
   }
 
+  /**
+   * Compact extraction affordance for nested declarators. It is a real button
+   * so Tab / Enter / Space work, and it stops pointer events before the group's
+   * long-press drag handler can see them.
+   */
+  function typedefButton(param) {
+    if (param.canExtractTypedef !== true) return null;
+    const name = param.name || L('param.unnamed');
+    const type = param.type || L('param.typePlaceholder');
+    return h('button', {
+      type: 'button',
+      class: 'typedef-btn',
+      'data-typedef-id': String(param.id),
+      title: L('param.typedefButtonTitle', { type }),
+      'aria-label': L('param.typedefButtonAria', { name }),
+      text: L('param.typedefButton'),
+      on: {
+        pointerdown: (event) => event.stopPropagation(),
+        click: (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          vscode.postMessage({ type: 'extractTypedef', paramId: param.id });
+        },
+        keydown: (event) => {
+          if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+            event.stopPropagation();
+          }
+        },
+      },
+    });
+  }
+
   function groupEl(param, index) {
     const canRename = param.nameEditable !== false && param.mode !== 'pattern';
     const canRetype = param.typeEditable !== false;
@@ -732,6 +764,9 @@
       group.append(typeChip);
     }
 
+    const extractButton = typedefButton(param);
+    if (extractButton) group.append(extractButton);
+
     if (canReorder) attachGroupInteractions(group, param);
     return group;
   }
@@ -755,7 +790,13 @@
 
     group.addEventListener('pointerdown', (event) => {
       if (event.button !== 0 || state.dragging) return;
-      if (event.target.closest('.chip') || event.target.closest('input')) return;
+      if (
+        event.target.closest('.chip') ||
+        event.target.closest('input') ||
+        event.target.closest('.typedef-btn')
+      ) {
+        return;
+      }
       holdOrigin = { x: event.clientX, y: event.clientY, pointerId: event.pointerId };
       group.classList.add('is-holding');
       holdTimer = setTimeout(() => {

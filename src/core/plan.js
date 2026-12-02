@@ -1274,6 +1274,7 @@ export function verifyRendered({
   langId,
   mask = null,
   paramReordered = false,
+  extraction = null,
 }) {
   if (
     typeof originalText !== 'string' ||
@@ -1387,7 +1388,131 @@ export function verifyRendered({
     return { ok: false, reason: 'structure' };
   }
 
+  if (extraction) {
+    const reason = verifyExtraction({
+      originalText,
+      newText,
+      mask,
+      model,
+      after,
+      extraction,
+    });
+    if (reason) return { ok: false, reason };
+  }
+
   return { ok: true };
+}
+
+/**
+ * Extra checks that only apply when a parameter type was extracted into a new
+ * top-level typedef. The composite `newText` must already contain both edits.
+ *
+ * @returns {string|null} failure reason
+ */
+function verifyExtraction({ originalText, newText, mask, model, after, extraction }) {
+  if (
+    !extraction ||
+    typeof extraction.name !== 'string' ||
+    !Number.isInteger(extraction.paramIndex) ||
+    !Number.isInteger(extraction.typedefStart)
+  ) {
+    return 'context';
+  }
+  if (!after || !after.typedefs || typeof after.typedefs.get !== 'function') {
+    return 'typedef';
+  }
+
+  const entry = after.typedefs.get(extraction.name);
+  if (!entry) return 'typedef';
+  if (entry.start !== extraction.typedefStart) return 'typedefStart';
+  if (!Number.isInteger(after.model.nameStart) || entry.start >= after.model.nameStart) {
+    return 'typedefStart';
+  }
+
+  const originalParam = model.params[extraction.paramIndex];
+  const actualParam = after.model.params[extraction.paramIndex];
+  if (!originalParam || !actualParam) return 'typedefParam';
+  if (actualParam.name !== originalParam.name) return 'typedefParam';
+  if (collapse(actualParam.type) !== extraction.name) return 'typedefParam';
+
+  // Compare the complete declarator tree, not just the rendered spelling.
+  if (!originalParam.typeNode || !entry.type) return 'typedefType';
+  if (typeNodeShape(entry.type) !== typeNodeShape(originalParam.typeNode)) {
+    return 'typedefType';
+  }
+
+  // A local alias used by the new typedef must be declared before it.
+  for (const name of localTypeNames(entry.type)) {
+    if (name === extraction.name) continue;
+    const dependency = after.typedefs.get(name);
+    if (dependency && dependency.start > entry.start) return 'typedefDependency';
+  }
+
+  if (!mask) return 'typedefComments';
+  const beforeComments = collectDocumentComments(originalText, mask);
+  const afterComments = collectDocumentComments(newText, after.mask);
+  if (
+    findLostComment(beforeComments, afterComments) ||
+    findLostComment(afterComments, beforeComments)
+  ) {
+    return 'typedefComments';
+  }
+
+  return null;
+}
+
+/** Base/named identifiers referenced by a type tree, in source order. */
+function localTypeNames(node, out = [], seen = new Set()) {
+  if (!node || seen.has(node)) return out;
+  seen.add(node);
+  switch (node.kind) {
+    case 'base':
+    case 'named': {
+      const text = collapse(node.text || '');
+      if (text && !out.includes(text)) out.push(text);
+      return out;
+    }
+    case 'alias':
+      if (node.text && !out.includes(node.text)) out.push(node.text);
+      return localTypeNames(node.to, out, seen);
+    case 'pointer':
+      return localTypeNames(node.to, out, seen);
+    case 'array':
+      return localTypeNames(node.of, out, seen);
+    case 'function':
+      localTypeNames(node.returns, out, seen);
+      for (const param of node.params || []) {
+        localTypeNames(param.typeNode || param.type, out, seen);
+      }
+      return out;
+    default:
+      return out;
+  }
+}
+
+/** Comment tokens of the whole document, in source order. */
+function collectDocumentComments(text, mask) {
+  const tokens = [];
+  if (!mask) return tokens;
+  let i = 0;
+  while (i < text.length) {
+    if (mask[i] !== KIND.COMMENT) {
+      i += 1;
+      continue;
+    }
+    let runEnd = i;
+    while (runEnd < text.length && mask[runEnd] === KIND.COMMENT) runEnd += 1;
+    let cursor = i;
+    while (cursor < runEnd) {
+      while (cursor < runEnd && /\s/.test(text[cursor])) cursor += 1;
+      if (cursor >= runEnd) break;
+      const token = readCommentToken(text, cursor, text.length);
+      tokens.push(collapse(token.text));
+      cursor = Math.max(token.end, cursor + 1);
+    }
+    i = runEnd;
+  }
+  return tokens;
 }
 
 /** Structural fingerprint of a type tree; offsets and names are ignored. */

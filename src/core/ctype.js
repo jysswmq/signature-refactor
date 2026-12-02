@@ -329,6 +329,8 @@ function containsFunction(type) {
  * @property {boolean} typeSynthetic
  * @property {number} typeStart
  * @property {number} typeEnd
+ * @property {number} declaratorStart exact start of the source declarator
+ * @property {number} declaratorEnd exact end of the source declarator
  * @property {number} nameInsertPos
  * @property {string} suffix
  * @property {string} defaultValue
@@ -427,6 +429,8 @@ function parseParameterChunk(text, mask, start, end, index, depth) {
       typeSynthetic: false,
       typeStart: voidRange.start,
       typeEnd: voidRange.end,
+      declaratorStart: voidRange.start,
+      declaratorEnd: voidRange.end,
       nameInsertPos: voidRange.start,
       suffix: '',
       defaultValue,
@@ -451,6 +455,8 @@ function parseParameterChunk(text, mask, start, end, index, depth) {
       typeSynthetic: false,
       typeStart: voidRange.start,
       typeEnd: voidRange.end,
+      declaratorStart: voidRange.start,
+      declaratorEnd: voidRange.end,
       nameInsertPos: voidRange.end,
       suffix: '',
       defaultValue,
@@ -492,6 +498,11 @@ function parseParameterChunk(text, mask, start, end, index, depth) {
     typeSynthetic,
     typeStart,
     typeEnd,
+    // `typeStart` is deliberately collapsed for synthetic declarators, but
+    // extraction needs the exact source slice: leading comments and default
+    // values must stay outside it.
+    declaratorStart: parsed.typeStart,
+    declaratorEnd: parsed.declaratorEnd,
     nameInsertPos: nameNode ? nameNode.start : nameSlotOf(core, content.end),
     suffix,
     defaultValue,

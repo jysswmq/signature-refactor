@@ -7,6 +7,11 @@ import * as vscode from 'vscode';
 import { analyzeText, computePlan, initialPreviews, relocateDeclaration, toEdited } from './session.js';
 import { describeEditable, previewSignature } from '../core/plan.js';
 import { buildHierarchy } from '../core/hierarchy.js';
+import {
+  canExtractTypedef,
+  extractTypedef,
+  suggestTypedefName,
+} from '../core/typedef-extract.js';
 import { renderHtml } from '../webview/html.js';
 import { readConfig } from './config.js';
 import { getStrings, resolveLocale, setLocale, translate } from '../i18n.js';
@@ -111,6 +116,7 @@ function buildBootState(document, analysis, settings, locale, options = {}) {
       defaultValue: param.defaultValue,
       nameEditable: Boolean(editable.paramNames[param.index]),
       typeEditable: Boolean(editable.paramTypes[param.index]),
+      canExtractTypedef: canExtractTypedef(analysis, param.index),
     })),
     longPressMs: settings.longPressMs,
     maxImpactItems: settings.maxImpactItems,
@@ -129,6 +135,23 @@ function buildBootState(document, analysis, settings, locale, options = {}) {
     warnings,
     ui: uiPayload(locale, settings),
   };
+}
+
+/** Quick-pick rows for every parameter that can be extracted into a typedef. */
+function extractableParamItems(analysis, locale) {
+  const items = [];
+  analysis.model.params.forEach((param, index) => {
+    if (!canExtractTypedef(analysis, index)) return;
+    const name = param.name || translate(locale, 'param.unnamed');
+    items.push({
+      label: `${name}: ${param.type}`,
+      description: translate(locale, 'host.extract.quickDescription', {
+        index: index + 1,
+      }),
+      index,
+    });
+  });
+  return items;
 }
 
 /**
@@ -265,6 +288,27 @@ export async function openRefactorPanel(context, options = {}) {
     }
   };
 
+  /**
+   * Put every edit into one WorkspaceEdit and apply it once. Keeping this in a
+   * single helper is what makes both signature edits and typedef extraction a
+   * single undo step.
+   */
+  const commitEdits = async (edits) => {
+    const workspaceEdit = new vscode.WorkspaceEdit();
+    for (const edit of edits) {
+      workspaceEdit.replace(
+        document.uri,
+        new vscode.Range(document.positionAt(edit.start), document.positionAt(edit.end)),
+        edit.newText,
+      );
+    }
+    try {
+      return await vscode.workspace.applyEdit(workspaceEdit);
+    } catch {
+      return false;
+    }
+  };
+
   const applyEdit = async (editedPayload) => {
     if (active !== instance) return;
     postBusy(true);
@@ -294,21 +338,7 @@ export async function openRefactorPanel(context, options = {}) {
       return;
     }
 
-    const workspaceEdit = new vscode.WorkspaceEdit();
-    for (const edit of plan.edits) {
-      workspaceEdit.replace(
-        document.uri,
-        new vscode.Range(document.positionAt(edit.start), document.positionAt(edit.end)),
-        edit.newText,
-      );
-    }
-
-    let applied = false;
-    try {
-      applied = await vscode.workspace.applyEdit(workspaceEdit);
-    } catch {
-      applied = false;
-    }
+    const applied = await commitEdits(plan.edits);
     if (!applied) {
       postBusy(false);
       vscode.window.showErrorMessage(tr('host.error.applyFailed'));
@@ -336,6 +366,102 @@ export async function openRefactorPanel(context, options = {}) {
     panel.dispose();
   };
 
+  /**
+   * Ask for the alias, rebuild the extraction against a freshly analysed
+   * document and commit both edits as one WorkspaceEdit.
+   */
+  const beginTypedefExtraction = async (rawParamId) => {
+    if (active !== instance) return;
+    if (!session.refresh()) {
+      vscode.window.showWarningMessage(tr('host.warn.relocateFailed'));
+      return;
+    }
+
+    const paramId = Number(rawParamId);
+    const analysis = session.analysis;
+    if (
+      !Number.isInteger(paramId) ||
+      paramId < 0 ||
+      paramId >= analysis.model.params.length ||
+      !canExtractTypedef(analysis, paramId)
+    ) {
+      vscode.window.showWarningMessage(tr('host.extract.notAvailable'));
+      return;
+    }
+
+    const param = analysis.model.params[paramId];
+    const suggested = suggestTypedefName(analysis, paramId);
+    if (!suggested) {
+      vscode.window.showWarningMessage(tr('host.extract.notAvailable'));
+      return;
+    }
+
+    const validateInput = (value) => {
+      if (typeof value !== 'string' || value.trim() === '') {
+        return tr('host.extract.nameRequired');
+      }
+      const probe = extractTypedef(analysis, paramId, value);
+      return probe.ok ? undefined : probe.errors[0]?.message || tr('host.error.noEdit');
+    };
+
+    let input;
+    try {
+      input = await vscode.window.showInputBox({
+        title: tr('host.extract.inputTitle', { name: param.name || tr('param.unnamed') }),
+        prompt: tr('host.extract.prompt', {
+          name: param.name || tr('param.unnamed'),
+          type: param.type,
+        }),
+        placeHolder: suggested,
+        value: suggested,
+        ignoreFocusOut: true,
+        validateInput,
+      });
+    } catch {
+      return;
+    }
+
+    // Cancel keeps the panel open and changes nothing.
+    if (input === undefined) return;
+    if (active !== instance) return;
+    if (!session.refresh()) {
+      vscode.window.showWarningMessage(tr('host.warn.relocateFailed'));
+      return;
+    }
+
+    const current = session.analysis;
+    const currentParam = current.model.params[paramId];
+    if (
+      !currentParam ||
+      currentParam.name !== param.name ||
+      !canExtractTypedef(current, paramId)
+    ) {
+      vscode.window.showWarningMessage(tr('host.extract.notAvailable'));
+      return;
+    }
+
+    const result = extractTypedef(current, paramId, input);
+    if (!result.ok) {
+      vscode.window.showErrorMessage(
+        result.errors[0]?.message || tr('host.error.noEdit'),
+      );
+      return;
+    }
+
+    postBusy(true);
+    const applied = await commitEdits(result.edits);
+    if (!applied) {
+      postBusy(false);
+      vscode.window.showErrorMessage(tr('host.error.applyFailed'));
+      return;
+    }
+
+    statusMessage(tr('host.extract.applied', { name: result.typedefName }));
+    panel.dispose();
+  };
+
+  instance.extractTypedef = beginTypedefExtraction;
+
   const messageSubscription = panel.webview.onDidReceiveMessage(async (message) => {
     if (!message || typeof message !== 'object') return;
     switch (message.type) {
@@ -356,6 +482,9 @@ export async function openRefactorPanel(context, options = {}) {
       }
       case 'apply':
         await applyEdit(message.edited);
+        break;
+      case 'extractTypedef':
+        await beginTypedefExtraction(message.paramId);
         break;
       default:
         break;
@@ -389,4 +518,41 @@ export function applyConfigurationChange() {
     type: 'settings',
     payload: uiPayload(locale, settings),
   });
+}
+
+/**
+ * Command-palette entry for typedef extraction. It deliberately requires an
+ * already-open refactor panel so the selected parameter always belongs to the
+ * function the user was just looking at.
+ */
+export async function extractTypedefCommand() {
+  const instance = active;
+  if (!instance) {
+    const settings = readConfig();
+    const locale = resolveLocale(settings.language, appLanguage());
+    vscode.window.showWarningMessage(translate(locale, 'host.extract.noPanel'));
+    return;
+  }
+
+  const tr = (key, params) => translate(instance.locale, key, params);
+  if (!instance.session.refresh()) {
+    vscode.window.showWarningMessage(tr('host.warn.relocateFailed'));
+    return;
+  }
+
+  const items = extractableParamItems(instance.session.analysis, instance.locale);
+  if (items.length === 0) {
+    vscode.window.showWarningMessage(tr('host.extract.none'));
+    return;
+  }
+
+  const picked = await vscode.window.showQuickPick(items, {
+    title: tr('host.extract.quickTitle'),
+    placeHolder: tr('host.extract.quickPlaceholder'),
+    matchOnDescription: true,
+    ignoreFocusOut: true,
+  });
+  if (!picked) return;
+  if (active !== instance) return;
+  await instance.extractTypedef(picked.index);
 }

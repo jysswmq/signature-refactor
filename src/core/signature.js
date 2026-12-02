@@ -81,6 +81,8 @@ const NOT_A_TYPE_WORD =
  * @property {string} type
  * @property {number} typeStart
  * @property {number} typeEnd
+ * @property {number} declaratorStart exact source declarator start, or -1
+ * @property {number} declaratorEnd exact source declarator end, or -1
  * @property {number} nameInsertPos where a name would be inserted when unnamed
  * @property {string} suffix      e.g. '[3]' or ': 3' (bitfield)
  * @property {string} defaultValue
@@ -196,6 +198,8 @@ function makeParam(text, index, start, end) {
     type: '',
     typeStart: start,
     typeEnd: start,
+    declaratorStart: -1,
+    declaratorEnd: -1,
     nameInsertPos: start,
     suffix: '',
     defaultValue: '',
@@ -273,6 +277,8 @@ function parseCppParamNested(text, mask, start, end, index) {
   param.typeSynthetic = raw.typeSynthetic;
   param.typeStart = raw.typeStart;
   param.typeEnd = raw.typeEnd;
+  param.declaratorStart = raw.declaratorStart;
+  param.declaratorEnd = raw.declaratorEnd;
   param.nameInsertPos = raw.nameInsertPos;
   param.suffix = raw.suffix;
   param.defaultValue = raw.defaultValue;
@@ -641,10 +647,28 @@ function declarationHeadStart(text, mask, nameAt) {
   return i + 1;
 }
 
+/** Text of a range with comments/directives removed, for keyword guards. */
+function codeOnlyText(text, mask, start, end) {
+  let out = '';
+  for (let i = start; i < end; i++) {
+    if (mask[i] === KIND.CODE) out += text[i];
+  }
+  return out;
+}
+
 function stripPrefixSpecifiers(text, mask, start, end) {
   let cursor = start;
   for (let guard = 0; guard < 16; guard++) {
-    cursor = nextCode(text, mask, cursor, end);
+    // Skip whitespace and comments between specifiers/types. Using `nextCode`
+    // here kept a leading banner comment inside the return type, which both
+    // polluted the UI and made statement keywords in that comment look like
+    // the declaration's return type.
+    cursor = nextSignificant(text, mask, cursor, end);
+    if (cursor < 0) {
+      cursor = end;
+      break;
+    }
+    if (cursor >= end) break;
     const rest = text.slice(cursor, end);
     const templateMatch = rest.match(/^\s*template\s*</);
     if (templateMatch) {
@@ -860,7 +884,12 @@ function parseNestedDeclarator(text, mask, info, { name, nameStart, nameEnd }) {
   if (!head.ok) return null;
   if (head.name !== name || head.nameStart !== nameStart || head.nameEnd !== nameEnd) return null;
   if (!head.type || head.type.kind !== 'function') return null;
-  if (!head.specifierText || NOT_A_TYPE_WORD.test(head.specifierText)) return null;
+  const guardEnd =
+    Number.isInteger(head.typeStart) && head.typeStart >= prefixStart
+      ? head.typeStart
+      : head.declaratorEnd;
+  const specifierText = codeOnlyText(text, mask, prefixStart, guardEnd);
+  if (!head.specifierText || NOT_A_TYPE_WORD.test(specifierText)) return null;
   if (!head.params || !head.paramList) return null;
 
   let kind;
@@ -885,6 +914,7 @@ function parseNestedDeclarator(text, mask, info, { name, nameStart, nameEnd }) {
   // The return type cannot be rewritten in place, but the declaration itself is
   // still editable through the name / parameter token spans.
   const returnSynthetic = !isPrefixSpellable(returns);
+  const signatureStart = nextSignificant(text, mask, prefixStart, nameStart);
 
   return {
     name,
@@ -911,7 +941,10 @@ function parseNestedDeclarator(text, mask, info, { name, nameStart, nameEnd }) {
     style: 'cpp',
     structured: { returns, params: params.map((param) => param.typeNode) },
     structureOnly: false,
-    signatureText: text.slice(prefixStart, head.declaratorEnd).replace(/\s+/g, ' ').trim(),
+    signatureText: text
+      .slice(signatureStart >= 0 ? signatureStart : prefixStart, head.declaratorEnd)
+      .replace(/\s+/g, ' ')
+      .trim(),
   };
 }
 
@@ -942,10 +975,13 @@ function parseParenDeclaration(text, mask, info, { name, nameStart, nameEnd, ope
     const prefixStart = declarationHeadStart(text, mask, headStart);
     const typeRange = stripPrefixSpecifiers(text, mask, prefixStart, headStart);
     // `else f(x);` / `return f(x);`: what precedes the name is a statement
-    // keyword, not a type, so this is a call and not a declaration.
-    if (NOT_A_TYPE_WORD.test(typeRange.text)) return null;
+    // keyword, not a type, so this is a call and not a declaration. Comments
+    // between the type and the name must not count as type text.
+    if (NOT_A_TYPE_WORD.test(codeOnlyText(text, mask, typeRange.start, typeRange.end))) {
+      return null;
+    }
     returnType = { text: typeRange.text, start: typeRange.start, end: typeRange.end };
-    headStart = prefixStart;
+    headStart = trimRange(text, prefixStart, headStart).start;
 
     const hasPrefixType = returnType.text.length > 0;
     if (!hasPrefixType && !qualifier) return null;
@@ -1167,6 +1203,7 @@ function dedupeModels(models) {
  * @property {string} [code] machine-readable failure code
  * @property {string} [message] human readable failure message
  * @property {string} langId
+ * @property {string} text analysed document, for token-based refactors
  * @property {import('./lang.js').MaskCache|Uint8Array} mask
  * @property {FunctionModel} [model]
  * @property {FunctionModel[]} [declarations]
@@ -1234,7 +1271,7 @@ function analyzeAtCore(text, offset, langId, cachedMask) {
   const info = langInfo(langId);
   const mask = cachedMask || classifyCode(text, info.family);
   const { table: typedefs } = collectTypedefs(text, mask, info, text.length);
-  const base = { langId, mask, info, declarations: [], multipleDeclarations: false, typedefs };
+  const base = { langId, text, mask, info, declarations: [], multipleDeclarations: false, typedefs };
 
   const word = findWordAt(text, offset);
   if (!word) {
