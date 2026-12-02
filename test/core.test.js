@@ -7,6 +7,7 @@ import {
   applyEdits,
   findWordAt,
   matchClose,
+  splitParamListChunks,
   splitTopLevel,
   trimRange,
 } from '../src/core/text.js';
@@ -156,6 +157,45 @@ test('splitTopLevel falls back when angle brackets are unbalanced', () => {
   const mask = classifyCode(text, 'cpp');
   const chunks = splitTopLevel(text, 0, text.length, mask, { angles: true });
   assert.equal(chunks.length, 2);
+});
+
+test('splitParamListChunks keeps nested declarators atomic', () => {
+  const text = 'void run(int (*stage)(StageCallback, int), int flags) {}';
+  const mask = classifyCode(text, 'cpp');
+  const open = text.indexOf('(');
+  const close = matchClose(text, open, mask);
+  const chunks = splitParamListChunks(text, mask, open, close);
+  assert.equal(chunks.length, 2);
+  assert.equal(
+    text.slice(chunks[0].start, chunks[0].end),
+    'int (*stage)(StageCallback, int)',
+  );
+  assert.equal(text.slice(chunks[1].start, chunks[1].end), ' int flags');
+});
+
+test('splitParamListChunks survives commas and brackets inside comments', () => {
+  const text = 'void run(int (*cb)(int a, int b), /* keep, ) me */ int flags) {}';
+  const mask = classifyCode(text, 'cpp');
+  const open = text.indexOf('(');
+  const close = matchClose(text, open, mask);
+  const chunks = splitParamListChunks(text, mask, open, close);
+  assert.equal(chunks.length, 2);
+  assert.equal(
+    text.slice(chunks[0].start, chunks[0].end),
+    'int (*cb)(int a, int b)',
+  );
+  assert.equal(text.slice(chunks[1].start, chunks[1].end), ' /* keep, ) me */ int flags');
+});
+
+test('splitParamListChunks handles template commas and rejects bad ranges', () => {
+  const text = 'void run(std::pair<int, int> p, int q) {}';
+  const mask = classifyCode(text, 'cpp');
+  const open = text.indexOf('(');
+  const close = matchClose(text, open, mask);
+  assert.equal(splitParamListChunks(text, mask, open, close).length, 2);
+  assert.deepEqual(splitParamListChunks(text, mask, -1, close), []);
+  assert.deepEqual(splitParamListChunks(text, mask, open, open), []);
+  assert.deepEqual(splitParamListChunks(text, mask, open, text.length + 1), []);
 });
 
 /* ------------------------------------------------------------------ */
@@ -696,12 +736,60 @@ test('verifyRendered checks the requested signature with a freshly parsed contex
   );
 });
 
+test('verifyRendered rejects swapped names when nested declarators did not move', () => {
+  const text = 'void drive(int (*stage)(int, int), int flags) { (void)stage; (void)flags; }\n';
+  const analysis = mustAnalyze(text, 'drive', 'c');
+  const open = analysis.model.paramListOpen;
+  const close = analysis.model.paramListClose;
+  const badParams = 'int (*flags)(int, int), int stage';
+  const badText = `${text.slice(0, open + 1)}${badParams}${text.slice(close)}`;
+
+  const verdict = verifyRendered({
+    originalText: text,
+    newText: badText,
+    edits: [{ start: open + 1, end: close, newText: badParams }],
+    model: analysis.model,
+    edited: edited(analysis.model, { order: [1, 0] }),
+    info: analysis.info,
+    langId: 'c',
+    mask: analysis.mask,
+    paramReordered: true,
+  });
+  assert.deepEqual(verdict, { ok: false, reason: 'structure' });
+});
+
+test('verifyRendered rejects parameter comments lost during a reorder', () => {
+  const text = 'void drive(int a /* keep */, int b) { (void)a; (void)b; }\n';
+  const analysis = mustAnalyze(text, 'drive', 'c');
+  const open = analysis.model.paramListOpen;
+  const close = analysis.model.paramListClose;
+  const editedPayload = edited(analysis.model, { order: [1, 0] });
+  const verify = (params) =>
+    verifyRendered({
+      originalText: text,
+      newText: `${text.slice(0, open + 1)}${params}${text.slice(close)}`,
+      edits: [{ start: open + 1, end: close, newText: params }],
+      model: analysis.model,
+      edited: editedPayload,
+      info: analysis.info,
+      langId: 'c',
+      mask: analysis.mask,
+      paramReordered: true,
+    });
+
+  assert.deepEqual(verify('int b, int a'), { ok: false, reason: 'comments' });
+  assert.deepEqual(verify('int b, int a /* keep */'), { ok: true });
+});
+
 test('reordering keeps boundary comments attached to their parameter', () => {
   const lineText = 'int draw(int a, // alpha\n         int b);\n';
   const linePlan = planFor(lineText, 'draw', 'c', (model) => edited(model, { order: [1, 0] }));
   assert.equal(linePlan.plan.ok, true, JSON.stringify(linePlan.plan.errors));
   const lineRendered = applyEdits(lineText, linePlan.plan.edits);
-  assert.match(lineRendered, /int draw\(int b, int a \/\/ alpha\n\);/);
+  assert.equal(
+    lineRendered,
+    'int draw(int b, int a // alpha\n         );\n',
+  );
 
   const blockText = 'int draw(int a /* alpha */, int b);\n';
   const blockPlan = planFor(blockText, 'draw', 'c', (model) => edited(model, { order: [1, 0] }));
@@ -722,25 +810,170 @@ test('reordering keeps boundary comments attached to their parameter', () => {
   );
 });
 
-test('ambiguous comments reject the reorder instead of moving them blindly', () => {
+test('a same-line leading comment follows the parameter it introduces', () => {
   const text = 'int draw(int a, /* ? */ int b);\n';
   const { plan } = planFor(text, 'draw', 'c', (model) => edited(model, { order: [1, 0] }));
-  assert.equal(plan.ok, false);
-  assert.match(plan.errors[0].message, /注释|comment/i);
-  assert.equal(plan.edits.length, 0);
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.equal(applyEdits(text, plan.edits), 'int draw(/* ? */ int b, int a);\n');
 });
 
-test('a call site with an unmovable comment stays unchanged and is explained', () => {
+test('call-site comments follow their argument through a reorder', () => {
   const text = 'void draw(int a, int b);\nvoid run(int x, int y) {\n  draw(x, /* y */ y);\n}\n';
   const { plan } = planFor(text, 'void draw', 'c', (model) => edited(model, { order: [1, 0] }));
   assert.equal(plan.ok, true, JSON.stringify(plan.errors));
   const rendered = applyEdits(text, plan.edits);
   assert.match(rendered, /void draw\(int b, int a\);/);
-  assert.match(rendered, /draw\(x, \/\* y \*\/ y\);/);
+  assert.match(rendered, /draw\(\/\* y \*\/ y, x\);/);
   assert.equal(plan.previews.length, 1);
-  assert.equal(plan.previews[0].status, 'unchanged');
-  assert.equal(plan.previews[0].code, 'comment-ambiguous');
-  assert.match(plan.previews[0].detail, /注释|comment/i);
+  assert.equal(plan.previews[0].status, 'reordered');
+  assert.equal(plan.previews[0].code, 'reorder');
+  assert.equal(plan.previews[0].after, 'draw(/* y */ y, x)');
+});
+
+test('reorders a mixed nested-declarator parameter list atomically', () => {
+  const text = [
+    'typedef void (*StageCallback)(int);',
+    'static void drive(int (*stage)(StageCallback, int), int flags) {',
+    '  (void)stage; (void)flags;',
+    '}',
+    'int main(void) { drive(primary_stage, 7); return 0; }',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'static void drive', 'c', (model) =>
+    edited(model, { order: [1, 0] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.equal(
+    plan.newText,
+    [
+      'typedef void (*StageCallback)(int);',
+      'static void drive(int flags, int (*stage)(StageCallback, int)) {',
+      '  (void)stage; (void)flags;',
+      '}',
+      'int main(void) { drive(7, primary_stage); return 0; }',
+      '',
+    ].join('\n'),
+  );
+  const reparsed = analyzeAt(plan.newText, offsetOf(plan.newText, 'static void drive'), 'c');
+  assert.equal(reparsed.ok, true, reparsed.message);
+});
+
+test('moves nested function-pointer parameters and comments as one block', () => {
+  const text = [
+    'typedef void (*StageCallback)(int);',
+    'int (*make_runner(',
+    '    int (*stage)(StageCallback, int), // stage',
+    '    int flags /* bits */',
+    '))(StageCallback, int) {',
+    '    return stage;',
+    '}',
+    'int main(void) {',
+    '    int (*r)(StageCallback, int) = make_runner(primary_stage, 2);',
+    '    return r(0);',
+    '}',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'int (*make_runner', 'c', (model) =>
+    edited(model, { order: [1, 0] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.match(
+    plan.newText,
+    /int \(\*make_runner\(\n    int flags \/\* bits \*\/,\n    int \(\*stage\)\(StageCallback, int\) \/\/ stage\n\)\)\(StageCallback, int\)/,
+  );
+  assert.match(plan.newText, /make_runner\(2, primary_stage\)/);
+});
+
+test('supports multiple comments and line comments without swallowing code', () => {
+  const multiLine = 'void drive(\n  /* a */ // note\n  int a,\n  int b\n);\n';
+  const multiLinePlan = planFor(multiLine, 'void drive', 'c', (model) =>
+    edited(model, { order: [1, 0] }),
+  );
+  assert.equal(multiLinePlan.plan.ok, true, JSON.stringify(multiLinePlan.plan.errors));
+  assert.equal(
+    applyEdits(multiLine, multiLinePlan.plan.edits),
+    'void drive(\n  int b,\n  /* a */ // note\n  int a\n);\n',
+  );
+
+  const blocks = 'void drive(int a /* x */ /* y */, int b);\n';
+  const blocksPlan = planFor(blocks, 'void drive', 'c', (model) =>
+    edited(model, { order: [1, 0] }),
+  );
+  assert.equal(blocksPlan.plan.ok, true, JSON.stringify(blocksPlan.plan.errors));
+  assert.equal(
+    applyEdits(blocks, blocksPlan.plan.edits),
+    'void drive(int b, int a /* x */ /* y */);\n',
+  );
+
+  const trailingLine = 'void drive(int a // tail\n, int b);\n';
+  const trailingPlan = planFor(trailingLine, 'void drive', 'c', (model) =>
+    edited(model, { order: [1, 0] }),
+  );
+  assert.equal(trailingPlan.plan.ok, true, JSON.stringify(trailingPlan.plan.errors));
+  assert.equal(
+    applyEdits(trailingLine, trailingPlan.plan.edits),
+    'void drive(int b, int a // tail\n);\n',
+  );
+
+  const leadingLines = 'void drive(int a,\n  // one\n  // two\n  int b);\n';
+  const leadingPlan = planFor(leadingLines, 'void drive', 'c', (model) =>
+    edited(model, { order: [1, 0] }),
+  );
+  assert.equal(leadingPlan.plan.ok, true, JSON.stringify(leadingPlan.plan.errors));
+  assert.equal(
+    applyEdits(leadingLines, leadingPlan.plan.edits),
+    'void drive(\n  // one\n  // two\n  int b,\n  int a);\n',
+  );
+});
+
+test('comments containing separators stay with the nested declarator', () => {
+  const inner = 'void drive(int (*stage /*, ) */)(int, int), int flags);\n';
+  const innerPlan = planFor(inner, 'void drive', 'c', (model) =>
+    edited(model, { order: [1, 0] }),
+  );
+  assert.equal(innerPlan.plan.ok, true, JSON.stringify(innerPlan.plan.errors));
+  assert.equal(
+    applyEdits(inner, innerPlan.plan.edits),
+    'void drive(int flags, int (*stage /*, ) */)(int, int));\n',
+  );
+
+  const trailing = 'void drive(int (*stage)(int, int) /* ,) */, int flags);\n';
+  const trailingPlan = planFor(trailing, 'void drive', 'c', (model) =>
+    edited(model, { order: [1, 0] }),
+  );
+  assert.equal(trailingPlan.plan.ok, true, JSON.stringify(trailingPlan.plan.errors));
+  assert.equal(
+    applyEdits(trailing, trailingPlan.plan.edits),
+    'void drive(int flags, int (*stage)(int, int) /* ,) */);\n',
+  );
+});
+
+test('multi-line call arguments keep their comments when reordered', () => {
+  const text = [
+    'void draw(int a, int b);',
+    'void run() {',
+    '  draw(',
+    '    x, // x',
+    '    y /* y */',
+    '  );',
+    '}',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'void draw', 'c', (model) => edited(model, { order: [1, 0] }));
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.equal(
+    applyEdits(text, plan.edits),
+    [
+      'void draw(int b, int a);',
+      'void run() {',
+      '  draw(',
+      '    y /* y */,',
+      '    x // x',
+      '  );',
+      '}',
+      '',
+    ].join('\n'),
+  );
 });
 
 test('ordinary parameter type changes still pass re-render validation', () => {

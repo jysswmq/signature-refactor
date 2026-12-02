@@ -27,7 +27,7 @@ import {
   matchClose,
   skipSpaceBackward,
   skipSpaceForward,
-  splitTopLevel,
+  splitParamListChunks,
   trimRange,
 } from './text.js';
 import {
@@ -411,7 +411,7 @@ export function parseParamList(text, mask, style, open, close) {
   if (open < 0 || close < 0 || close <= open + 1) {
     return { params, chunks: [] };
   }
-  const chunks = splitTopLevel(text, open + 1, close, mask, { angles: true });
+  const chunks = splitParamListChunks(text, mask, open, close);
   for (const chunk of chunks) {
     const trimmed = trimRange(text, chunk.start, chunk.end);
     if (trimmed.start >= trimmed.end) continue;
@@ -879,7 +879,7 @@ function parseNestedDeclarator(text, mask, info, { name, nameStart, nameEnd }) {
   const params = head.params;
   const chunks =
     params.length > 0
-      ? splitTopLevel(text, head.paramList.open + 1, head.paramList.close, mask, { angles: true })
+      ? splitParamListChunks(text, mask, head.paramList.open, head.paramList.close)
       : [];
   const returns = head.type.returns;
   // The return type cannot be rewritten in place, but the declaration itself is

@@ -111,6 +111,34 @@ function angleOpens(text, i) {
 }
 
 /**
+ * Split a parameter list interior into chunks with one shared policy.
+ *
+ * Nested declarators (`int (*stage)(StageCallback, int)`) stay a single chunk:
+ * `splitTopLevel` only breaks on commas outside (), [], {} and balanced <>
+ * groups. Keeping this in one helper makes the parser, the editability probe
+ * and the planner agree on chunk boundaries.
+ *
+ * @param {string} text
+ * @param {Uint8Array} mask
+ * @param {number} open  offset of `(`
+ * @param {number} close offset of the matching `)`
+ * @param {{angles?: boolean}} [options]
+ * @returns {{start: number, end: number}[]}
+ */
+export function splitParamListChunks(text, mask, open, close, { angles = true } = {}) {
+  if (
+    !Number.isInteger(open) ||
+    !Number.isInteger(close) ||
+    open < 0 ||
+    close <= open + 1 ||
+    close > text.length
+  ) {
+    return [];
+  }
+  return splitTopLevel(text, open + 1, close, mask, { angles });
+}
+
+/**
  * Split [start, end) on top-level occurrences of `sep`.
  *
  * Respects (), [], {} always, and <> when `angles` is enabled and the angle

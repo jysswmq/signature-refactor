@@ -208,6 +208,7 @@ const STRINGS = {
     'core.plan.verify.params': 'the parameter list does not match the requested order and names',
     'core.plan.verify.return': 'the return type does not match the requested value',
     'core.plan.verify.structure': 'the declaration shape changed unexpectedly',
+    'core.plan.verify.comments': 'comments in the parameter list were lost or altered',
     'core.plan.nestedTypeEdit':
       'Parameter {param} has a nested declarator type (function pointer / array); its type can only be changed in the editor.',
     'core.plan.variadicLast': 'A variadic parameter (...) must stay last',
@@ -391,6 +392,7 @@ const STRINGS = {
     'core.plan.verify.params': '参数列表与请求的顺序/名字不一致',
     'core.plan.verify.return': '返回类型与请求的值不一致',
     'core.plan.verify.structure': '声明结构意外改变',
+    'core.plan.verify.comments': '参数列表中的注释丢失或发生了变化',
     'core.plan.nestedTypeEdit':
       '参数 {param} 的类型是嵌套声明符（函数指针 / 数组），只能在编辑器中修改。',
     'core.plan.variadicLast': '可变参数（...）必须保持在参数列表最后',

@@ -21,7 +21,13 @@ import { KIND } from './lex.js';
 import { spellType } from './ctype.js';
 import { analyzeAt } from './signature.js';
 import { t as m } from '../i18n.js';
-import { assertDisjoint, lineStarts, lineTextAt, splitTopLevel, trimRange } from './text.js';
+import {
+  assertDisjoint,
+  lineStarts,
+  lineTextAt,
+  splitParamListChunks,
+  trimRange,
+} from './text.js';
 
 const IDENTITY = (order) => order.every((value, index) => value === index);
 
@@ -141,9 +147,7 @@ export function describeEditable(model, text, mask) {
     if (model.params.length === 0) {
       result.reorder = true;
     } else if (mask) {
-      const chunks = splitTopLevel(text, open + 1, close, mask, {
-        angles: model.style === 'cpp',
-      }).filter((chunk) => {
+      const chunks = splitParamListChunks(text, mask, open, close).filter((chunk) => {
         const trimmed = trimRange(text, chunk.start, chunk.end);
         return trimmed.start < trimmed.end;
       });
@@ -158,6 +162,17 @@ export function describeEditable(model, text, mask) {
 /* ------------------------------------------------------------------ */
 /* list nodes                                                          */
 /* ------------------------------------------------------------------ */
+
+/** Indentation of the line that follows a line comment, when one exists. */
+function followingLineIndent(text, from, limit) {
+  let i = from;
+  while (i < limit && (text[i] === ' ' || text[i] === '\t' || text[i] === '\r')) i += 1;
+  if (text[i] !== '\n') return '';
+  i += 1;
+  const start = i;
+  while (i < limit && (text[i] === ' ' || text[i] === '\t')) i += 1;
+  return text.slice(start, i);
+}
 
 /** Read one comment token at `start`. Assumes the mask already says COMMENT. */
 function readCommentToken(text, start, end) {
@@ -191,7 +206,8 @@ function splitChunk(text, mask, chunk) {
   while (cursor < chunk.end) {
     while (cursor < chunk.end && /\s/.test(text[cursor])) cursor++;
     if (cursor >= chunk.end || mask[cursor] !== KIND.COMMENT) break;
-    const token = readCommentToken(text, cursor, chunk.end);
+    let token = readCommentToken(text, cursor, chunk.end);
+    if (token.line) token = { ...token, indent: followingLineIndent(text, token.end, chunk.end) };
     leading.push(token);
     cursor = Math.max(token.end, cursor + 1);
   }
@@ -200,12 +216,25 @@ function splitChunk(text, mask, chunk) {
   let endWs = chunk.end;
   while (endWs > coreStart && /\s/.test(text[endWs - 1])) endWs--;
   const trailing = [];
+  // Scan backwards over whitespace *and* comment characters so several
+  // whitespace-separated trailing comments are all captured, not just the
+  // last contiguous comment token.
   let back = endWs;
-  while (back > coreStart && mask[back - 1] === KIND.COMMENT) back--;
+  while (back > coreStart) {
+    if (/\s/.test(text[back - 1]) || mask[back - 1] === KIND.COMMENT) {
+      back -= 1;
+      continue;
+    }
+    break;
+  }
   if (back < endWs) {
     let scan = back;
     while (scan < endWs) {
-      const token = readCommentToken(text, scan, endWs);
+      while (scan < endWs && /\s/.test(text[scan])) scan += 1;
+      if (scan >= endWs) break;
+      if (mask[scan] !== KIND.COMMENT) break;
+      let token = readCommentToken(text, scan, endWs);
+      if (token.line) token = { ...token, indent: followingLineIndent(text, token.end, chunk.end) };
       trailing.push(token);
       scan = Math.max(token.end, scan + 1);
     }
@@ -213,7 +242,18 @@ function splitChunk(text, mask, chunk) {
   let coreEnd = back;
   while (coreEnd > coreStart && /\s/.test(text[coreEnd - 1])) coreEnd--;
 
-  return { lead, leading, coreStart, coreEnd, trailing, trail: text.slice(endWs, chunk.end) };
+  // A line comment owns its line break. Keeping the whitespace that followed
+  // it would put a stray newline in the position layout when the parameter
+  // moves elsewhere.
+  const hasLineComment = trailing.some((comment) => comment.line);
+  return {
+    lead,
+    leading,
+    coreStart,
+    coreEnd,
+    trailing,
+    trail: hasLineComment ? '' : text.slice(endWs, chunk.end),
+  };
 }
 
 function hasComment(mask, start, end) {
@@ -226,6 +266,15 @@ function hasComment(mask, start, end) {
 function lastLineIndent(whitespace) {
   const nl = whitespace.lastIndexOf('\n');
   return nl >= 0 ? whitespace.slice(nl + 1) : whitespace;
+}
+
+/** Leading whitespace of the line that contains `offset`. */
+function lineIndentAt(text, offset) {
+  let start = Math.max(0, Math.min(offset, text.length));
+  while (start > 0 && text[start - 1] !== '\n') start -= 1;
+  let end = start;
+  while (end < text.length && (text[end] === ' ' || text[end] === '\t')) end += 1;
+  return text.slice(start, end);
 }
 
 /**
@@ -243,6 +292,34 @@ function makeListRegion(text, mask, open, close, chunks, order) {
   }
   if (chunks.length === 0 || chunks.length !== order.length) {
     return { region: null, reason: 'chunks' };
+  }
+  if (
+    !Number.isInteger(open) ||
+    !Number.isInteger(close) ||
+    open < 0 ||
+    close > text.length ||
+    close <= open + 1
+  ) {
+    return { region: null, reason: 'chunks' };
+  }
+  const seen = new Set();
+  for (const chunk of chunks) {
+    if (
+      !chunk ||
+      !Number.isInteger(chunk.start) ||
+      !Number.isInteger(chunk.end) ||
+      chunk.start < open + 1 ||
+      chunk.end > close ||
+      chunk.start > chunk.end
+    ) {
+      return { region: null, reason: 'chunks' };
+    }
+  }
+  for (const source of order) {
+    if (!Number.isInteger(source) || source < 0 || source >= chunks.length || seen.has(source)) {
+      return { region: null, reason: 'chunks' };
+    }
+    seen.add(source);
   }
   if (IDENTITY(order)) return { region: null, reason: 'identity' };
 
@@ -280,42 +357,51 @@ function makeListRegion(text, mask, open, close, chunks, order) {
       item: { start: split.coreStart, end: split.coreEnd },
       lead: split.lead,
       trail: split.trail,
-      before: null,
-      after: null,
-      afterComma: null,
+      before: [],
+      after: [],
+      afterComma: [],
     };
 
-    for (const comment of split.leading) {
-      if (entry.before) return { region: null, reason: 'comments' };
+    if (split.leading.length > 0) {
       if (position === 0) {
-        entry.before = comment;
-        continue;
-      }
-      const between = text.slice(chunk.start, comment.start);
-      if (!between.includes('\n')) {
-        // Same line as the comma. It can only belong to the previous parameter
-        // when the parameter itself starts on another line.
-        if (!text.slice(comment.end, split.coreStart).includes('\n')) {
-          return { region: null, reason: 'comment-ambiguous' };
-        }
-        const previous = entries[entries.length - 1];
-        if (!previous || previous.afterComma) return { region: null, reason: 'comments' };
-        previous.afterComma = comment;
+        // Comments after `(` always introduce the first parameter.
+        entry.before.push(...split.leading);
       } else {
-        entry.before = comment;
+        const first = split.leading[0];
+        const last = split.leading[split.leading.length - 1];
+        const startsOnCommaLine = !text.slice(chunk.start, first.start).includes('\n');
+        const coreOnSameLine = !text.slice(last.end, split.coreStart).includes('\n');
+        // A comment on the comma line belongs to the previous parameter only
+        // when it is followed by a line break before the code. Any comment
+        // group that starts on its own line, or leads directly into code on the
+        // same line, travels with the parameter it precedes.
+        if (!startsOnCommaLine || coreOnSameLine) {
+          entry.before.push(...split.leading);
+        } else {
+          const previous = entries[entries.length - 1];
+          if (!previous) return { region: null, reason: 'comments' };
+          previous.afterComma.push(...split.leading);
+        }
       }
     }
 
-    for (const comment of split.trailing) {
-      // A line comment before a comma or `)` would swallow it after reordering.
-      if (comment.line || entry.after) return { region: null, reason: 'comments' };
-      entry.after = comment;
-    }
-
+    // Trailing comments always travel with the parameter they follow. The
+    // renderer is responsible for placing the comma before a line comment and
+    // putting the closing parenthesis on its own line.
+    entry.after.push(...split.trailing);
     entries.push(entry);
   }
 
   if (entries.length !== order.length) return { region: null, reason: 'chunks' };
+
+  let probe = open + 1;
+  while (probe < close && (text[probe] === ' ' || text[probe] === '\t' || text[probe] === '\r')) {
+    probe += 1;
+  }
+  const closeIndent = lineIndentAt(text, close);
+  let closeLineStart = close;
+  while (closeLineStart > open && text[closeLineStart - 1] !== '\n') closeLineStart -= 1;
+  const closeOnOwnLine = text.slice(closeLineStart, close).trim() === '';
 
   return {
     region: {
@@ -331,6 +417,10 @@ function makeListRegion(text, mask, open, close, chunks, order) {
         afterComma: entry.afterComma,
       })),
       order,
+      closeIndent,
+      closeOnOwnLine,
+      multiline: text[probe] === '\n',
+      itemIndent: lineIndentAt(text, entries[0].item.start) || closeIndent,
     },
     reason: null,
   };
@@ -373,56 +463,233 @@ function renderTree(text, nodes) {
     return out;
   };
 
-  const renderNode = (node) => {
-    if (node.kind === 'atom') return node.newText;
-    const parts = [];
-    const decorations = node.decorations;
-    for (let position = 0; position < node.items.length; position++) {
+  /**
+   * One parameter per line, used when the original list opened on a new line.
+   * Positional whitespace is meaningless there; item-level indentation and
+   * comment ownership give a stable, readable result.
+   */
+  const renderMultilineList = (node) => {
+    const indent = node.itemIndent || '';
+    const decorations = node.decorations || [];
+    const total = node.items.length;
+    let out = '';
+    let lineStart = true;
+    const write = (text) => {
+      if (!text) return;
+      if (lineStart) {
+        out += indent;
+        lineStart = false;
+      }
+      out += text;
+    };
+    const newline = () => {
+      out += '\n';
+      lineStart = true;
+    };
+
+    newline();
+    for (let position = 0; position < total; position++) {
       const sourceId = node.order[position];
       const item = node.items[sourceId];
+      const decoration = decorations[sourceId] || { before: [], after: [], afterComma: [] };
+
+      for (const comment of decoration.before) {
+        if (comment.line) {
+          write(comment.text);
+          newline();
+        } else {
+          write(`${comment.text} `);
+        }
+      }
+
       const inner = (node.children || []).filter(
         (child) => child.start >= item.start && child.end <= item.end,
       );
-      parts.push(position > 0 ? ',' : '');
+      write(renderSpan(item.start, item.end, inner));
 
-      let lead = node.leads[position];
-      if (position > 0 && decorations) {
-        const previous = decorations[node.order[position - 1]];
-        if (previous && previous.afterComma) {
-          if (previous.afterComma.line) {
-            parts.push(` ${previous.afterComma.text}\n${lastLineIndent(lead)}`);
-            lead = '';
+      let commaPlaced = false;
+      const placeComma = () => {
+        if (!commaPlaced && position < total - 1) {
+          write(',');
+          commaPlaced = true;
+        }
+      };
+
+      for (const comment of decoration.after) {
+        if (comment.line) {
+          placeComma();
+          write(` ${comment.text}`);
+          newline();
+        } else {
+          write(` ${comment.text}`);
+        }
+      }
+
+      if (decoration.afterComma.length > 0) {
+        if (position < total - 1) placeComma();
+        for (const comment of decoration.afterComma) {
+          if (comment.line) {
+            write(` ${comment.text}`);
+            newline();
           } else {
-            parts.push(` ${previous.afterComma.text}`);
+            write(` ${comment.text}`);
           }
         }
       }
 
-      const decoration = decorations ? decorations[sourceId] : null;
-      if (decoration && decoration.before) {
-        if (decoration.before.line) {
-          parts.push(lead);
-          if (!lead.includes('\n')) parts.push('\n');
-          parts.push(`${decoration.before.text}\n${lastLineIndent(lead)}`);
-        } else {
-          parts.push(`${lead}${decoration.before.text} `);
-        }
-        lead = '';
+      if (position < total - 1) {
+        placeComma();
+        if (!lineStart) newline();
       }
-
-      parts.push(lead);
-      parts.push(renderSpan(item.start, item.end, inner));
-      if (decoration && decoration.after) {
-        parts.push(` ${decoration.after.text}`);
-      }
-      parts.push(node.trails[position]);
     }
 
-    if (decorations && node.items.length > 0) {
-      const last = decorations[node.order[node.items.length - 1]];
-      if (last && last.afterComma) {
-        parts.push(` ${last.afterComma.text}`);
-        if (last.afterComma.line) parts.push('\n');
+    if (node.closeOnOwnLine || lineStart) {
+      if (!lineStart) out += '\n';
+      out += node.closeIndent || '';
+    }
+    return out;
+  };
+
+  const renderNode = (node) => {
+    if (node.kind === 'atom') return node.newText;
+    if (node.multiline && node.decorations) return renderMultilineList(node);
+    const parts = [];
+    const decorations = node.decorations;
+    const total = node.items.length;
+    const closeIndent = node.closeIndent || '';
+    let commaEmitted = false;
+    let suppressLead = false;
+    let fallbackIndent = '';
+
+    for (let position = 0; position < total; position++) {
+      const sourceId = node.order[position];
+      const item = node.items[sourceId];
+      const decoration = decorations ? decorations[sourceId] : null;
+      const previousDecoration =
+        position > 0 && decorations ? decorations[node.order[position - 1]] : null;
+
+      let lead = node.leads[position] || '';
+      if (suppressLead) {
+        lead = '';
+        suppressLead = false;
+      }
+      if (position === 0 && decoration && decoration.before.length && !lead.includes('\n')) {
+        // Moving a parameter to the front must not inherit the space that
+        // separated it from the previous comma.
+        lead = '';
+      }
+      const indent = lastLineIndent(lead) || fallbackIndent;
+
+      if (position > 0 && !commaEmitted) parts.push(',');
+      commaEmitted = false;
+
+      if (previousDecoration && previousDecoration.afterComma.length > 0) {
+        for (const comment of previousDecoration.afterComma) {
+          if (comment.line) {
+            const lineIndent = comment.indent !== undefined ? comment.indent : indent;
+            parts.push(` ${comment.text}\n${lineIndent}`);
+            lead = '';
+          } else {
+            parts.push(` ${comment.text}`);
+          }
+        }
+      }
+
+      let beforeText = lead;
+      if (decoration && decoration.before.length > 0) {
+        let text = lead;
+        let beforeIndent = lastLineIndent(text) || fallbackIndent;
+        for (const comment of decoration.before) {
+          if (comment.line) {
+            const lineStart = text.lastIndexOf('\n');
+            const currentLine = text.slice(lineStart + 1);
+            const lineIndent = comment.indent !== undefined ? comment.indent : beforeIndent;
+            if (currentLine.trim() !== '') {
+              text = `${text.replace(/[ \t]+$/, '')}\n${lineIndent}`;
+            } else if (lineStart < 0) {
+              text = `\n${lineIndent}`;
+            }
+            text += `${comment.text}\n${lineIndent}`;
+          } else {
+            text += `${comment.text} `;
+          }
+        }
+        beforeText = text;
+        lead = '';
+      }
+      parts.push(beforeText);
+      fallbackIndent = '';
+
+      const inner = (node.children || []).filter(
+        (child) => child.start >= item.start && child.end <= item.end,
+      );
+      parts.push(renderSpan(item.start, item.end, inner));
+
+      let skipTrail = false;
+      if (decoration && decoration.after.length > 0) {
+        const after = decoration.after;
+        let firstLine = -1;
+        for (let i = 0; i < after.length; i++) {
+          if (after[i].line) {
+            firstLine = i;
+            break;
+          }
+        }
+        const blocks = firstLine < 0 ? after : after.slice(0, firstLine);
+        for (const comment of blocks) parts.push(` ${comment.text}`);
+
+        if (firstLine >= 0) {
+          const lineComments = after.slice(firstLine);
+          // A line comment must come after the comma, and the next token must
+          // start on a fresh line so the comment cannot swallow it.
+          if (position < total - 1) {
+            parts.push(',');
+            commaEmitted = true;
+            const nextLead = node.leads[position + 1] || '';
+            const nextIndent = lastLineIndent(nextLead);
+            let lineOpen = false;
+            for (const comment of lineComments) {
+              if (comment.line) {
+                parts.push(` ${comment.text}\n${nextIndent}`);
+                lineOpen = true;
+              } else {
+                parts.push(`${comment.text} `);
+                lineOpen = false;
+              }
+            }
+            if (!lineOpen) parts.push(`\n${nextIndent}`);
+            suppressLead = true;
+            fallbackIndent = nextIndent;
+            skipTrail = true;
+          } else {
+            let lineOpen = false;
+            for (const comment of lineComments) {
+              if (comment.line) {
+                parts.push(` ${comment.text}\n${closeIndent}`);
+                lineOpen = true;
+              } else {
+                parts.push(`${comment.text} `);
+                lineOpen = false;
+              }
+            }
+            if (!lineOpen) parts.push(`\n${closeIndent}`);
+            skipTrail = true;
+          }
+        }
+      }
+      if (!skipTrail) parts.push(node.trails[position]);
+    }
+
+    if (decorations && total > 0) {
+      const last = decorations[node.order[total - 1]];
+      if (last && last.afterComma.length > 0) {
+        for (const comment of last.afterComma) {
+          parts.push(` ${comment.text}`);
+          if (comment.line) {
+            const lineIndent = comment.indent !== undefined ? comment.indent : closeIndent;
+            parts.push(`\n${lineIndent}`);
+          }
+        }
       }
     }
 
@@ -774,9 +1041,7 @@ export function buildPlan(input) {
         mask,
         model.paramListOpen,
         model.paramListClose,
-        splitTopLevel(text, model.paramListOpen + 1, model.paramListClose, mask, {
-          angles: model.style === 'cpp',
-        }),
+        splitParamListChunks(text, mask, model.paramListOpen, model.paramListClose),
         permutation,
       );
       if (result && result.region) {
@@ -926,6 +1191,8 @@ export function buildPlan(input) {
     edited,
     info,
     langId: input.langId || (info && info.id),
+    mask,
+    paramReordered: stats.paramOrderChanged,
   });
   if (!verification.ok) {
     errors.push({
@@ -991,9 +1258,23 @@ function identityEdited(model) {
  * @param {{name:string, returnType:string, params:{id:number,name:string,type:string}[]}} input.edited
  * @param {any} input.info language info from `langInfo()`
  * @param {string} input.langId
+ * @param {Uint8Array|null} [input.mask] original analysis mask; required for the
+ *   comment-preservation check
+ * @param {boolean} [input.paramReordered] the caller reordered parameters, so
+ *   declarator structure and comments must be compared as well
  * @returns {{ok:true, skipped?:boolean}|{ok:false, reason:string}}
  */
-export function verifyRendered({ originalText, newText, edits, model, edited, info, langId }) {
+export function verifyRendered({
+  originalText,
+  newText,
+  edits,
+  model,
+  edited,
+  info,
+  langId,
+  mask = null,
+  paramReordered = false,
+}) {
   if (
     typeof originalText !== 'string' ||
     typeof newText !== 'string' ||
@@ -1055,12 +1336,43 @@ export function verifyRendered({ originalText, newText, edits, model, edited, in
     if (collapse(actual[i].name) !== collapse(target.name)) {
       return { ok: false, reason: 'params' };
     }
-    if (
-      original &&
-      collapse(target.type) !== collapse(original.type) &&
-      collapse(actual[i].type) !== collapse(target.type)
-    ) {
+    if (original && Boolean(actual[i].variadic) !== Boolean(original.variadic)) {
       return { ok: false, reason: 'params' };
+    }
+    if (!original) continue;
+
+    const typeChanged = collapse(target.type) !== collapse(original.type);
+    if (typeChanged) {
+      if (collapse(actual[i].type) !== collapse(target.type)) {
+        return { ok: false, reason: 'params' };
+      }
+      continue;
+    }
+
+    // A reorder moves whole declarators. Names and offsets are deliberately
+    // ignored; a type can only be "unchanged" if its full shape survived.
+    if (paramReordered && paramTypeShape(actual[i]) !== paramTypeShape(original)) {
+      return { ok: false, reason: 'structure' };
+    }
+  }
+
+  // Reordering must not silently drop comments. Compare the comment multiset
+  // of the original and rebuilt parameter lists (fresh mask from `after`).
+  if (paramReordered && mask) {
+    const beforeComments = collectCommentTokens(
+      originalText,
+      mask,
+      model.paramListOpen,
+      model.paramListClose,
+    );
+    const afterComments = collectCommentTokens(
+      newText,
+      after.mask,
+      after.model.paramListOpen,
+      after.model.paramListClose,
+    );
+    if (findLostComment(beforeComments, afterComments)) {
+      return { ok: false, reason: 'comments' };
     }
   }
 
@@ -1076,6 +1388,97 @@ export function verifyRendered({ originalText, newText, edits, model, edited, in
   }
 
   return { ok: true };
+}
+
+/** Structural fingerprint of a type tree; offsets and names are ignored. */
+function typeNodeShape(node) {
+  if (!node) return 'none';
+  switch (node.kind) {
+    case 'base':
+      return `base(${collapse(node.text || '')})`;
+    case 'pointer':
+      return `ptr(${node.ptr || '*'} ${collapse(node.quals || '')} ${typeNodeShape(node.to)})`;
+    case 'array':
+      return `array(${collapse(node.size || '')} ${typeNodeShape(node.of)})`;
+    case 'function': {
+      const params = (node.params || []).map((param) => {
+        const inner =
+          param.typeNode ||
+          (param.type && typeof param.type === 'object' ? param.type : null);
+        const shape = inner ? typeNodeShape(inner) : `text(${collapse(param.type)})`;
+        return `${shape}${param.variadic ? '...' : ''}`;
+      });
+      return `fn(${params.join(',')})->${typeNodeShape(node.returns)}`;
+    }
+    case 'alias':
+      return `alias(${collapse(node.text || '')}->${typeNodeShape(node.to)})`;
+    case 'name':
+    case 'abstract':
+      return 'name';
+    default:
+      return `kind(${node.kind})`;
+  }
+}
+
+/**
+ * Compare complete declarator structure for one parameter. Falls back to the
+ * canonical type spelling only when the parser produced no tree at all.
+ */
+function paramTypeShape(param) {
+  if (!param) return 'none';
+  const node =
+    param.typeNode || (param.type && typeof param.type === 'object' ? param.type : null);
+  const shape = node
+    ? typeNodeShape(node)
+    : `text(${collapse(typeof param.type === 'string' ? param.type : '')})`;
+  return `${shape}${param.variadic ? ' variadic' : ''}`;
+}
+
+/** Comment texts of one parameter list, in source order. */
+function collectCommentTokens(text, mask, open, close) {
+  const tokens = [];
+  if (
+    !mask ||
+    !Number.isInteger(open) ||
+    !Number.isInteger(close) ||
+    open < 0 ||
+    close <= open ||
+    close > text.length
+  ) {
+    return tokens;
+  }
+  const limit = close;
+  let i = open + 1;
+  while (i < limit) {
+    if (mask[i] !== KIND.COMMENT) {
+      i += 1;
+      continue;
+    }
+    let runEnd = i;
+    while (runEnd < limit && mask[runEnd] === KIND.COMMENT) runEnd += 1;
+    let cursor = i;
+    while (cursor < runEnd) {
+      while (cursor < runEnd && /\s/.test(text[cursor])) cursor += 1;
+      if (cursor >= runEnd) break;
+      const token = readCommentToken(text, cursor, limit);
+      tokens.push(collapse(token.text));
+      cursor = Math.max(token.end, cursor + 1);
+    }
+    i = runEnd;
+  }
+  return tokens;
+}
+
+/** Return the first original comment whose occurrence count was not kept. */
+function findLostComment(before, after) {
+  const counts = new Map();
+  for (const token of after) counts.set(token, (counts.get(token) || 0) + 1);
+  for (const token of before) {
+    const count = counts.get(token) || 0;
+    if (count === 0) return token;
+    counts.set(token, count - 1);
+  }
+  return null;
 }
 
 function emptyStats() {
