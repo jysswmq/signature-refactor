@@ -274,6 +274,30 @@ test('preserves CRLF when inserting the typedef', () => {
   );
 });
 
+test('top placement lands below includes and the leading typedef block', () => {
+  const text = readFixture('typedef-placement.c');
+  const analysis = analyze(text, 'render_pipeline');
+  const index = paramIndex(analysis, 'stage');
+  const local = extractTypedef(analysis, index);
+  const top = extractTypedef(analysis, index, undefined, { placement: 'top' });
+
+  assert.equal(local.ok, true, local.errors[0]?.message);
+  assert.equal(top.ok, true, top.errors[0]?.message);
+  assert.ok(
+    local.insertPos > text.indexOf('void unrelated'),
+    'the default placement stays next to the target declaration',
+  );
+  assert.ok(
+    top.insertPos > text.indexOf('typedef StageCallback (*PipelineHandler)'),
+    'the top placement follows the typedef it depends on',
+  );
+  assert.ok(
+    top.insertPos <= text.indexOf('void unrelated'),
+    'the top placement stays with the leading typedef block',
+  );
+  assert.deepEqual(verifyExtraction(analysis, top), { ok: true });
+});
+
 test('extraction below a banner still lands after its typedef dependency', () => {
   const text = readFixture('commented-prototype.c');
   const analysis = analyze(text, 'render_pipeline');

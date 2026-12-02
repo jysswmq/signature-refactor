@@ -76,9 +76,14 @@ function invalidParam(analysis, paramIndex) {
   return { ok: true, param };
 }
 
-/** Is the parameter structurally extractable, including dependency order? */
-export function canExtractTypedef(analysis, paramIndex) {
-  const inspected = inspect(analysis, paramIndex);
+/**
+ * Is the parameter structurally extractable, including dependency order?
+ * @param {Object} analysis
+ * @param {number} paramIndex
+ * @param {{placement?:'top'|'declaration'}} [options]
+ */
+export function canExtractTypedef(analysis, paramIndex, options = {}) {
+  const inspected = inspect(analysis, paramIndex, options);
   return inspected.ok;
 }
 
@@ -111,10 +116,11 @@ export function suggestTypedefName(analysis, paramIndex) {
  * @param {Object} analysis result of `analyzeText` / `analyzeAt`
  * @param {number} paramIndex
  * @param {string} [newName] user name; omitted/empty uses the suggestion
+ * @param {{placement?:'top'|'declaration'}} [options]
  * @returns {Object}
  */
-export function extractTypedef(analysis, paramIndex, newName) {
-  const inspected = inspect(analysis, paramIndex);
+export function extractTypedef(analysis, paramIndex, newName, options = {}) {
+  const inspected = inspect(analysis, paramIndex, options);
   if (!inspected.ok) return inspected.error;
 
   const { text, mask, model, info, typedefs, param, insertion } = inspected;
@@ -209,7 +215,7 @@ export function extractTypedef(analysis, paramIndex, newName) {
 /* validation + placement                                              */
 /* ------------------------------------------------------------------ */
 
-function inspect(analysis, paramIndex) {
+function inspect(analysis, paramIndex, options = {}) {
   const basic = invalidParam(analysis, paramIndex);
   if (!basic.ok) return { ok: false, error: basic };
 
@@ -232,14 +238,11 @@ function inspect(analysis, paramIndex) {
     }
   }
 
-  const insertion = findInsertion(
-    text,
-    mask,
-    starts,
-    baseAnchor,
-    nameLineStart,
-    dependencies,
-  );
+  const placement = options && options.placement === 'top' ? 'top' : 'declaration';
+  const insertion =
+    placement === 'top'
+      ? findTopInsertion(text, mask, starts, model, typedefs, dependencies)
+      : findInsertion(text, mask, starts, baseAnchor, nameLineStart, dependencies);
   if (!insertion) {
     return { ok: false, error: failure('insertion', m('core.extract.insertion')) };
   }
@@ -294,6 +297,74 @@ function findInsertion(text, mask, starts, baseAnchor, nameLineStart, dependenci
   }
   if (braceDepthAt(text, mask, offset) !== 0) return null;
   return { offset };
+}
+
+/**
+ * File-top placement: after leading directives, after the leading typedef
+ * block, and never before a typedef referenced by the extracted type.
+ */
+function findTopInsertion(text, mask, starts, model, typedefs, dependencies) {
+  let offset = topHeaderAnchor(text, mask, starts);
+  const nameLineStart = starts[lineAt(starts, model.nameStart)];
+  const ordered = [...typedefs.values()].sort((a, b) => a.start - b.start);
+
+  for (const entry of ordered) {
+    if (entry.start < offset) continue;
+    if (entry.start >= nameLineStart) break;
+    // A struct/function before the typedef means the "leading typedef block"
+    // has already ended; do not jump over unrelated declarations.
+    if (hasCodeBetween(text, mask, offset, entry.start)) break;
+    offset = nextNonBlankLineStart(text, starts, lineAt(starts, entry.end));
+  }
+
+  if (dependencies.length > 0) {
+    const lastEnd = Math.max(...dependencies.map((entry) => entry.end));
+    const after = nextNonBlankLineStart(text, starts, lineAt(starts, lastEnd));
+    if (after > offset) offset = after;
+  }
+
+  if (offset > nameLineStart) offset = nameLineStart;
+  if (offset < 0 || offset > text.length) return null;
+  if (braceDepthAt(text, mask, offset) !== 0) return null;
+  return { offset };
+}
+
+/** First line after the leading directive block, or the first code line. */
+function topHeaderAnchor(text, mask, starts) {
+  let lastDirective = -1;
+  let firstCode = -1;
+
+  for (let line = 0; line < starts.length; line += 1) {
+    const start = starts[line];
+    const end = line + 1 < starts.length ? starts[line + 1] - 1 : text.length;
+    let hasCode = false;
+    for (let i = start; i < end; i += 1) {
+      if (mask[i] !== KIND.CODE || /\s/.test(text[i])) continue;
+      hasCode = true;
+      break;
+    }
+    if (hasCode) {
+      firstCode = start;
+      break;
+    }
+    const source = text.slice(start, end);
+    const trimmed = source.trimStart();
+    if (!trimmed || trimmed[0] !== '#') continue;
+    if (mask[start + (source.length - trimmed.length)] === KIND.DIRECTIVE) {
+      lastDirective = line;
+    }
+  }
+
+  if (lastDirective >= 0) return nextNonBlankLineStart(text, starts, lastDirective);
+  if (firstCode >= 0) return firstCode;
+  return text.length;
+}
+
+function hasCodeBetween(text, mask, start, end) {
+  for (let i = start; i < end; i += 1) {
+    if (mask[i] === KIND.CODE && !/\s/.test(text[i])) return true;
+  }
+  return false;
 }
 
 function nextNonBlankLineStart(text, starts, line) {

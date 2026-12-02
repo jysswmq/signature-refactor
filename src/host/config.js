@@ -14,6 +14,12 @@ export const CONFIG_SECTION = 'signatureRefactor';
 /** Accepted values of `signatureRefactor.colorTheme`. */
 export const COLOR_THEMES = ['auto', 'light', 'dark', 'highContrast'];
 
+/** Accepted values of `signatureRefactor.typedefExtractPrompt`. */
+export const TYPEDEF_EXTRACT_PROMPTS = ['always', 'never'];
+
+/** Accepted values of `signatureRefactor.typedefPlacement`. */
+export const TYPEDEF_PLACEMENTS = ['top', 'declaration'];
+
 const HEX_COLOR = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
 
 function clampNumber(value, min, max, fallback) {
@@ -53,6 +59,8 @@ function pickEnum(value, allowed, fallback) {
  * @property {string} groupBorderColor empty = theme colour
  * @property {boolean} showHierarchy  show the multi-level structure section
  * @property {boolean} expandHierarchy start with every structure node expanded
+ * @property {'always'|'never'} typedefExtractPrompt prompt for the alias name
+ * @property {'top'|'declaration'} typedefPlacement where the typedef is inserted
  */
 
 /**
@@ -74,5 +82,15 @@ export function readConfig() {
     groupBorderColor: cleanColor(settings.get('groupBorderColor', '')),
     showHierarchy: settings.get('showHierarchy', true) !== false,
     expandHierarchy: settings.get('expandHierarchy', false) === true,
+    typedefExtractPrompt: pickEnum(
+      settings.get('typedefExtractPrompt', 'always'),
+      TYPEDEF_EXTRACT_PROMPTS,
+      'always',
+    ),
+    typedefPlacement: pickEnum(
+      settings.get('typedefPlacement', 'declaration'),
+      TYPEDEF_PLACEMENTS,
+      'declaration',
+    ),
   };
 }

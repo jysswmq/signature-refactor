@@ -201,6 +201,8 @@ Function_shift
 | `signatureRefactor.longPressMs` | `200` | 长按多少毫秒后进入拖动状态（120–2000） |
 | `signatureRefactor.maxImpactItems` | `20` | 最多列出多少条调用处预览（`0` = 全部） |
 | `signatureRefactor.applyRecursivelyToCalls` | `true` | 关闭后只改函数声明本身，不动调用处 |
+| `signatureRefactor.typedefExtractPrompt` | `"always"` | 提取嵌套参数为 typedef 时是否弹出别名输入框；`never` 直接采用建议名称 |
+| `signatureRefactor.typedefPlacement` | `"declaration"` | `declaration` = 插在当前函数声明上方；`top` = 插在文件顶部 `#include` 与前置 typedef 之后 |
 | `signatureRefactor.showHierarchy` | `true` | 为返回函数指针、函数指针形参等声明显示「函数层级结构」区域；关闭后普通面板不显示，但仍可用「查看函数层级结构」命令打开 |
 | `signatureRefactor.expandHierarchy` | `false` | 打开面板时默认完全展开层级树；「查看函数层级结构」命令始终展开 |
 

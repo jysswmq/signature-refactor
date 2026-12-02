@@ -111,6 +111,34 @@
           "scope": "window",
           "description": "%config.applyRecursivelyToCalls.description%"
         },
+        "signatureRefactor.typedefExtractPrompt": {
+          "type": "string",
+          "enum": [
+            "always",
+            "never"
+          ],
+          "enumDescriptions": [
+            "%config.typedefExtractPrompt.always%",
+            "%config.typedefExtractPrompt.never%"
+          ],
+          "default": "always",
+          "scope": "window",
+          "description": "%config.typedefExtractPrompt.description%"
+        },
+        "signatureRefactor.typedefPlacement": {
+          "type": "string",
+          "enum": [
+            "top",
+            "declaration"
+          ],
+          "enumDescriptions": [
+            "%config.typedefPlacement.top%",
+            "%config.typedefPlacement.declaration%"
+          ],
+          "default": "declaration",
+          "scope": "window",
+          "description": "%config.typedefPlacement.description%"
+        },
         "signatureRefactor.fontFamily": {
           "type": "string",
           "default": "",

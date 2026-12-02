@@ -560,6 +560,45 @@ test('typedef extraction accepts the suggested name in one atomic WorkspaceEdit'
   );
 });
 
+test('typedefExtractPrompt=never applies the suggested name without an input box', async () => {
+  const { document, host: fake } = openOn(TYPEDEF_SOURCE, 'void consume', {
+    languageId: 'c',
+    fileName: '/ws/typedef-demo.c',
+  });
+  fake.config = { typedefExtractPrompt: 'never' };
+  await runCommand();
+
+  await fake.messageHandler({ type: 'extractTypedef', paramId: 0 });
+
+  assert.equal(fake.inputBoxCalls, undefined, 'no input box is opened');
+  assert.equal(fake.applyEditCalls, 1, 'the extraction is applied immediately');
+  assert.equal(fake.lastWorkspaceEdit.entries.length, 2, 'insert + replace stay atomic');
+  assert.match(document.text, /typedef void \(\*HandlerType\)\(int\);/);
+  assert.match(document.text, /void consume\(HandlerType handler, int count\) \{/);
+  assert.equal(fake.disposed, true);
+});
+
+test('typedefPlacement=top inserts below includes and leading typedefs', async () => {
+  const text = readFixture('typedef-placement.c');
+  const { document, host: fake } = openOn(text, 'render_pipeline', {
+    languageId: 'c',
+    fileName: '/ws/typedef-placement.c',
+  });
+  fake.config = { typedefExtractPrompt: 'never', typedefPlacement: 'top' };
+  await runCommand();
+
+  await fake.messageHandler({ type: 'extractTypedef', paramId: 0 });
+
+  const generated = document.text.indexOf('typedef int (*StageCallbackType)(StageCallback, int);');
+  assert.ok(generated > document.text.indexOf('typedef StageCallback (*PipelineHandler)'));
+  assert.ok(generated <= document.text.indexOf('void unrelated'));
+  assert.ok(generated < document.text.indexOf('void render_pipeline'));
+  assert.match(
+    document.text,
+    /void render_pipeline\(\s*StageCallbackType stage,\s*int flags\s*\);/,
+  );
+});
+
 test('typedef extraction writes a trimmed custom alias', async () => {
   const { document, host: fake } = openOn(TYPEDEF_SOURCE, 'void consume', {
     languageId: 'c',

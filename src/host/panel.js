@@ -116,7 +116,9 @@ function buildBootState(document, analysis, settings, locale, options = {}) {
       defaultValue: param.defaultValue,
       nameEditable: Boolean(editable.paramNames[param.index]),
       typeEditable: Boolean(editable.paramTypes[param.index]),
-      canExtractTypedef: canExtractTypedef(analysis, param.index),
+      canExtractTypedef: canExtractTypedef(analysis, param.index, {
+        placement: settings.typedefPlacement,
+      }),
     })),
     longPressMs: settings.longPressMs,
     maxImpactItems: settings.maxImpactItems,
@@ -138,10 +140,10 @@ function buildBootState(document, analysis, settings, locale, options = {}) {
 }
 
 /** Quick-pick rows for every parameter that can be extracted into a typedef. */
-function extractableParamItems(analysis, locale) {
+function extractableParamItems(analysis, locale, placement) {
   const items = [];
   analysis.model.params.forEach((param, index) => {
-    if (!canExtractTypedef(analysis, index)) return;
+    if (!canExtractTypedef(analysis, index, { placement })) return;
     const name = param.name || translate(locale, 'param.unnamed');
     items.push({
       label: `${name}: ${param.type}`,
@@ -379,11 +381,12 @@ export async function openRefactorPanel(context, options = {}) {
 
     const paramId = Number(rawParamId);
     const analysis = session.analysis;
+    const placement = instance.settings.typedefPlacement;
     if (
       !Number.isInteger(paramId) ||
       paramId < 0 ||
       paramId >= analysis.model.params.length ||
-      !canExtractTypedef(analysis, paramId)
+      !canExtractTypedef(analysis, paramId, { placement })
     ) {
       vscode.window.showWarningMessage(tr('host.extract.notAvailable'));
       return;
@@ -396,33 +399,36 @@ export async function openRefactorPanel(context, options = {}) {
       return;
     }
 
-    const validateInput = (value) => {
-      if (typeof value !== 'string' || value.trim() === '') {
-        return tr('host.extract.nameRequired');
-      }
-      const probe = extractTypedef(analysis, paramId, value);
-      return probe.ok ? undefined : probe.errors[0]?.message || tr('host.error.noEdit');
-    };
+    let input = suggested;
+    if (instance.settings.typedefExtractPrompt !== 'never') {
+      const validateInput = (value) => {
+        if (typeof value !== 'string' || value.trim() === '') {
+          return tr('host.extract.nameRequired');
+        }
+        const probe = extractTypedef(analysis, paramId, value, { placement });
+        return probe.ok ? undefined : probe.errors[0]?.message || tr('host.error.noEdit');
+      };
 
-    let input;
-    try {
-      input = await vscode.window.showInputBox({
-        title: tr('host.extract.inputTitle', { name: param.name || tr('param.unnamed') }),
-        prompt: tr('host.extract.prompt', {
-          name: param.name || tr('param.unnamed'),
-          type: param.type,
-        }),
-        placeHolder: suggested,
-        value: suggested,
-        ignoreFocusOut: true,
-        validateInput,
-      });
-    } catch {
-      return;
+      try {
+        input = await vscode.window.showInputBox({
+          title: tr('host.extract.inputTitle', { name: param.name || tr('param.unnamed') }),
+          prompt: tr('host.extract.prompt', {
+            name: param.name || tr('param.unnamed'),
+            type: param.type,
+          }),
+          placeHolder: suggested,
+          value: suggested,
+          ignoreFocusOut: true,
+          validateInput,
+        });
+      } catch {
+        return;
+      }
+
+      // Cancel keeps the panel open and changes nothing.
+      if (input === undefined) return;
     }
 
-    // Cancel keeps the panel open and changes nothing.
-    if (input === undefined) return;
     if (active !== instance) return;
     if (!session.refresh()) {
       vscode.window.showWarningMessage(tr('host.warn.relocateFailed'));
@@ -434,13 +440,13 @@ export async function openRefactorPanel(context, options = {}) {
     if (
       !currentParam ||
       currentParam.name !== param.name ||
-      !canExtractTypedef(current, paramId)
+      !canExtractTypedef(current, paramId, { placement })
     ) {
       vscode.window.showWarningMessage(tr('host.extract.notAvailable'));
       return;
     }
 
-    const result = extractTypedef(current, paramId, input);
+    const result = extractTypedef(current, paramId, input, { placement });
     if (!result.ok) {
       vscode.window.showErrorMessage(
         result.errors[0]?.message || tr('host.error.noEdit'),
@@ -540,7 +546,11 @@ export async function extractTypedefCommand() {
     return;
   }
 
-  const items = extractableParamItems(instance.session.analysis, instance.locale);
+  const items = extractableParamItems(
+    instance.session.analysis,
+    instance.locale,
+    instance.settings.typedefPlacement,
+  );
   if (items.length === 0) {
     vscode.window.showWarningMessage(tr('host.extract.none'));
     return;
