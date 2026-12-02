@@ -2,8 +2,10 @@
 
 #define FUNC_COUNT 4
 
+typedef int (*Function_Pointer)(int,int);
+
 typedef struct {
-    int (*func)(int,int);
+    Function_Pointer func;
     const char* name;
 } FunctionEntry;
 
@@ -32,7 +34,7 @@ FunctionEntry functionTable[] = {
     {divide, "divide"}
 };
 
-int (*Function_shift(int (*srcF)(int,int), int shift))(int,int) {
+Function_Pointer Function_shift(int shift, Function_Pointer srcF) {
     int srcFIndex = -1;
     for(int i = 0; i < FUNC_COUNT; i++) {
         if (functionTable[i].func == srcF) {
@@ -62,7 +64,7 @@ int main(){
     a+=shift;
     b+=shift;
     for(int i=0; i<FUNC_COUNT; i++){
-        int (*shiftedFunc)(int,int) = Function_shift(functionTable[i].func, shift);
+        Function_Pointer shiftedFunc = Function_shift(shift, functionTable[i].func);
         if(shiftedFunc != NULL) {
             int result = shiftedFunc(a, b);
             printf("Shifted %s(%d, %d) = %d\n", functionTable[i].name, a, b, result);

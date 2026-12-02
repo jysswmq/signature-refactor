@@ -68,7 +68,11 @@
     structureOpen: boot.structureOpen === true,
     structureForced: boot.structureForced === true,
     structureOnly: boot.structureOnly === true,
+    returnTypeReadonly: boot.returnTypeReadonly === true,
+    reorderEnabled: boot.reorderEnabled !== false,
     structuredSignature: boot.structuredSignature || '',
+    signatureBefore: boot.structuredSignature || boot.subtitle || '',
+    signatureAfter: boot.structuredSignature || boot.subtitle || '',
     /** Keys of nodes the user collapsed; everything else starts expanded. */
     collapsed: new Set(),
     treeFocusKey: 'root',
@@ -286,9 +290,10 @@
     const proto = $('proto');
     proto.textContent = '';
     proto.classList.toggle('is-static', state.structureOnly);
+    proto.classList.toggle('is-structured', !state.structureOnly && state.returnTypeReadonly);
 
-    // Declarations whose return type is itself a function pointer cannot be
-    // edited safely yet; show the canonical spelling instead of chips.
+    // Only declarations that cannot be mapped to source tokens at all fall
+    // back to the static structure view.
     if (state.structureOnly) {
       proto.append(
         h('code', {
@@ -320,8 +325,8 @@
       placeholder:
         state.style === 'ts' ? L('chip.returnUndeclared') : L('chip.returnNone'),
       empty: !state.returnType,
-      editable: state.hasReturnType,
-      title: L('chip.returnTitle'),
+      editable: state.hasReturnType && !state.returnTypeReadonly,
+      title: state.returnTypeReadonly ? L('chip.returnReadonlyTitle') : L('chip.returnTitle'),
       aria: L('chip.returnAria', { type: state.returnType || L('chip.returnUndeclared') }),
       commit: (value) => {
         state.returnType = value;
@@ -330,6 +335,35 @@
     });
 
     const paramsEl = h('span', { class: 'params' });
+    state.params.forEach((param, index) => {
+      if (index > 0) paramsEl.append(h('span', { class: 'comma', text: ',' }));
+      paramsEl.append(groupEl(param, index));
+    });
+    if (state.params.length === 0) {
+      paramsEl.append(h('span', { class: 'proto-empty', text: L('proto.noParams') }));
+    }
+
+    // A function-pointer return type is read-only, but the name and parameters
+    // still map back to exact tokens. Show the whole declaration above the
+    // editable part instead of a return-type chip.
+    if (state.returnTypeReadonly) {
+      proto.append(
+        h('code', {
+          class: 'proto-source',
+          dir: 'ltr',
+          text: state.signatureAfter || state.structuredSignature || state.subtitle || '',
+        }),
+      );
+      const editor = h('span', { class: 'proto-editor' });
+      editor.append(
+        nameChip,
+        h('span', { class: 'paren', text: '(' }),
+        paramsEl,
+        h('span', { class: 'paren', text: ')' }),
+      );
+      proto.append(editor);
+      return;
+    }
 
     if (state.style === 'ts') {
       append(proto, [nameChip, h('span', { class: 'paren', text: '(' })]);
@@ -339,14 +373,6 @@
       append(proto, [nameChip, h('span', { class: 'paren', text: '(' })]);
     }
 
-    state.params.forEach((param, index) => {
-      if (index > 0) paramsEl.append(h('span', { class: 'comma', text: ',' }));
-      paramsEl.append(groupEl(param, index));
-    });
-
-    if (state.params.length === 0) {
-      paramsEl.append(h('span', { class: 'proto-empty', text: L('proto.noParams') }));
-    }
     proto.append(paramsEl, h('span', { class: 'paren', text: ')' }));
 
     if (state.style === 'ts') {
@@ -417,6 +443,27 @@
         text: node.typeText || '',
       }),
     );
+    if (node.aliasName) {
+      const chain =
+        Array.isArray(node.typedefChain) && node.typedefChain.length > 1
+          ? node.typedefChain.join(' → ')
+          : node.aliasName;
+      label.append(
+        h('span', {
+          class: 'tree-alias',
+          text: L('tree.typedefBadge'),
+          title: L('tree.typedefTitle', { name: chain, type: node.expandedTypeText || '' }),
+        }),
+      );
+    }
+    if (node.aliasName && node.expandedTypeText) {
+      label.append(h('span', { class: 'tree-expanded', text: `→ ${node.expandedTypeText}` }));
+    }
+    const flag = node.cycle ? 'cycle' : node.truncated ? 'truncated' : '';
+    if (flag) {
+      const title = flag === 'cycle' ? L('tree.cycle') : L('tree.truncated');
+      label.append(h('span', { class: 'tree-flag', text: '…', title, 'aria-label': title }));
+    }
     return label;
   }
 
@@ -615,18 +662,21 @@
   }
 
   function groupEl(param, index) {
+    const canRename = param.nameEditable !== false && param.mode !== 'pattern';
+    const canRetype = param.typeEditable !== false;
+    const canReorder = state.reorderEnabled !== false;
     const group = h('span', {
       class: 'group',
       'data-param-id': String(param.id),
-      tabindex: '0',
+      tabindex: canReorder ? '0' : '-1',
       role: 'group',
       'aria-label': L('group.aria', {
         index: index + 1,
         name: param.name || L('param.unnamed'),
         type: param.type || L('param.typePlaceholder'),
       }),
-      'aria-keyshortcuts': 'Alt+ArrowLeft Alt+ArrowRight',
-      title: L('group.dragTitle'),
+      'aria-keyshortcuts': canReorder ? 'Alt+ArrowLeft Alt+ArrowRight' : undefined,
+      title: canReorder ? L('group.dragTitle') : L('group.reorderDisabledTitle'),
     });
 
     group.append(h('span', { class: 'grip', 'aria-hidden': 'true' }));
@@ -639,13 +689,15 @@
       rawText: param.name,
       placeholder: param.variadic ? '...' : L('param.unnamed'),
       empty: !param.name,
-      editable: param.mode !== 'pattern',
+      editable: canRename,
       title:
         param.mode === 'pattern'
           ? L('param.patternTitle')
-          : param.name
-            ? L('param.nameTitle')
-            : L('param.nameMissingTitle'),
+          : !canRename
+            ? L('param.nameReadonlyTitle')
+            : param.name
+              ? L('param.nameTitle')
+              : L('param.nameMissingTitle'),
       aria: L('param.nameAria', { name: param.name || L('param.unnamed') }),
       commit: (value) => {
         param.name = value;
@@ -659,8 +711,8 @@
       text: param.type,
       placeholder: L('param.typePlaceholder'),
       empty: !param.type,
-      editable: true,
-      title: L('param.typeTitle'),
+      editable: canRetype,
+      title: canRetype ? L('param.typeTitle') : L('param.typeReadonlyTitle'),
       aria: L('param.typeAria', { type: param.type || L('param.typePlaceholder') }),
       commit: (value) => {
         param.type = value;
@@ -680,7 +732,7 @@
       group.append(typeChip);
     }
 
-    attachGroupInteractions(group, param);
+    if (canReorder) attachGroupInteractions(group, param);
     return group;
   }
 
@@ -960,7 +1012,17 @@
 
   function render() {
     renderProto();
-    $('proto-note').hidden = !state.structureOnly;
+    const note = $('proto-note');
+    if (state.structureOnly) {
+      note.hidden = false;
+      note.textContent = L('panel.readonlyNote');
+    } else if (state.returnTypeReadonly) {
+      note.hidden = false;
+      note.textContent = L('panel.returnTypeReadonlyNote');
+    } else {
+      note.hidden = true;
+      note.textContent = '';
+    }
     $('hints').hidden = state.structureOnly;
     $('legend').hidden = state.structureOnly;
     renderStructure();
@@ -1018,6 +1080,14 @@
       state.warnings = payload.warnings || [];
       state.previews = payload.previews || [];
       state.stats = payload.stats || null;
+      if (typeof payload.signatureBefore === 'string' && payload.signatureBefore) {
+        state.signatureBefore = payload.signatureBefore;
+      }
+      if (typeof payload.signature === 'string' && payload.signature) {
+        state.signatureAfter = payload.signature;
+        const source = document.querySelector('.proto-source');
+        if (source) source.textContent = payload.signature;
+      }
       if (state.dragging) return;
       setBusy(false);
       renderMessages();

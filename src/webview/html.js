@@ -62,7 +62,7 @@ export function renderHtml({ cspSource, nonce, cssUri, jsUri, state, title }) {
     </div>
 
     <div class="proto" id="proto" aria-label="${escapeHtml(tr('panel.prototypeAria'))}" data-i18n-aria-label="panel.prototypeAria"></div>
-    <div class="proto-note" id="proto-note" hidden data-i18n="panel.readonlyNote">${escapeHtml(tr('panel.readonlyNote'))}</div>
+    <div class="proto-note" id="proto-note" hidden>${escapeHtml(tr('panel.readonlyNote'))}</div>
 
     <section class="tree" id="structure" hidden aria-labelledby="structure-head">
       <div class="tree-bar">

@@ -236,7 +236,7 @@
     "preview": "node scripts/preview-panel.mjs",
     "icon": "py -3 scripts/make-icon.py",
     "vsix": "node scripts/build.mjs && node scripts/package.mjs",
-    "test:ui": "node scripts/test-webview.mjs && node scripts/test-responsive.mjs",
+    "test:ui": "node scripts/test-webview.mjs && node scripts/test-responsive.mjs && node scripts/test-complex-webview.mjs",
     "smoke": "node scripts/smoke.mjs"
   },
   "devDependencies": {

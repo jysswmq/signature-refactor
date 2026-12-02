@@ -6,7 +6,7 @@
 
 import { analyzeAt, findDeclarations } from '../core/signature.js';
 import { findCallSites } from '../core/callsites.js';
-import { buildPlan, mapCallArguments } from '../core/plan.js';
+import { buildPlan, describeEditable, mapCallArguments } from '../core/plan.js';
 import { classifyCode } from '../core/lex.js';
 import { langInfo } from '../core/lang.js';
 import { lineAt, lineStarts } from '../core/text.js';
@@ -27,10 +27,12 @@ export function analyzeText(text, offset, langId) {
     analysis.declarations,
   );
   const starts = lineStarts(text);
+  const editable = describeEditable(analysis.model, text, analysis.mask);
   return {
     ...analysis,
     text,
     sites,
+    editable,
     lineOf: (target) => lineAt(starts, target) + 1,
     lineCount: starts.length,
   };
@@ -122,6 +124,8 @@ export function computePlan(analysis, edited, options = {}) {
     model: analysis.model,
     edited,
     sites: analysis.sites,
+    langId: analysis.langId,
+    editable: analysis.editable,
     options,
   });
 }

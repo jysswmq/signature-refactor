@@ -46,8 +46,6 @@ const STRINGS = {
       'This file has multiple declarations with the same name (possibly overloads). Call sites are matched by name and argument count; check the preview list before applying.',
     'host.warn.fromCallSite':
       'The cursor was on a call site; the declaration in this file was selected automatically.',
-    'host.warn.structureOnly':
-      'This declaration returns a function pointer, so the panel opens in read-only structure mode. Editing nested declarators is not supported yet; please change it in the editor.',
     'host.warn.noStructure':
       'This function has no function-pointer parameters or return type, so there is no multi-level structure to show.',
     'host.info.languageChanged':
@@ -86,7 +84,10 @@ const STRINGS = {
     'panel.sr.editHelp': 'Press Enter to confirm the edit, or Escape to cancel it.',
     'panel.applying': 'Applying changes…',
     'panel.hint.structure': 'show structure',
-    'panel.readonlyNote': 'Read-only structure view — this declaration returns a function pointer.',
+    'panel.readonlyNote':
+      'Read-only structure view — this declaration cannot be mapped back to source tokens safely.',
+    'panel.returnTypeReadonlyNote':
+      'Return type is read-only here: it is a function pointer, so changing it would require rewriting the whole declarator. Rename the function or its parameters instead.',
     'tree.title': 'Function structure',
     'tree.toggleAria': 'Expand or collapse the function structure',
     'tree.expandAllAria': 'Expand or collapse every node',
@@ -100,6 +101,10 @@ const STRINGS = {
     'tree.fnPointer': 'function pointer',
     'tree.fnArray': 'array of function pointers',
     'tree.function': 'function type',
+    'tree.typedefBadge': 'typedef',
+    'tree.typedefTitle': 'Expanded from typedef {name}: {type}',
+    'tree.truncated': 'Expansion stopped at the depth limit',
+    'tree.cycle': 'Recursive typedef alias',
     'summary.structureOnly': 'Shown in the read-only structure view',
 
     /* ---------------- dynamic panel text ---------------- */
@@ -110,19 +115,26 @@ const STRINGS = {
     'chip.constructorNameTitle': 'A constructor cannot be renamed on its own',
     'chip.functionNameAria': 'Function name {name}',
     'chip.returnTitle': 'Return type — click to edit',
+    'chip.returnReadonlyTitle':
+      'Return type is read-only for this declaration: rewriting it would require rebuilding the whole declarator',
     'chip.returnUndeclared': 'not declared',
     'chip.returnNone': 'no return type',
     'chip.returnAria': 'Return type {type}',
     'proto.noParams': 'no parameters',
     'group.aria': 'Parameter {index}: {name}, type {type}',
     'group.dragTitle': 'Press and hold, then drag to reorder',
+    'group.reorderDisabledTitle': 'This parameter list cannot be reordered safely',
     'param.nameTitle': 'Parameter name — click to edit',
+    'param.nameReadonlyTitle':
+      'This parameter name cannot be mapped back to source tokens, so it is read-only',
     'param.patternTitle': 'Destructured parameters cannot be renamed individually',
     'param.nameMissingTitle': 'This parameter has no name — click to name it',
     'param.unnamed': 'unnamed',
     'param.nameAria': 'Parameter name {name}',
     'param.typePlaceholder': 'no type',
     'param.typeTitle': 'Parameter type — click to edit',
+    'param.typeReadonlyTitle':
+      'This parameter type is a nested declarator and can only be changed in the editor',
     'param.typeAria': 'Parameter type {type}',
     'impact.noCalls': 'No calls in this file',
     'impact.countTotal': '{total} call site(s)',
@@ -179,11 +191,30 @@ const STRINGS = {
     'core.plan.paramTypeEmpty': 'The type of parameter {param} must not be empty',
     'core.plan.paramTypeError': 'Parameter “{param}”: {message}',
     'core.plan.structuredReadOnly':
-      'Declarations that return a function pointer are read-only in this panel; edit them in the editor.',
+      'This declaration cannot be mapped back to source tokens safely, so the panel stays read-only; edit it in the editor.',
+    'core.plan.nameUnsafe':
+      'The function name cannot be mapped back to the original declaration, so it cannot be renamed here.',
+    'core.plan.returnTypeUnsafe':
+      'The return type is a function pointer or nested declarator and cannot be rewritten safely here; it stays read-only.',
+    'core.plan.paramUnsafe':
+      'Parameter {param} cannot be mapped back to exact source tokens, so it cannot be edited here.',
+    'core.plan.verifyFailed':
+      'The change was not applied because re-parsing the edited declaration failed ({reason}).',
+    'core.plan.verify.context': 'the editor context is incomplete',
+    'core.plan.verify.parse': 'the edited declaration could not be parsed',
+    'core.plan.verify.offset': 'the function name moved unexpectedly',
+    'core.plan.verify.overlap': 'an edit overlaps the function name',
+    'core.plan.verify.name': 'the function name does not match the requested name',
+    'core.plan.verify.params': 'the parameter list does not match the requested order and names',
+    'core.plan.verify.return': 'the return type does not match the requested value',
+    'core.plan.verify.structure': 'the declaration shape changed unexpectedly',
     'core.plan.nestedTypeEdit':
       'Parameter {param} has a nested declarator type (function pointer / array); its type can only be changed in the editor.',
     'core.plan.variadicLast': 'A variadic parameter (...) must stay last',
-    'core.plan.reorderUnsafe': 'The parameter list cannot be rebuilt safely; parameter order was left unchanged',
+    'core.plan.reorderUnsafe':
+      'The parameter list cannot be rebuilt safely, so no changes were applied.',
+    'core.plan.reorderCommentUnsafe':
+      'Parameter reordering was not applied: comments between parameters cannot be moved safely.',
     'core.plan.callsDisabled': 'Call-site reordering is disabled in settings',
     'core.plan.skippedCalls':
       '{count} call site(s) could not be reordered automatically and were left unchanged (see the list)',
@@ -214,8 +245,6 @@ const STRINGS = {
     'host.warn.multipleDeclarations':
       '这个文件里有多个同名声明（可能是重载）。调用处按“名字 + 实参个数”匹配，请在预览列表里确认后再应用。',
     'host.warn.fromCallSite': '光标在调用处，已自动定位到本文件里的函数声明。',
-    'host.warn.structureOnly':
-      '这个声明的返回值是函数指针，面板以只读结构视图打开。暂不支持直接编辑嵌套声明符，请在编辑器中修改。',
     'host.warn.noStructure': '这个函数没有函数指针参数或返回值，没有可展示的多层结构。',
     'host.info.languageChanged':
       '面板语言已更新。命令标题和设置说明跟随 VS Code 显示语言；如果你也切换了 VS Code 显示语言，请重新加载窗口。',
@@ -253,7 +282,9 @@ const STRINGS = {
     'panel.sr.editHelp': '按 Enter 确认修改，按 Escape 取消。',
     'panel.applying': '正在应用修改…',
     'panel.hint.structure': '查看结构',
-    'panel.readonlyNote': '只读结构视图 — 这个声明的返回值是函数指针。',
+    'panel.readonlyNote': '只读结构视图 — 这个声明无法安全映射回源码 token。',
+    'panel.returnTypeReadonlyNote':
+      '返回类型是函数指针，在这里保持只读：改写它需要重写整个声明符。可以修改函数名、参数名或参数顺序。',
     'tree.title': '函数层级结构',
     'tree.toggleAria': '展开或收起函数层级结构',
     'tree.expandAllAria': '展开或收起所有节点',
@@ -267,6 +298,10 @@ const STRINGS = {
     'tree.fnPointer': '指向函数的指针',
     'tree.fnArray': '函数指针数组',
     'tree.function': '函数类型',
+    'tree.typedefBadge': 'typedef',
+    'tree.typedefTitle': '由 typedef {name} 展开：{type}',
+    'tree.truncated': '展开在深度上限处截断',
+    'tree.cycle': 'typedef 别名循环',
     'summary.structureOnly': '当前以只读结构视图展示',
 
     /* ---------------- dynamic panel text ---------------- */
@@ -277,19 +312,23 @@ const STRINGS = {
     'chip.constructorNameTitle': '构造函数不能单独改名',
     'chip.functionNameAria': '函数名 {name}',
     'chip.returnTitle': '返回类型 — 单击修改',
+    'chip.returnReadonlyTitle': '这个声明的返回类型只读：改写它需要重建整个声明符',
     'chip.returnUndeclared': '未声明',
     'chip.returnNone': '无返回类型',
     'chip.returnAria': '返回类型 {type}',
     'proto.noParams': '无参数',
     'group.aria': '参数 {index}：{name}，类型 {type}',
     'group.dragTitle': '长按拖动可调整参数顺序',
+    'group.reorderDisabledTitle': '这个参数列表无法安全重排',
     'param.nameTitle': '参数名 — 单击修改',
+    'param.nameReadonlyTitle': '该参数名无法映射回源码 token，保持只读',
     'param.patternTitle': '解构参数不能单独改名',
     'param.nameMissingTitle': '这个参数没有名字 — 单击为它命名',
     'param.unnamed': '未命名',
     'param.nameAria': '参数名 {name}',
     'param.typePlaceholder': '无类型',
     'param.typeTitle': '参数类型 — 单击修改',
+    'param.typeReadonlyTitle': '该参数类型是嵌套声明符，只能在编辑器中修改',
     'param.typeAria': '参数类型 {type}',
     'impact.noCalls': '当前文件内没有调用',
     'impact.countTotal': '{total} 处调用',
@@ -338,11 +377,25 @@ const STRINGS = {
     'core.plan.duplicateParam': '参数名 “{name}” 重复',
     'core.plan.paramTypeEmpty': '参数 {param} 的类型不能为空',
     'core.plan.paramTypeError': '参数 “{param}”：{message}',
-    'core.plan.structuredReadOnly': '返回函数指针的声明在这个面板里是只读的，请在编辑器中修改。',
+    'core.plan.structuredReadOnly': '无法把该声明安全映射回源码，保持只读；请在编辑器中修改。',
+    'core.plan.nameUnsafe': '无法把函数名映射回原始声明的 token，因此不能在这里改名。',
+    'core.plan.returnTypeUnsafe':
+      '返回类型是函数指针或嵌套声明符，无法在这里安全改写，保持只读。',
+    'core.plan.paramUnsafe': '参数 {param} 无法精确映射回源码 token，因此不能在这里修改。',
+    'core.plan.verifyFailed': '编辑后的声明重新解析校验失败（{reason}），未应用修改。',
+    'core.plan.verify.context': '编辑器上下文不完整',
+    'core.plan.verify.parse': '编辑后的声明无法解析',
+    'core.plan.verify.offset': '函数名位置意外移动',
+    'core.plan.verify.overlap': '编辑区间与函数名重叠',
+    'core.plan.verify.name': '函数名没有改成请求的名字',
+    'core.plan.verify.params': '参数列表与请求的顺序/名字不一致',
+    'core.plan.verify.return': '返回类型与请求的值不一致',
+    'core.plan.verify.structure': '声明结构意外改变',
     'core.plan.nestedTypeEdit':
       '参数 {param} 的类型是嵌套声明符（函数指针 / 数组），只能在编辑器中修改。',
     'core.plan.variadicLast': '可变参数（...）必须保持在参数列表最后',
-    'core.plan.reorderUnsafe': '参数列表结构无法安全重排，已跳过参数顺序调整',
+    'core.plan.reorderUnsafe': '参数列表无法安全重建，未应用任何修改。',
+    'core.plan.reorderCommentUnsafe': '未应用参数重排：参数之间的注释无法安全随参数移动。',
     'core.plan.callsDisabled': '配置已关闭“同步重排调用处”',
     'core.plan.skippedCalls': '{count} 处调用无法自动重排，已保留原样（详见列表）',
     'core.plan.internalError': '内部错误：无法生成互不冲突的编辑（{message}）',

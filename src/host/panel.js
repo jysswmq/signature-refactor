@@ -5,7 +5,7 @@
 
 import * as vscode from 'vscode';
 import { analyzeText, computePlan, initialPreviews, relocateDeclaration, toEdited } from './session.js';
-import { previewSignature } from '../core/plan.js';
+import { describeEditable, previewSignature } from '../core/plan.js';
 import { buildHierarchy } from '../core/hierarchy.js';
 import { renderHtml } from '../webview/html.js';
 import { readConfig } from './config.js';
@@ -63,6 +63,8 @@ function relativeName(document) {
 /** Turn an analysis into the JSON payload the webview boots with. */
 function buildBootState(document, analysis, settings, locale, options = {}) {
   const { model, info } = analysis;
+  const editable =
+    analysis.editable || describeEditable(model, document.getText(), analysis.mask);
   const identityEdit = {
     name: model.name,
     returnType: model.returnType.text,
@@ -80,11 +82,8 @@ function buildBootState(document, analysis, settings, locale, options = {}) {
   if (analysis.fromCallSite) {
     warnings.push({ key: 'host.warn.fromCallSite' });
   }
-  if (model.structureOnly) {
-    warnings.push({ key: 'host.warn.structureOnly' });
-  }
 
-  const structure = buildHierarchy(model);
+  const structure = buildHierarchy(model, { typedefs: analysis.typedefs });
   if (options.focusStructure && !structure.available) {
     warnings.push({ key: 'host.warn.noStructure' });
   }
@@ -94,8 +93,12 @@ function buildBootState(document, analysis, settings, locale, options = {}) {
     style: model.style,
     returnTypePosition: model.returnTypePosition,
     syntax: model.syntax,
-    canEditName: model.syntax !== 'constructor',
+    canEditName: model.syntax !== 'constructor' && editable.name,
     hasReturnType: !(model.syntax === 'constructor' && model.returnType.text === ''),
+    returnTypeReadonly:
+      !(model.syntax === 'constructor' && model.returnType.text === '') &&
+      !editable.returnType,
+    reorderEnabled: editable.reorder,
     name: model.name,
     returnType: model.returnType.text,
     params: model.params.map((param) => ({
@@ -106,6 +109,8 @@ function buildBootState(document, analysis, settings, locale, options = {}) {
       variadic: param.variadic,
       optional: param.optional,
       defaultValue: param.defaultValue,
+      nameEditable: Boolean(editable.paramNames[param.index]),
+      typeEditable: Boolean(editable.paramTypes[param.index]),
     })),
     longPressMs: settings.longPressMs,
     maxImpactItems: settings.maxImpactItems,
@@ -113,9 +118,12 @@ function buildBootState(document, analysis, settings, locale, options = {}) {
     subtitle: `${file}:${line} · ${signature}`,
     structure: structure.available ? structure : null,
     structureEnabled: settings.showHierarchy,
-    structureOpen: Boolean(options.focusStructure) || settings.expandHierarchy || Boolean(model.structureOnly),
+    structureOpen:
+      Boolean(options.focusStructure) ||
+      settings.expandHierarchy ||
+      Boolean(editable.structureOnly),
     structureForced: Boolean(options.focusStructure),
-    structureOnly: Boolean(model.structureOnly),
+    structureOnly: Boolean(editable.structureOnly),
     structuredSignature: model.signatureText || '',
     previews: initialPreviews(analysis, settings.maxImpactItems).slice(0, settings.maxImpactItems),
     warnings,
@@ -208,7 +216,12 @@ export async function openRefactorPanel(context, options = {}) {
       if (!next.ok) return false;
       if (next.model.name !== this.analysis.model.name) return false;
       if (next.model.params.length !== this.analysis.model.params.length) return false;
-      if (Boolean(next.model.structureOnly) !== Boolean(this.analysis.model.structureOnly)) return false;
+      if (
+        Boolean(next.model.returnType.synthetic) !==
+        Boolean(this.analysis.model.returnType.synthetic)
+      ) {
+        return false;
+      }
       this.analysis = next;
       this.version = document.version;
       return true;
@@ -239,6 +252,7 @@ export async function openRefactorPanel(context, options = {}) {
         warnings: plan.warnings,
         previews: plan.previews.slice(0, instance.settings.maxImpactItems),
         stats: plan.stats,
+        signatureBefore: plan.signatureBefore || '',
         signature: plan.signaturePreview || '',
       },
     });
@@ -259,7 +273,7 @@ export async function openRefactorPanel(context, options = {}) {
       vscode.window.showWarningMessage(tr('host.warn.relocateFailed'));
       return;
     }
-    if (session.analysis.model.structureOnly) {
+    if (session.analysis.editable && session.analysis.editable.structureOnly) {
       postBusy(false);
       vscode.window.showErrorMessage(tr('core.plan.structuredReadOnly'));
       return;

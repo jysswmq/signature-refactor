@@ -37,9 +37,11 @@ if (!edge) {
 const nonce = 'uitest-nonce-0123456789abcdef';
 
 // A real parsed model, so the shipped hierarchy builder drives the tree.
-const nestedSource = 'int combine(int (*a)(int, int), int b);\n';
+const nestedSource = 'typedef int (*Callback)(int, int);\nint combine(Callback a, int b);\n';
 const nestedAnalysis = analyzeAt(nestedSource, nestedSource.indexOf('combine'), 'cpp');
-const nestedHierarchy = buildHierarchy(nestedAnalysis.model);
+const nestedHierarchy = buildHierarchy(nestedAnalysis.model, {
+  typedefs: nestedAnalysis.typedefs,
+});
 if (!nestedAnalysis.ok || !nestedHierarchy.available) {
   throw new Error('UI test fixture must parse into a nested hierarchy');
 }
@@ -54,13 +56,13 @@ const state = {
   name: 'combine',
   returnType: 'int',
   params: [
-    { id: 0, name: 'a', type: 'int (*)(int, int)', mode: 'named', variadic: false, optional: false },
+    { id: 0, name: 'a', type: 'Callback', mode: 'named', variadic: false, optional: false },
     { id: 1, name: 'b', type: 'int', mode: 'named', variadic: false, optional: false },
   ],
   longPressMs: 120,
   maxImpactItems: 20,
   fileLine: 'src/demo.cpp:1',
-  subtitle: 'src/demo.cpp:1 · int combine(int (*a)(int, int), int b)',
+  subtitle: 'src/demo.cpp:1 · int combine(Callback a, int b)',
   previews: [{ line: 5, status: 'unchanged', before: 'combine(1, 2)', after: '', detail: '' }],
   warnings: [],
   structure: nestedHierarchy,
@@ -169,6 +171,14 @@ window.addEventListener('load', async function () {
     treeNode('root/params/0').getAttribute('aria-expanded') === 'true' &&
       treeNode('root/params/0').querySelector('.tree-kind').textContent === '指向函数的指针',
   );
+  check(
+    'typedef aliases show a badge and the expanded type',
+    treeNode('root/params/0').querySelector('.tree-alias')?.textContent === 'typedef' &&
+      (treeNode('root/params/0').querySelector('.tree-expanded')?.textContent || '').includes(
+        'int (*)(int, int)',
+      ),
+    treeNode('root/params/0').textContent,
+  );
   check('all nodes start expanded', treeItems() === 7, treeItems());
 
   treeNode('root/params/0').querySelector('.tree-twisty').click();
@@ -259,7 +269,7 @@ window.addEventListener('load', async function () {
   await wait(200);
   check(
     'Esc cancels the edit',
-    sent.length === before && $('[data-key="p0-type"]').textContent === 'int (*)(int, int)',
+    sent.length === before && $('[data-key="p0-type"]').textContent === 'Callback',
   );
 
   // 3b. chips are keyboard-activatable with Space
@@ -380,6 +390,13 @@ window.addEventListener('load', async function () {
     'hierarchy type words follow the language switch',
     document.querySelector('[data-tree-key="root/params/0"] .tree-kind').textContent === 'function pointer',
     document.querySelector('[data-tree-key="root/params/0"] .tree-kind').textContent,
+  );
+  check(
+    'typedef badge and expanded type survive the language switch',
+    document.querySelector('[data-tree-key="root/params/0"] .tree-alias')?.textContent === 'typedef' &&
+      (
+        document.querySelector('[data-tree-key="root/params/0"] .tree-expanded')?.textContent || ''
+      ).includes('int (*)(int, int)'),
   );
   const bodyStyle = getComputedStyle(document.body);
   check('settings message applies the UI font size', bodyStyle.fontSize === '18px', bodyStyle.fontSize);

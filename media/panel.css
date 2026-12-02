@@ -551,6 +551,31 @@ body.is-dragging {
   word-break: break-word;
 }
 
+/* Complex declarations: read-only source line above editable name/parameters. */
+.proto.is-structured {
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--sr-space-2);
+}
+
+.proto-source {
+  display: block;
+  min-width: 0;
+  padding-bottom: var(--sr-space-2);
+  border-bottom: 1px dashed var(--sr-line);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.proto-editor {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sr-space-1);
+  min-width: 0;
+}
+
 .proto-note {
   margin-top: calc(var(--sr-space-1) * -1);
   padding: 0 var(--sr-space-1);
@@ -727,6 +752,30 @@ body.is-dragging {
   font-family: var(--sr-code-font-family, var(--vscode-editor-font-family, monospace));
   color: var(--vscode-editor-foreground, currentColor);
   overflow-wrap: anywhere;
+}
+
+.tree-alias,
+.tree-flag {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 4px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  color: var(--vscode-descriptionForeground, currentColor);
+  font-size: var(--sr-font-caption);
+  line-height: 1.4;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.tree-expanded {
+  display: inline;
+  margin-left: 4px;
+  color: var(--vscode-descriptionForeground, currentColor);
+  font-family: var(--sr-code-font-family, var(--vscode-editor-font-family, monospace));
+  font-size: var(--sr-font-caption);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* ---------------- impact ---------------- */

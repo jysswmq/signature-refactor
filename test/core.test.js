@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 
+import { readFixture } from './fixtures.js';
 import { classifyCode, KIND } from '../src/core/lex.js';
 import {
   applyEdits,
@@ -12,7 +12,7 @@ import {
 } from '../src/core/text.js';
 import { analyzeAt, parseDeclaration } from '../src/core/signature.js';
 import { findCallSites } from '../src/core/callsites.js';
-import { buildPlan, previewSignature } from '../src/core/plan.js';
+import { buildPlan, describeEditable, previewSignature, verifyRendered } from '../src/core/plan.js';
 import { buildHierarchy } from '../src/core/hierarchy.js';
 import { langInfo } from '../src/core/lang.js';
 
@@ -229,14 +229,14 @@ test('parses template functions and pointer parameters', () => {
   assert.equal(model.params[1].typeNode.to.kind, 'function');
 });
 
-test('parses the function-pointer-returning declaration from question.c', () => {
-  const text = readFileSync(new URL('../samples/question.c', import.meta.url), 'utf8');
+test('parses the function-pointer-returning declaration from nested-declarator fixture', () => {
+  const text = readFixture('fn-pointer-return.c');
   const { model } = mustAnalyze(text, 'int (*Function_shift', 'c');
 
   assert.equal(model.name, 'Function_shift');
   assert.equal(model.returnType.text, 'int (*)(int, int)');
   assert.equal(model.returnType.synthetic, true);
-  assert.equal(model.structureOnly, true);
+  assert.equal(model.structureOnly, false);
   assert.equal(
     model.signatureText,
     'int (*Function_shift(int (*srcF)(int,int), int shift))(int,int)',
@@ -273,7 +273,7 @@ test('parses signal() and unnamed function-pointer parameters', () => {
     'c',
   ).model;
   assert.equal(named.returnType.text, 'void (*)(int)');
-  assert.equal(named.structureOnly, true);
+  assert.equal(named.structureOnly, false);
   assert.equal(named.params.length, 2);
   assert.equal(named.params[0].name, 'signo');
   assert.equal(named.params[1].name, 'handler');
@@ -334,7 +334,7 @@ test('parses function-pointer arrays and pointer-to-array returns', () => {
 });
 
 test('builds the requested hierarchy tree for Function_shift', () => {
-  const text = readFileSync(new URL('../samples/question.c', import.meta.url), 'utf8');
+  const text = readFixture('fn-pointer-return.c');
   const { model } = mustAnalyze(text, 'int (*Function_shift', 'c');
   const hierarchy = buildHierarchy(model);
 
@@ -391,8 +391,8 @@ test('explains unsupported declarators instead of failing silently', () => {
   assert.match(decltypeType.message, /decltype/);
 });
 
-test('keeps nested declarators read-only in the edit planner', () => {
-  const text = readFileSync(new URL('../samples/question.c', import.meta.url), 'utf8');
+test('complex declarations stay editable per field in the planner', () => {
+  const text = readFixture('fn-pointer-return.c');
 
   const identity = planFor(text, 'int (*Function_shift', 'c', (model) => edited(model));
   assert.equal(identity.plan.ok, true, JSON.stringify(identity.plan.errors));
@@ -400,9 +400,21 @@ test('keeps nested declarators read-only in the edit planner', () => {
 
   const rename = planFor(text, 'int (*Function_shift', 'c', (model) =>
     edited(model, { name: 'UseShift' }),
+  );
+  assert.equal(rename.plan.ok, true, JSON.stringify(rename.plan.errors));
+  const renamedText = applyEdits(text, rename.plan.edits);
+  assert.match(
+    renamedText,
+    /int \(\*UseShift\(int \(\*srcF\)\(int,int\), int shift\)\)\(int,int\)/,
+  );
+  assert.match(renamedText, /UseShift\(functionTable\[i\]\.func, shift\)/);
+
+  const readonlyReturn = planFor(text, 'int (*Function_shift', 'c', (model) =>
+    edited(model, { returnType: 'long' }),
   ).plan;
-  assert.equal(rename.ok, false);
-  assert.match(rename.errors[0].message, /只读|read-only/i);
+  assert.equal(readonlyReturn.ok, false);
+  assert.match(readonlyReturn.errors[0].message, /返回类型|return type|只读|read-only/i);
+  assert.equal(readonlyReturn.edits.length, 0);
 
   const retype = planFor(
     'int convert(int (*cb)(int), int value);\n',
@@ -426,6 +438,438 @@ test('keeps nested declarators read-only in the edit planner', () => {
     preview,
     'int (*Function_shift(int (*srcF)(int, int), int shift))(int, int)',
   );
+});
+
+test('renames and reorders parameters of a function-pointer-returning declaration', () => {
+  const text = readFixture('fn-pointer-return.c');
+  const { plan } = planFor(text, 'int (*Function_shift', 'c', (model) =>
+    edited(model, { names: { 0: 'source', 1: 'offset' }, order: [1, 0] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const rendered = applyEdits(text, plan.edits);
+  assert.match(
+    rendered,
+    /int \(\*Function_shift\(int offset, int \(\*source\)\(int,int\)\)\)\(int,int\)/,
+  );
+  assert.match(rendered, /functionTable\[i\]\.func == source/);
+  assert.match(rendered, /\(offset \+ srcFIndex\)/);
+  assert.match(rendered, /Function_shift\(shift, functionTable\[i\]\.func\)/);
+  const preview = plan.previews.find((row) => row.status === 'reordered');
+  assert.ok(preview);
+  assert.equal(preview.after, 'Function_shift(shift, functionTable[i].func)');
+});
+
+test('renames a typedef-aliased parameter without touching the alias type', () => {
+  const text = readFixture('typedef-fn-pointer.c');
+  const { plan } = planFor(text, 'Function_Pointer Function_shift', 'c', (model) =>
+    edited(model, { names: { 0: 'offset', 1: 'fn' } }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const rendered = applyEdits(text, plan.edits);
+  assert.match(
+    rendered,
+    /Function_Pointer Function_shift\(int offset, Function_Pointer fn\)/,
+  );
+  assert.match(rendered, /functionTable\[i\]\.func == fn/);
+  assert.match(rendered, /\(offset \+ srcFIndex\)/);
+});
+
+test('reorders typedef-aliased parameters in the declaration and calls', () => {
+  const text = readFixture('typedef-fn-pointer.c');
+  const { plan } = planFor(text, 'Function_Pointer Function_shift', 'c', (model) =>
+    edited(model, { order: [1, 0] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const rendered = applyEdits(text, plan.edits);
+  assert.match(
+    rendered,
+    /Function_Pointer Function_shift\(Function_Pointer srcF, int shift\)/,
+  );
+  assert.match(rendered, /Function_shift\(functionTable\[i\]\.func, shift\)/);
+});
+
+test('describeEditable reports per-field safety from original token spans', () => {
+  const nestedText = readFixture('fn-pointer-return.c');
+  const nested = mustAnalyze(nestedText, 'int (*Function_shift', 'c');
+  const nestedEditable = describeEditable(nested.model, nestedText, nested.mask);
+  assert.equal(nestedEditable.name, true);
+  assert.deepEqual(nestedEditable.paramNames, [true, true]);
+  assert.deepEqual(nestedEditable.paramTypes, [false, true]);
+  assert.equal(nestedEditable.reorder, true);
+  assert.equal(nestedEditable.returnType, false);
+  assert.equal(nestedEditable.structureOnly, false);
+
+  const aliasText = readFixture('typedef-fn-pointer.c');
+  const alias = mustAnalyze(aliasText, 'Function_Pointer Function_shift', 'c');
+  const aliasEditable = describeEditable(alias.model, aliasText, alias.mask);
+  assert.equal(aliasEditable.name, true);
+  assert.deepEqual(aliasEditable.paramNames, [true, true]);
+  assert.deepEqual(aliasEditable.paramTypes, [true, true]);
+  assert.equal(aliasEditable.reorder, true);
+  assert.equal(aliasEditable.returnType, true);
+  assert.equal(aliasEditable.structureOnly, false);
+
+  const plainText = 'int combine(int a, int b) { return a + b; }\n';
+  const plain = mustAnalyze(plainText, 'combine', 'c');
+  assert.deepEqual(describeEditable(plain.model, plainText, plain.mask), {
+    name: true,
+    paramNames: [true, true],
+    paramTypes: [true, true],
+    reorder: true,
+    returnType: true,
+    structureOnly: false,
+  });
+
+  // A name token that no longer matches the text makes the panel read-only.
+  const broken = { ...plain.model, nameStart: 0, nameEnd: 1 };
+  const brokenEditable = describeEditable(broken, plainText, plain.mask);
+  assert.equal(brokenEditable.name, false);
+  assert.equal(brokenEditable.structureOnly, true);
+});
+
+test('unmappable fields produce readable errors instead of speculative edits', () => {
+  const text = 'int combine(int a, int b) { return a + b; }\n';
+  const analysis = mustAnalyze(text, 'combine', 'c');
+
+  const brokenName = { ...analysis.model, nameStart: 0, nameEnd: 1 };
+  const namePlan = buildPlan({
+    text,
+    mask: analysis.mask,
+    info: analysis.info,
+    model: brokenName,
+    edited: edited(analysis.model, { name: 'add' }),
+    sites: [],
+  });
+  assert.equal(namePlan.ok, false);
+  assert.match(namePlan.errors[0].message, /映射回源码|mapped back/i);
+  assert.equal(namePlan.edits.length, 0);
+
+  const brokenParam = {
+    ...analysis.model,
+    params: [
+      { ...analysis.model.params[0], nameStart: 0, nameEnd: 1 },
+      analysis.model.params[1],
+    ],
+  };
+  const paramEditable = describeEditable(brokenParam, text, analysis.mask);
+  assert.equal(paramEditable.name, true);
+  assert.equal(paramEditable.structureOnly, false);
+  assert.equal(paramEditable.paramNames[0], false);
+
+  const paramPlan = buildPlan({
+    text,
+    mask: analysis.mask,
+    info: analysis.info,
+    model: brokenParam,
+    edited: edited(analysis.model, { names: { 0: 'left' } }),
+    sites: [],
+  });
+  assert.equal(paramPlan.ok, false);
+  assert.match(paramPlan.errors[0].message, /参数 a|parameter a/i);
+  assert.equal(paramPlan.edits.length, 0);
+});
+
+test('declaration reordering fails loudly when the list cannot be rebuilt', () => {
+  const text = 'int combine(int a, int b) { return a + b; }\n';
+  const analysis = mustAnalyze(text, 'combine', 'c');
+
+  for (const model of [
+    { ...analysis.model, paramListOpen: -1, paramListClose: -1 },
+    { ...analysis.model, paramListClose: analysis.model.paramListOpen + 1 },
+  ]) {
+    const plan = buildPlan({
+      text,
+      mask: analysis.mask,
+      info: analysis.info,
+      model,
+      edited: edited(analysis.model, { order: [1, 0] }),
+      sites: [],
+    });
+    assert.equal(plan.ok, false);
+    assert.match(plan.errors[0].message, /参数列表|parameter list/i);
+    assert.equal(plan.edits.length, 0);
+  }
+});
+
+test('verifyRendered checks the requested signature with a freshly parsed context', () => {
+  const text = 'int combine(int a, int b) { return a + b; }\n';
+  const analysis = mustAnalyze(text, 'combine', 'c');
+  const identity = edited(analysis.model);
+  const base = {
+    originalText: text,
+    model: analysis.model,
+    info: analysis.info,
+    langId: 'c',
+  };
+
+  // Offset adjustment: the return type edit sits before the function name.
+  const shifted = 'long subtract(int a, int b) { return a + b; }\n';
+  const shiftedEdits = [
+    { start: 0, end: 3, newText: 'long' },
+    { start: 4, end: 11, newText: 'subtract' },
+  ];
+  assert.deepEqual(
+    verifyRendered({
+      ...base,
+      newText: shifted,
+      edits: shiftedEdits,
+      edited: edited(analysis.model, { name: 'subtract', returnType: 'long' }),
+    }),
+    { ok: true },
+  );
+
+  // An edit crossing the name token must be rejected outright.
+  assert.deepEqual(
+    verifyRendered({
+      ...base,
+      newText: text,
+      edits: [{ start: 3, end: 5, newText: 'X' }],
+      edited: identity,
+    }),
+    { ok: false, reason: 'overlap' },
+  );
+
+  // Missing or inconsistent language context never verifies silently.
+  assert.deepEqual(
+    verifyRendered({ ...base, newText: text, edits: [{ start: 0, end: 0, newText: '' }], edited: identity, langId: undefined }),
+    { ok: false, reason: 'context' },
+  );
+  assert.deepEqual(
+    verifyRendered({ ...base, newText: text, edits: [{ start: 0, end: 0, newText: '' }], edited: identity, langId: 'cpp' }),
+    { ok: false, reason: 'context' },
+  );
+
+  // Unparseable rendered text is rejected as a parse failure.
+  assert.deepEqual(
+    verifyRendered({
+      ...base,
+      newText: 'garbage',
+      edits: [{ start: text.length, end: text.length, newText: '' }],
+      edited: identity,
+    }),
+    { ok: false, reason: 'parse' },
+  );
+
+  // The re-parsed name must be exactly the requested one.
+  assert.deepEqual(
+    verifyRendered({
+      ...base,
+      newText: text,
+      edits: [{ start: 0, end: 0, newText: ' ' }],
+      edited: edited(analysis.model, { name: 'add' }),
+    }),
+    { ok: false, reason: 'name' },
+  );
+
+  // A longer rendered text verifies, which requires a mask sized for newText.
+  const renamePlan = planFor(text, 'combine', 'c', (model) =>
+    edited(model, { name: 'combineEverything' }),
+  ).plan;
+  assert.equal(renamePlan.ok, true, JSON.stringify(renamePlan.errors));
+  const fresh = analyzeAt(renamePlan.newText, 4, 'c');
+  assert.equal(fresh.ok, true);
+  assert.equal(fresh.mask.length, renamePlan.newText.length);
+  assert.deepEqual(
+    verifyRendered({
+      ...base,
+      newText: renamePlan.newText,
+      edits: renamePlan.edits,
+      edited: edited(analysis.model, { name: 'combineEverything' }),
+    }),
+    { ok: true },
+  );
+
+  // TypeScript keeps the legacy parser behaviour and skips this check.
+  const tsText = 'function greet(name: string): string {\n  return name;\n}\n';
+  const ts = mustAnalyze(tsText, 'greet', 'ts');
+  assert.deepEqual(
+    verifyRendered({
+      originalText: tsText,
+      newText: `${tsText}// later\n`,
+      edits: [{ start: tsText.length, end: tsText.length, newText: '// later\n' }],
+      model: ts.model,
+      edited: edited(ts.model),
+      info: ts.info,
+      langId: 'ts',
+    }),
+    { ok: true, skipped: true },
+  );
+});
+
+test('reordering keeps boundary comments attached to their parameter', () => {
+  const lineText = 'int draw(int a, // alpha\n         int b);\n';
+  const linePlan = planFor(lineText, 'draw', 'c', (model) => edited(model, { order: [1, 0] }));
+  assert.equal(linePlan.plan.ok, true, JSON.stringify(linePlan.plan.errors));
+  const lineRendered = applyEdits(lineText, linePlan.plan.edits);
+  assert.match(lineRendered, /int draw\(int b, int a \/\/ alpha\n\);/);
+
+  const blockText = 'int draw(int a /* alpha */, int b);\n';
+  const blockPlan = planFor(blockText, 'draw', 'c', (model) => edited(model, { order: [1, 0] }));
+  assert.equal(blockPlan.plan.ok, true, JSON.stringify(blockPlan.plan.errors));
+  assert.equal(
+    applyEdits(blockText, blockPlan.plan.edits),
+    'int draw(int b, int a /* alpha */);\n',
+  );
+
+  const leadingText = 'int draw(\n  /* alpha */ int a,\n  int b);\n';
+  const leadingPlan = planFor(leadingText, 'draw', 'c', (model) =>
+    edited(model, { order: [1, 0] }),
+  );
+  assert.equal(leadingPlan.plan.ok, true, JSON.stringify(leadingPlan.plan.errors));
+  assert.equal(
+    applyEdits(leadingText, leadingPlan.plan.edits),
+    'int draw(\n  int b,\n  /* alpha */ int a);\n',
+  );
+});
+
+test('ambiguous comments reject the reorder instead of moving them blindly', () => {
+  const text = 'int draw(int a, /* ? */ int b);\n';
+  const { plan } = planFor(text, 'draw', 'c', (model) => edited(model, { order: [1, 0] }));
+  assert.equal(plan.ok, false);
+  assert.match(plan.errors[0].message, /注释|comment/i);
+  assert.equal(plan.edits.length, 0);
+});
+
+test('a call site with an unmovable comment stays unchanged and is explained', () => {
+  const text = 'void draw(int a, int b);\nvoid run(int x, int y) {\n  draw(x, /* y */ y);\n}\n';
+  const { plan } = planFor(text, 'void draw', 'c', (model) => edited(model, { order: [1, 0] }));
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const rendered = applyEdits(text, plan.edits);
+  assert.match(rendered, /void draw\(int b, int a\);/);
+  assert.match(rendered, /draw\(x, \/\* y \*\/ y\);/);
+  assert.equal(plan.previews.length, 1);
+  assert.equal(plan.previews[0].status, 'unchanged');
+  assert.equal(plan.previews[0].code, 'comment-ambiguous');
+  assert.match(plan.previews[0].detail, /注释|comment/i);
+});
+
+test('ordinary parameter type changes still pass re-render validation', () => {
+  const { plan } = planFor('int convert(int value) { return value; }\n', 'convert', 'c', (model) =>
+    edited(model, { types: { 0: 'long' } }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.match(plan.newText, /int convert\(long value\)/);
+});
+
+test('same-file typedef aliases stay flat without a typedef table', () => {
+  const text = readFixture('typedef-fn-pointer.c');
+  const { model } = mustAnalyze(text, 'Function_Pointer Function_shift', 'c');
+  assert.equal(model.returnType.text, 'Function_Pointer');
+
+  const hierarchy = buildHierarchy(model);
+  assert.equal(hierarchy.available, false);
+  assert.equal(hierarchy.reason, 'flat');
+});
+
+test('expands a single-level function-pointer typedef in the hierarchy', () => {
+  const text = readFixture('typedef-fn-pointer.c');
+  const { model, typedefs } = mustAnalyze(text, 'Function_Pointer Function_shift', 'c');
+  const hierarchy = buildHierarchy(model, { typedefs });
+
+  assert.equal(hierarchy.available, true);
+  assert.equal(hierarchy.nestedCount, 2);
+
+  const [returnRow, paramsGroup] = hierarchy.root.children;
+  assert.equal(returnRow.shape, 'fn-pointer');
+  assert.equal(returnRow.typeText, 'Function_Pointer');
+  assert.equal(returnRow.aliasName, 'Function_Pointer');
+  assert.equal(returnRow.expandedTypeText, 'int (*)(int, int)');
+  assert.deepEqual(returnRow.children.map((row) => row.typeText), ['int', 'int']);
+
+  assert.equal(paramsGroup.children[0].name, 'shift');
+  assert.equal(paramsGroup.children[0].aliasName, undefined);
+  assert.equal(paramsGroup.children[1].name, 'srcF');
+  assert.equal(paramsGroup.children[1].aliasName, 'Function_Pointer');
+  assert.equal(paramsGroup.children[1].expandedTypeText, 'int (*)(int, int)');
+});
+
+test('expands multi-level typedef chains in the hierarchy', () => {
+  const text = readFixture('typedef-multilevel.c');
+  const { model, typedefs } = mustAnalyze(text, 'ShiftOp make_shift', 'c');
+  const hierarchy = buildHierarchy(model, { typedefs });
+
+  assert.equal(hierarchy.available, true);
+  assert.equal(hierarchy.nestedCount, 4);
+
+  const [returnRow, paramsGroup] = hierarchy.root.children;
+  assert.equal(returnRow.aliasName, 'ShiftOp');
+  assert.ok(returnRow.typedefChain.includes('ShiftOp'));
+  assert.ok(returnRow.typedefChain.includes('BinaryOp'));
+  assert.match(returnRow.expandedTypeText, /int \(\*/);
+  assert.match(returnRow.expandedTypeText, /int \(\*\)\(int, int\)/);
+
+  assert.equal(paramsGroup.children[0].name, 'base');
+  assert.equal(paramsGroup.children[0].aliasName, 'BinaryOp');
+  assert.equal(paramsGroup.children[0].expandedTypeText, 'int (*)(int, int)');
+});
+
+test('expands function-pointer array typedefs and keeps size expressions', () => {
+  const text = readFixture('typedef-array.c');
+  const { model, typedefs } = mustAnalyze(text, 'void register_all', 'c');
+  const hierarchy = buildHierarchy(model, { typedefs });
+
+  assert.equal(hierarchy.available, true);
+  assert.equal(hierarchy.nestedCount, 1);
+  const table = hierarchy.root.children[1].children[0];
+  assert.equal(table.name, 'table');
+  assert.equal(table.aliasName, 'Handlers');
+  assert.match(table.expandedTypeText, /\[1 << 2\]/);
+});
+
+test('marks recursive typedef aliases instead of recursing forever', () => {
+  const text = readFixture('typedef-cycle.c');
+  const { model, typedefs } = mustAnalyze(text, 'A pick', 'c');
+  assert.equal(typedefs.size, 2);
+
+  const hierarchy = buildHierarchy(model, { typedefs });
+  assert.equal(hierarchy.available, true);
+  assert.equal(hierarchy.root.children[0].cycle, true);
+});
+
+test('truncates typedef expansion at the depth limit', () => {
+  const chainSource = (count) => {
+    const lines = ['typedef int (*T0)(int);'];
+    for (let index = 1; index < count; index += 1) {
+      lines.push(`typedef T${index - 1} T${index};`);
+    }
+    lines.push(`T${count - 1} use_chain(int value) { return 0; }`);
+    return `${lines.join('\n')}\n`;
+  };
+
+  const twelve = chainSource(12);
+  const twelveAnalysis = mustAnalyze(twelve, `T11 use_chain`, 'c');
+  const twelveTree = buildHierarchy(twelveAnalysis.model, {
+    typedefs: twelveAnalysis.typedefs,
+  });
+  assert.equal(twelveTree.available, true);
+  assert.equal(twelveTree.root.children[0].truncated, undefined);
+  assert.equal(twelveTree.root.children[0].expandedTypeText, 'int (*)(int)');
+
+  const thirteen = chainSource(13);
+  const thirteenAnalysis = mustAnalyze(thirteen, `T12 use_chain`, 'c');
+  const thirteenTree = buildHierarchy(thirteenAnalysis.model, {
+    typedefs: thirteenAnalysis.typedefs,
+  });
+  assert.equal(thirteenTree.available, true);
+  assert.equal(thirteenTree.root.children[0].truncated, true);
+});
+
+test('typedef expansion never mutates the model or source text', () => {
+  const text = readFixture('typedef-fn-pointer.c');
+  const analysis = mustAnalyze(text, 'Function_Pointer Function_shift', 'c');
+  const before = JSON.stringify(analysis.model);
+  buildHierarchy(analysis.model, { typedefs: analysis.typedefs });
+  assert.equal(JSON.stringify(analysis.model), before);
+  assert.equal(text, readFixture('typedef-fn-pointer.c'));
+});
+
+test('external aliases without a same-file typedef remain flat', () => {
+  const text = 'int run(Callback cb) { return 0; }\n';
+  const analysis = mustAnalyze(text, 'run', 'c');
+  assert.equal(analysis.typedefs.size, 0);
+  const hierarchy = buildHierarchy(analysis.model, { typedefs: analysis.typedefs });
+  assert.equal(hierarchy.available, false);
+  assert.equal(hierarchy.reason, 'flat');
 });
 
 test('does not treat call statements as declarations', () => {

@@ -38,13 +38,15 @@ if (!edge) {
 const nonce = 'responsive-nonce-0123456789ab';
 const WIDTHS = [320, 400, 640];
 
-// A deep function-pointer chain so tree indentation is actually exercised.
+// A deep function-pointer chain with a current-file typedef alias, so tree
+// indentation, alias badges and long expanded type text are all exercised.
 const deepSource =
-  'std::optional<RenderPipelineResult> render_pipeline_with_a_long_name(int (*pipeline)(int (*stage)(const std::vector<RenderPassDescription> &, int (*callback)(int, int))), int flags);\n';
+  'typedef int (*StageCallback)(const std::vector<RenderPassDescription> &, int);\n' +
+  'std::optional<RenderPipelineResult> render_pipeline_with_a_long_name(int (*pipeline)(int (*stage)(StageCallback, int (*callback)(int, int))), int flags);\n';
 const deepAnalysis = analyzeAt(deepSource, deepSource.indexOf('render_pipeline'), 'cpp');
-const deepHierarchy = buildHierarchy(deepAnalysis.model);
+const deepHierarchy = buildHierarchy(deepAnalysis.model, { typedefs: deepAnalysis.typedefs });
 if (!deepAnalysis.ok || !deepHierarchy.available) {
-  throw new Error('responsive fixture must parse into a nested hierarchy');
+  throw new Error('responsive fixture must parse into a nested alias hierarchy');
 }
 
 const longType = 'const std::unordered_map<std::string, std::vector<RenderPassDescription>>&';
@@ -107,15 +109,53 @@ const state = {
   },
 };
 
-const baseHtml = renderHtml({
-  cspSource: pathToFileURL(root).toString(),
-  nonce,
-  cssUri: pathToFileURL(resolve(root, 'media/panel.css')).toString(),
-  jsUri: pathToFileURL(resolve(root, 'media/panel.js')).toString(),
-  state,
-});
+// A complex declaration boots with a read-only return type: the full source
+// line is shown above the editable chips and must wrap without overflow.
+const complexState = {
+  ...state,
+  name: deepAnalysis.model.name,
+  returnType: deepAnalysis.model.returnType.text,
+  returnTypeReadonly: true,
+  reorderEnabled: true,
+  params: deepAnalysis.model.params.map((param) => ({
+    id: param.index,
+    name: param.name,
+    type: param.type,
+    mode: param.mode,
+    variadic: param.variadic,
+    optional: param.optional,
+    nameEditable: true,
+    typeEditable: !param.typeSynthetic,
+  })),
+  subtitle: `src/pipeline.cpp:207 · ${deepAnalysis.model.signatureText}`,
+  structuredSignature: deepAnalysis.model.signatureText,
+  previews: [
+    {
+      line: 233,
+      status: 'unchanged',
+      before: 'render_pipeline_with_a_long_name(pipeline, 3)',
+      after: '',
+      detail: '',
+    },
+  ],
+};
 
-function makePanelPage(width) {
+const scenes = [
+  { key: 'default', state },
+  { key: 'complex', state: complexState },
+];
+
+function panelHtml(sceneState) {
+  return renderHtml({
+    cspSource: pathToFileURL(root).toString(),
+    nonce,
+    cssUri: pathToFileURL(resolve(root, 'media/panel.css')).toString(),
+    jsUri: pathToFileURL(resolve(root, 'media/panel.js')).toString(),
+    state: sceneState,
+  });
+}
+
+function makePanelPage(width, scene) {
   const harness = `<script nonce="${nonce}">
 window.acquireVsCodeApi = function () { return { postMessage: function () {} }; };
 window.addEventListener('load', function () {
@@ -141,6 +181,8 @@ window.addEventListener('load', function () {
       bodyScrollWidth: document.body.scrollWidth,
       card: card.getBoundingClientRect().toJSON(),
       proto: { clientWidth: proto.clientWidth, scrollWidth: proto.scrollWidth },
+      protoSource: !!document.querySelector('#proto .proto-source'),
+      protoEditor: !!document.querySelector('#proto .proto-editor'),
       foot: foot.getBoundingClientRect().toJSON(),
       buttons: rects,
       buttonsOverlap: overlap,
@@ -153,25 +195,29 @@ window.addEventListener('load', function () {
         scrollWidth: treeBody.scrollWidth,
         section: treeSection.getBoundingClientRect().toJSON(),
         rows: treeBody.querySelectorAll('[role="treeitem"]').length,
+        aliasRows: treeBody.querySelectorAll('.tree-alias').length,
+        expandedRows: treeBody.querySelectorAll('.tree-expanded').length,
         depth: Math.max.apply(null, Array.from(treeBody.querySelectorAll('.tree-row')).map(function (row) {
           return parseInt(row.style.getPropertyValue('--tree-depth'), 10) || 0;
         })),
       },
     };
-    parent.postMessage({ source: 'sr-responsive', width: ${width}, metrics: metrics }, '*');
+    parent.postMessage({ source: 'sr-responsive', key: '${width}-${scene.key}', metrics: metrics }, '*');
   }, 250);
 });
 </script>`;
-  return baseHtml
+  return panelHtml(scene.state)
     .replace(/<meta http-equiv="Content-Security-Policy"[^>]*>/, '')
     .replace('<script nonce="' + nonce + '" src=', harness + '\n<script nonce="' + nonce + '" src=');
 }
 
-const frames = WIDTHS.map((width) => {
-  const file = resolve(outDir, `responsive-panel-${width}.html`);
-  writeFileSync(file, makePanelPage(width), 'utf8');
-  return `<iframe title="${width}px panel" src="${pathToFileURL(file).toString()}" width="${width}" height="1100" style="width:${width}px;height:1100px;border:0;flex:none"></iframe>`;
-}).join('\n');
+const frames = WIDTHS.flatMap((width) =>
+  scenes.map((scene) => {
+    const file = resolve(outDir, `responsive-panel-${width}-${scene.key}.html`);
+    writeFileSync(file, makePanelPage(width, scene), 'utf8');
+    return `<iframe title="${width}px ${scene.key} panel" src="${pathToFileURL(file).toString()}" width="${width}" height="1100" style="width:${width}px;height:1100px;border:0;flex:none"></iframe>`;
+  }),
+).join('\n');
 
 const wrapper = `<!doctype html>
 <html><head><meta charset="utf-8"><style>
@@ -188,8 +234,8 @@ ${frames}
   window.addEventListener('message', function (event) {
     const data = event.data;
     if (!data || data.source !== 'sr-responsive') return;
-    received[data.width] = data.metrics;
-    if (Object.keys(received).length === ${WIDTHS.length}) {
+    received[data.key] = data.metrics;
+    if (Object.keys(received).length === ${WIDTHS.length * scenes.length}) {
       const pre = document.createElement('pre');
       pre.id = 'metrics';
       pre.textContent = JSON.stringify(received);
@@ -246,7 +292,7 @@ let failures = 0;
 let checks = 0;
 
 for (const width of WIDTHS) {
-  const metrics = all[width];
+  const metrics = all[`${width}-default`];
   if (!metrics) {
     console.log(`✖ ${width}px: panel did not report metrics`);
     failures++;
@@ -295,6 +341,11 @@ for (const width of WIDTHS) {
       detail: `client=${metrics.tree.clientWidth} scroll=${metrics.tree.scrollWidth}`,
     },
     {
+      name: `${width}px: typedef alias rows expose the expanded type`,
+      ok: metrics.tree.aliasRows >= 1 && metrics.tree.expandedRows >= 1,
+      detail: `alias=${metrics.tree.aliasRows} expanded=${metrics.tree.expandedRows}`,
+    },
+    {
       name: `${width}px: structure section stays inside the card`,
       ok:
         metrics.tree.section.left >= -1 &&
@@ -306,6 +357,56 @@ for (const width of WIDTHS) {
     },
     {
       name: `${width}px: footer buttons stay inside and do not overlap`,
+      ok:
+        !metrics.buttonsOverlap &&
+        metrics.buttons.every(
+          (rect) => rect.left >= -1 && rect.right <= metrics.width + 1 && rect.top >= -1,
+        ),
+      detail: JSON.stringify(
+        metrics.buttons.map((rect) => ({ l: Math.round(rect.left), r: Math.round(rect.right), t: Math.round(rect.top) })),
+      ),
+    },
+  ];
+
+  for (const resultCheck of results) {
+    checks++;
+    console.log(`${resultCheck.ok ? '✔' : '✖'} ${resultCheck.name}${resultCheck.ok ? '' : `  → ${resultCheck.detail}`}`);
+    if (!resultCheck.ok) failures++;
+  }
+}
+
+for (const width of WIDTHS) {
+  const metrics = all[`${width}-complex`];
+  if (!metrics) {
+    console.log(`✖ ${width}px complex: panel did not report metrics`);
+    failures++;
+    checks++;
+    continue;
+  }
+
+  const results = [
+    {
+      name: `${width}px complex: iframe uses the requested width`,
+      ok: metrics.width === width,
+      detail: `client=${metrics.width} inner=${metrics.innerWidth}`,
+    },
+    {
+      name: `${width}px complex: no horizontal page overflow`,
+      ok: metrics.scrollWidth <= metrics.width + 1 && metrics.bodyScrollWidth <= metrics.width + 1,
+      detail: `client=${metrics.width} scroll=${metrics.scrollWidth} body=${metrics.bodyScrollWidth}`,
+    },
+    {
+      name: `${width}px complex: full declaration and editor are rendered`,
+      ok: metrics.protoSource === true && metrics.protoEditor === true,
+      detail: `source=${metrics.protoSource} editor=${metrics.protoEditor}`,
+    },
+    {
+      name: `${width}px complex: prototype does not overflow`,
+      ok: metrics.proto.scrollWidth <= metrics.proto.clientWidth + 1,
+      detail: `client=${metrics.proto.clientWidth} scroll=${metrics.proto.scrollWidth}`,
+    },
+    {
+      name: `${width}px complex: footer buttons stay inside and do not overlap`,
       ok:
         !metrics.buttonsOverlap &&
         metrics.buttons.every(

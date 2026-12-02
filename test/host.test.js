@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { FakeDocument, Uri, fireConfigurationChange, host, resetHost } from './fake-vscode.js';
+import { readFixture } from './fixtures.js';
 
 const root = resolve(import.meta.dirname, '..');
 const bundlePath = resolve(root, 'test/.tmp/host.mjs');
@@ -372,18 +373,23 @@ test('re-analyses after the document changed, and refuses when the function is g
   assert.equal(validation.payload.stats.reorderedCalls, 2);
 });
 
-test('showStructure boots the hierarchy focused and read-only for nested returns', async () => {
-  const sample = readFileSync(new URL('../samples/question.c', import.meta.url), 'utf8');
+test('showStructure boots the hierarchy focused for nested returns', async () => {
+  const sample = readFixture('fn-pointer-return.c');
   const { host: fake } = openOn(sample, 'int (*Function_shift', {
     languageId: 'c',
-    fileName: '/ws/question.c',
+    fileName: '/ws/fn-pointer-return.c',
   });
   await runCommand('signatureRefactor.showStructure');
 
   const state = bootState(fake);
   assert.equal(state.name, 'Function_shift');
   assert.equal(state.returnType, 'int (*)(int, int)');
-  assert.equal(state.structureOnly, true);
+  assert.equal(state.structureOnly, false, 'the name token is editable');
+  assert.equal(state.returnTypeReadonly, true, 'only the return type is read-only');
+  assert.equal(state.canEditName, true);
+  assert.equal(state.reorderEnabled, true);
+  assert.equal(state.params[0].nameEditable, true);
+  assert.equal(state.params[0].typeEditable, false, 'nested parameter type stays read-only');
   assert.equal(state.structureOpen, true, 'showStructure forces the section open');
   assert.equal(state.structureForced, true);
   assert.equal(
@@ -395,26 +401,23 @@ test('showStructure boots the hierarchy focused and read-only for nested returns
   assert.equal(state.structure.root.children[0].kind, 'return');
   assert.equal(state.structure.root.children[0].shape, 'fn-pointer');
   assert.equal(state.structure.root.children[1].children[0].name, 'srcF');
-  assert.ok(state.warnings.some((warning) => warning.key === 'host.warn.structureOnly'));
+  assert.ok(!state.warnings.some((warning) => warning.key === 'host.warn.structureOnly'));
   assert.equal(state.ui.showHierarchy, true);
   assert.equal(state.ui.expandHierarchy, false);
 });
 
-test('structure-only panels refuse to edit and stay open', async () => {
-  const sample = readFileSync(new URL('../samples/question.c', import.meta.url), 'utf8');
-  const { host: fake } = openOn(sample, 'int (*Function_shift', {
+test('complex declarations rename in place and refuse return-type edits', async () => {
+  const sample = readFixture('fn-pointer-return.c');
+  const first = openOn(sample, 'int (*Function_shift', {
     languageId: 'c',
-    fileName: '/ws/question.c',
+    fileName: '/ws/fn-pointer-return.c',
   });
   await runCommand('signatureRefactor.open');
-  // The previous test left a panel open; opening this one disposes that old
-  // instance, so clear the flag before checking that *this* panel stays open.
-  fake.disposed = undefined;
 
-  await fake.messageHandler({
+  await first.host.messageHandler({
     type: 'apply',
     edited: {
-      name: 'Function_shift',
+      name: 'UseShift',
       returnType: 'int (*)(int, int)',
       params: [
         { id: 0, name: 'srcF', type: 'int (*)(int, int)' },
@@ -423,12 +426,36 @@ test('structure-only panels refuse to edit and stay open', async () => {
     },
   });
 
-  assert.equal(fake.disposed, undefined, 'the panel is not closed by a refused edit');
+  assert.match(first.document.text, /int \(\*UseShift\(int \(\*srcF\)\(int,int\), int shift\)\)\(int,int\)/);
+  assert.match(first.document.text, /UseShift\(functionTable\[i\]\.func, shift\)/);
+  assert.equal(first.host.disposed, true, 'panel closed after a successful rename');
+  assert.ok((first.host.statusBarMessages || []).length > 0, 'success is reported');
+
+  const second = openOn(sample, 'int (*Function_shift', {
+    languageId: 'c',
+    fileName: '/ws/fn-pointer-return.c',
+  });
+  await runCommand('signatureRefactor.open');
+
+  await second.host.messageHandler({
+    type: 'apply',
+    edited: {
+      name: 'Function_shift',
+      returnType: 'long',
+      params: [
+        { id: 0, name: 'srcF', type: 'int (*)(int, int)' },
+        { id: 1, name: 'shift', type: 'int' },
+      ],
+    },
+  });
+
+  assert.equal(second.host.disposed, undefined, 'the panel is not closed by a refused edit');
   assert.ok(
-    (fake.errorMessages || []).some((message) => /只读/.test(message)),
+    (second.host.errorMessages || []).some((message) => /返回类型|return type|只读|read-only/i.test(message)),
     'a readable read-only message is shown',
   );
-  assert.equal((fake.statusBarMessages || []).length, 0, 'nothing was applied');
+  assert.equal((second.host.statusBarMessages || []).length, 0, 'nothing was applied');
+  assert.equal(second.document.text, sample, 'the document is untouched');
 });
 
 test('showStructure warns when there is no nested structure to show', async () => {
@@ -439,6 +466,33 @@ test('showStructure warns when there is no nested structure to show', async () =
   assert.equal(state.structure, null);
   assert.equal(state.structureForced, true);
   assert.ok(state.warnings.some((warning) => warning.key === 'host.warn.noStructure'));
+});
+
+test('typedef-returning declarations boot editable with expanded alias rows', async () => {
+  const sample = readFixture('typedef-fn-pointer.c');
+  const { host: fake } = openOn(sample, 'Function_Pointer Function_shift', {
+    languageId: 'c',
+    fileName: '/ws/typedef-fn-pointer.c',
+  });
+  await runCommand('signatureRefactor.open');
+
+  const state = bootState(fake);
+  assert.equal(state.structureOnly, false);
+  assert.equal(state.returnTypeReadonly, false, 'a typedef alias can be replaced by name');
+  assert.equal(state.canEditName, true);
+  assert.equal(state.structure.available, true);
+  assert.equal(state.structure.nestedCount, 2);
+
+  const returnRow = state.structure.root.children[0];
+  assert.equal(returnRow.kind, 'return');
+  assert.equal(returnRow.aliasName, 'Function_Pointer');
+  assert.equal(returnRow.expandedTypeText, 'int (*)(int, int)');
+
+  const paramsGroup = state.structure.root.children[1];
+  const srcF = paramsGroup.children[1];
+  assert.equal(srcF.name, 'srcF');
+  assert.equal(srcF.aliasName, 'Function_Pointer');
+  assert.equal(srcF.expandedTypeText, 'int (*)(int, int)');
 });
 
 test('showHierarchy=false hides the section but expandHierarchy still opens it', async () => {

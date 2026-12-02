@@ -36,6 +36,7 @@ import {
   parseDeclarationChunk,
   spellType,
 } from './ctype.js';
+import { collectTypedefs } from './typedefs.js';
 
 export const PARAM_MODES = Object.freeze({ named: 'named', unnamed: 'unnamed', pattern: 'pattern' });
 
@@ -837,8 +838,8 @@ function declarationStartBefore(text, mask, nameStart) {
  *
  * The declaration is parsed by the recursive-descent declarator parser; the
  * derived type at the name yields the parameter list and the (function
- * pointer) return type. These declarations open in read-only structure mode
- * because their declarator cannot be rewritten from flat text fields.
+ * pointer) return type. The function name, parameter names and parameter order
+ * stay editable; only the return type is read-only (`returnType.synthetic`).
  */
 function parseNestedDeclarator(text, mask, info, { name, nameStart, nameEnd }) {
   const groupOpen = findDeclaratorGroup(text, mask, nameStart);
@@ -881,7 +882,9 @@ function parseNestedDeclarator(text, mask, info, { name, nameStart, nameEnd }) {
       ? splitTopLevel(text, head.paramList.open + 1, head.paramList.close, mask, { angles: true })
       : [];
   const returns = head.type.returns;
-  const structureOnly = !isPrefixSpellable(returns);
+  // The return type cannot be rewritten in place, but the declaration itself is
+  // still editable through the name / parameter token spans.
+  const returnSynthetic = !isPrefixSpellable(returns);
 
   return {
     name,
@@ -894,7 +897,7 @@ function parseNestedDeclarator(text, mask, info, { name, nameStart, nameEnd }) {
       text: spellType(returns),
       start: head.typeStart,
       end: head.typeEnd,
-      synthetic: structureOnly,
+      synthetic: returnSynthetic,
     },
     returnTypePosition: 'before',
     params,
@@ -907,7 +910,7 @@ function parseNestedDeclarator(text, mask, info, { name, nameStart, nameEnd }) {
     bodyEnd,
     style: 'cpp',
     structured: { returns, params: params.map((param) => param.typeNode) },
-    structureOnly,
+    structureOnly: false,
     signatureText: text.slice(prefixStart, head.declaratorEnd).replace(/\s+/g, ' ').trim(),
   };
 }
@@ -1222,6 +1225,7 @@ export function analyzeAt(text, offset, langId, cachedMask) {
       mask: cachedMask || null,
       declarations: [],
       multipleDeclarations: false,
+      typedefs: new Map(),
     };
   }
 }
@@ -1229,7 +1233,8 @@ export function analyzeAt(text, offset, langId, cachedMask) {
 function analyzeAtCore(text, offset, langId, cachedMask) {
   const info = langInfo(langId);
   const mask = cachedMask || classifyCode(text, info.family);
-  const base = { langId, mask, info, declarations: [], multipleDeclarations: false };
+  const { table: typedefs } = collectTypedefs(text, mask, info, text.length);
+  const base = { langId, mask, info, declarations: [], multipleDeclarations: false, typedefs };
 
   const word = findWordAt(text, offset);
   if (!word) {

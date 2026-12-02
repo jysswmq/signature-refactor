@@ -113,10 +113,14 @@ const cppState = {
   ],
 };
 
-const nestedSource = 'int (*Function_shift(int (*srcF)(int,int), int shift))(int,int);\n';
+const nestedSource =
+  'typedef int (*Function_Pointer)(int,int);\n' +
+  'Function_Pointer Function_shift(int shift, Function_Pointer srcF) {\n' +
+  '    return 0;\n' +
+  '}\n';
 const nestedAnalysis = analyzeAt(nestedSource, nestedSource.indexOf('Function_shift'), 'c');
 const nestedDecl = nestedAnalysis.declarations[0];
-const nestedStructure = buildHierarchy(nestedDecl);
+const nestedStructure = buildHierarchy(nestedDecl, { typedefs: nestedAnalysis.typedefs });
 
 const nestedState = {
   langLabel: 'C',
@@ -138,23 +142,25 @@ const nestedState = {
   stats: null,
   longPressMs: 200,
   maxImpactItems: 20,
-  fileLine: 'samples/question.c:35',
-  subtitle: 'samples/question.c:35 · int (*Function_shift(int (*srcF)(int, int), int shift))(int, int)',
+  fileLine: 'samples/question.c:37',
+  subtitle:
+    'samples/question.c:37 · Function_Pointer Function_shift(int shift, Function_Pointer srcF)',
   previews: [
     {
-      line: 65,
+      line: 67,
       status: 'unchanged',
-      before: 'int (*shifted)(int, int) = Function_shift(srcF, 3);',
+      before: 'Function_Pointer shiftedFunc = Function_shift(shift, functionTable[i].func);',
       after: '',
       detail: '',
     },
   ],
-  warnings: [{ key: 'host.warn.structureOnly' }],
+  warnings: [],
   structure: nestedStructure,
   structureEnabled: true,
   structureOpen: true,
   structureForced: true,
-  structureOnly: true,
+  structureOnly: false,
+  returnTypeReadonly: false,
   structuredSignature: nestedDecl.signatureText,
 };
 

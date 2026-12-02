@@ -110,17 +110,20 @@ function consumeQualified(text, mask, word, limit) {
 
 /**
  * @typedef {Object} TypeNode
- * @property {'base'|'pointer'|'array'|'function'} kind
- * @property {string} [text]       base spelling
+ * @property {'base'|'pointer'|'array'|'function'|'alias'} kind
+ * @property {string} [text]       base spelling / alias name
  * @property {'*'|'&'|'&&'} [ptr]
  * @property {string} [quals]
- * @property {TypeNode} [to]       pointer target
+ * @property {TypeNode} [to]       pointer target; alias expansion when kind='alias'
  * @property {TypeNode} [of]       array element
  * @property {string} [size]
  * @property {TypeNode} [returns]  function return type
  * @property {Param[]} [params]
  * @property {{open:number,close:number}} [origin]
  * @property {boolean} [variadic]
+ * @property {boolean} [typedef]   alias created from a current-file typedef
+ * @property {boolean} [truncated] alias expansion stopped at the depth limit
+ * @property {boolean} [cycle]     alias expansion formed a cycle
  */
 
 function baseNode(text) {
@@ -181,7 +184,8 @@ export function spellType(type, name = '') {
   if (!type) return name;
   switch (type.kind) {
     case 'base':
-    case 'named': {
+    case 'named':
+    case 'alias': {
       const base = type.text || '';
       if (!name) return base;
       return base ? `${base} ${name}` : name;
@@ -230,13 +234,18 @@ export function countFunctionTypes(type) {
   switch (type.kind) {
     case 'function': {
       let count = 1;
-      for (const param of type.params || []) count += countFunctionTypes(param.type);
+      for (const param of type.params || []) {
+        const node = param.typeNode || (param.type && typeof param.type === 'object' ? param.type : null);
+        count += countFunctionTypes(node);
+      }
       return count + countFunctionTypes(type.returns);
     }
     case 'pointer':
       return countFunctionTypes(type.to);
     case 'array':
       return countFunctionTypes(type.of);
+    case 'alias':
+      return countFunctionTypes(type.to);
     default:
       return 0;
   }
@@ -258,6 +267,10 @@ export function functionParamsOf(type) {
     }
     if (current.kind === 'array') {
       current = current.of;
+      continue;
+    }
+    if (current.kind === 'alias') {
+      current = current.to;
       continue;
     }
     return null;
@@ -287,6 +300,10 @@ export function typeShape(type) {
     if (current.kind === 'array') {
       sawArray = true;
       current = current.of;
+      continue;
+    }
+    if (current.kind === 'alias') {
+      current = current.to;
       continue;
     }
     return 'type';
