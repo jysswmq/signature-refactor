@@ -8,6 +8,7 @@
   "config.longPressMs.description": "长按参数组多少毫秒后进入拖动排序状态（默认 0.2 秒）。",
   "config.maxImpactItems.description": "小窗中最多列出多少条“受影响的调用处”预览。",
   "config.applyRecursivelyToCalls.description": "应用时同时重排当前文件内所有调用处的实参顺序。关闭后只修改函数声明本身。",
+  "config.crossFileCallSites.description": "在工作区中扫描同名函数的调用处，并把勾选的部分放进同一次修改。按函数名和实参个数匹配，最多扫描 120 个文件 / 300 处调用；未在面板中展示的文件不会被修改。",
   "config.typedefExtractPrompt.description": "提取嵌套参数为 typedef 时是否弹出别名输入框。设为 never 时直接采用建议名称。",
   "config.typedefExtractPrompt.always": "每次提取都弹出别名输入框。",
   "config.typedefExtractPrompt.never": "不弹输入框，直接使用建议的别名。",

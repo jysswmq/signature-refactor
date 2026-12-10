@@ -49,6 +49,7 @@ function pickEnum(value, allowed, fallback) {
  * @property {number} longPressMs
  * @property {number} maxImpactItems
  * @property {boolean} applyRecursivelyToCalls
+ * @property {boolean} crossFileCallSites scan the workspace for call sites
  * @property {string} fontFamily      empty = VS Code UI font
  * @property {number} fontSize        px, 9..32
  * @property {string} codeFontFamily  empty = VS Code editor font
@@ -72,6 +73,7 @@ export function readConfig() {
     longPressMs: clampNumber(settings.get('longPressMs', 200), 120, 2000, 200),
     maxImpactItems: Math.round(clampNumber(settings.get('maxImpactItems', 20), 0, 200, 20)),
     applyRecursivelyToCalls: settings.get('applyRecursivelyToCalls', true) !== false,
+    crossFileCallSites: settings.get('crossFileCallSites', true) !== false,
     fontFamily: cleanFamily(settings.get('fontFamily', '')),
     fontSize: clampNumber(settings.get('fontSize', 13), 9, 32, 13),
     codeFontFamily: cleanFamily(settings.get('codeFontFamily', '')),

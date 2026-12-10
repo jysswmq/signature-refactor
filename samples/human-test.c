@@ -7,6 +7,8 @@
 typedef int (*StageCallback)(int, int);
 typedef StageCallback (*PipelineHandler)(StageCallback, int);
 
+typedef int (*StageCallbackType)(StageCallback, int);
+
 // ==========================================
 // 测试点 2：带注释的嵌套形参、位置重排、提取 typedef
 // ==========================================
@@ -15,17 +17,19 @@ typedef StageCallback (*PipelineHandler)(StageCallback, int);
 // 尝试点击 stage 旁边的 [typedef] 按钮。
 // 观察：新 typedef 是否插在了 PipelineHandler 之后、此函数之前？按一次 Ctrl+Z 能否全部撤销？
 void render_pipeline(
-    /* input stage */ int (*stage)(StageCallback, int), // 阶段处理回调
+    /* input stage */ StageCallbackType stage, // 阶段处理回调
     PipelineHandler handler,                            /* 管道处理器 */
     int flags                                           // 标志位
 );
+
+typedef int (*CbType)(int);
 
 // ==========================================
 // 测试点 3：返回函数指针的复杂声明
 // ==========================================
 // 在这个函数上打开面板，尝试修改函数名、参数名或重排参数。
 // 观察：返回类型应该是只读的，但面板依然可以编辑函数名和参数。
-int (*init_system(int (*cb)(int), int flag))(int);
+int (*init_system(CbType cb, int flag))(int);
 
 // ==========================================
 // 测试点 4：函数指针数组形参
@@ -72,7 +76,9 @@ void render_pipeline(
     (void)flags;
 }
 
-void process_array(void (*handlers[4])(int, int), int count) {
+typedef void (*HandlersType[4])(int, int);
+
+void process_array(HandlersType handlers, int count) {
     (void)handlers;
     (void)count;
 }

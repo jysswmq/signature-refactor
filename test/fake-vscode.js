@@ -26,14 +26,23 @@ export class Range {
 }
 
 export class Uri {
-  constructor(fsPath) {
-    this.scheme = 'file';
+  constructor(fsPath, scheme = 'file') {
+    this.scheme = scheme;
     this.fsPath = fsPath;
     this.path = fsPath.replace(/\\/g, '/');
+    this.raw = null;
   }
 
   static file(fsPath) {
     return new Uri(fsPath);
+  }
+
+  static parse(value) {
+    const match = /^([A-Za-z][A-Za-z0-9+.-]*):(.*)$/.exec(String(value));
+    if (!match) throw new Error(`invalid uri: ${value}`);
+    const uri = new Uri(match[2], match[1]);
+    uri.raw = String(value);
+    return uri;
   }
 
   static joinPath(base, ...segments) {
@@ -42,7 +51,7 @@ export class Uri {
   }
 
   toString() {
-    return `file://${this.path}`;
+    return this.raw || `file://${this.path}`;
   }
 }
 
@@ -61,6 +70,33 @@ export class WorkspaceEdit {
 }
 
 export const ViewColumn = { Active: -1, Beside: -2, One: 1 };
+
+export class CodeAction {
+  constructor(title, kind) {
+    this.title = title;
+    this.kind = kind;
+  }
+}
+
+export const CodeActionKind = {
+  Refactor: { value: 'refactor' },
+  RefactorRewrite: { value: 'refactor.rewrite' },
+};
+
+export const languages = {
+  registerCodeActionsProvider(selector, provider, metadata) {
+    host.codeActionProviders = host.codeActionProviders || [];
+    const entry = { selector, provider, metadata };
+    host.codeActionProviders.push(entry);
+    return {
+      dispose() {
+        const list = host.codeActionProviders || [];
+        const index = list.indexOf(entry);
+        if (index >= 0) list.splice(index, 1);
+      },
+    };
+  },
+};
 
 export const env = {
   get language() {
@@ -139,6 +175,9 @@ export const workspace = {
   get workspaceFolders() {
     return host.workspaceFolders;
   },
+  get textDocuments() {
+    return host.documents || [];
+  },
   getConfiguration() {
     return {
       get(key, fallback) {
@@ -149,6 +188,38 @@ export const workspace = {
   },
   asRelativePath(uri) {
     return uri.fsPath;
+  },
+  async findFiles(include, exclude, maxResults) {
+    host.findFilesCalls = host.findFilesCalls || [];
+    host.findFilesCalls.push({ include, exclude, maxResults });
+    const result = Array.isArray(host.findFilesResult) ? host.findFilesResult : [];
+    return typeof maxResults === 'number' ? result.slice(0, maxResults) : result.slice();
+  },
+  async openTextDocument(uri) {
+    host.openDocumentCalls = host.openDocumentCalls || [];
+    host.openDocumentCalls.push(uri);
+    const document = findDocument(uri);
+    if (!document) throw new Error(`file not found: ${uri.fsPath}`);
+    return document;
+  },
+  fs: {
+    async stat(uri) {
+      const stats = host.fileStats || {};
+      const entry = stats[uri.fsPath];
+      if (entry) return entry;
+      return { mtime: 1, size: 0 };
+    },
+  },
+  registerTextDocumentContentProvider(scheme, provider) {
+    host.contentProviders = host.contentProviders || new Map();
+    host.contentProviders.set(scheme, provider);
+    return {
+      dispose() {
+        if (host.contentProviders && host.contentProviders.get(scheme) === provider) {
+          host.contentProviders.delete(scheme);
+        }
+      },
+    };
   },
   onDidChangeConfiguration(handler) {
     host.configChangeHandler = handler;
@@ -226,10 +297,15 @@ export const window = {
     host.infoMessages.push(message);
     return Promise.resolve(undefined);
   },
-  showWarningMessage(message) {
+  showWarningMessage(message, options, ...items) {
     host.warningMessages = host.warningMessages || [];
     host.warningMessages.push(message);
-    return Promise.resolve(undefined);
+    host.warningCalls = host.warningCalls || [];
+    host.warningCalls.push({ message, options, items });
+    if (typeof host.warningHandler === 'function') {
+      return Promise.resolve(host.warningHandler(message, options, items));
+    }
+    return Promise.resolve(host.warningResult);
   },
   showErrorMessage(message) {
     host.errorMessages = host.errorMessages || [];
@@ -268,6 +344,24 @@ export const commands = {
     return { dispose: () => host.commands.delete(id) };
   },
   async executeCommand(id, ...args) {
+    if (id === 'vscode.diff') {
+      host.diffCalls = host.diffCalls || [];
+      host.diffCalls.push({
+        left: args[0],
+        right: args[1],
+        title: args[2],
+        options: args[3],
+      });
+      return true;
+    }
+    if (id === 'vscode.executeDefinitionProvider') {
+      host.definitionCalls = host.definitionCalls || [];
+      host.definitionCalls.push({ uri: args[0], position: args[1] });
+      if (typeof host.definitionHandler === 'function') {
+        return host.definitionHandler(args[0], args[1]);
+      }
+      return host.definitionResult || [];
+    }
     const handler = host.commands && host.commands.get(id);
     if (!handler) throw new Error(`command not registered: ${id}`);
     return handler(...args);

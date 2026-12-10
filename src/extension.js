@@ -6,6 +6,8 @@ import {
   extractTypedefCommand,
 } from './host/panel.js';
 import { readConfig, CONFIG_SECTION } from './host/config.js';
+import { registerPreviewSupport } from './host/diff.js';
+import { registerSignatureCodeActions } from './host/code-actions.js';
 import { resolveLocale, setLocale, t } from './i18n.js';
 
 /**
@@ -14,6 +16,8 @@ import { resolveLocale, setLocale, t } from './i18n.js';
 export function activate(context) {
   const config = readConfig();
   setLocale(resolveLocale(config.language, appLanguage()));
+  registerPreviewSupport(context);
+  registerSignatureCodeActions(context);
 
   const command = vscode.commands.registerCommand('signatureRefactor.open', async () => {
     try {

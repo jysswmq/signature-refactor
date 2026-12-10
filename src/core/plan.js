@@ -16,7 +16,13 @@
  * `WorkspaceEdit` / single undo step.
  */
 
-import { validateTypeText, isValidIdentifier } from './lang.js';
+import {
+  supportsParameterAddition,
+  supportsParameterDefaults,
+  validateExpressionText,
+  validateTypeText,
+  isValidIdentifier,
+} from './lang.js';
 import { KIND } from './lex.js';
 import { spellType } from './ctype.js';
 import { analyzeAt } from './signature.js';
@@ -30,6 +36,14 @@ import {
 } from './text.js';
 
 const IDENTITY = (order) => order.every((value, index) => value === index);
+
+/** Survivor ids are still in declaration order (deletion alone does not reorder). */
+function isMonotonicOrder(order) {
+  for (let index = 1; index < order.length; index++) {
+    if (order[index] <= order[index - 1]) return false;
+  }
+  return true;
+}
 
 function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -64,6 +78,7 @@ export function describeEditable(model, text, mask) {
     name: false,
     paramNames: [],
     paramTypes: [],
+    deletable: [],
     reorder: false,
     returnType: false,
     structureOnly: true,
@@ -152,11 +167,113 @@ export function describeEditable(model, text, mask) {
         return trimmed.start < trimmed.end;
       });
       result.reorder = chunks.length === model.params.length;
+      if (result.reorder) {
+        result.deletable = model.params.map((param, index) => {
+          const chunk = chunks[index];
+          return Boolean(
+            chunk &&
+              Number.isInteger(param.start) &&
+              Number.isInteger(param.end) &&
+              param.start >= chunk.start &&
+              param.end <= chunk.end,
+          );
+        });
+      }
     }
   }
 
   result.structureOnly = !result.name;
   return result;
+}
+
+/**
+ * Can this parameter be removed safely? Removal rewrites the same parameter
+ * list as a reorder, so both the list mapping and the function name must be
+ * writable.
+ */
+export function canDeleteParameter(model, text, mask, editable, paramIndex) {
+  if (!model || !Array.isArray(model.params)) return false;
+  const index = Number(paramIndex);
+  if (!Number.isInteger(index) || index < 0 || index >= model.params.length) return false;
+  const info = editable || describeEditable(model, text, mask);
+  if (!info || info.structureOnly || !info.reorder) return false;
+  if (!info.deletable || info.deletable[index] !== true) return false;
+  if (!mask) return false;
+  const open = model.paramListOpen;
+  const close = model.paramListClose;
+  if (
+    !Number.isInteger(open) ||
+    !Number.isInteger(close) ||
+    open < 0 ||
+    close <= open + 1 ||
+    close > text.length
+  ) {
+    return false;
+  }
+  const chunks = splitParamListChunks(text, mask, open, close);
+  if (chunks.length !== model.params.length) return false;
+  const param = model.params[index];
+  const chunk = chunks[index];
+  return Boolean(
+    chunk &&
+      Number.isInteger(param.start) &&
+      Number.isInteger(param.end) &&
+      param.start >= chunk.start &&
+      param.end <= chunk.end,
+  );
+}
+
+/**
+ * Can a new parameter be appended to this list? Additions reuse the list
+ * rebuild, so the existing parameter list must map one-to-one to source chunks.
+ * Empty `()` and the C/C++ `(void)` sentinel are handled separately.
+ */
+export function canAddParameter(model, text, mask, editable, info) {
+  if (!model || !Array.isArray(model.params) || !mask || !info) return false;
+  if (!supportsParameterAddition(info)) return false;
+  const edit = editable || describeEditable(model, text, mask);
+  if (!edit || edit.structureOnly || !edit.reorder) return false;
+  const open = model.paramListOpen;
+  const close = model.paramListClose;
+  if (
+    !Number.isInteger(open) ||
+    !Number.isInteger(close) ||
+    open < 0 ||
+    close <= open ||
+    close > text.length
+  ) {
+    return false;
+  }
+  if (model.params.length === 0) {
+    const trimmed = trimRange(text, open + 1, close);
+    if (trimmed.start >= trimmed.end) return true;
+    if (trimmed.text === 'void') return true;
+    // Comment-only parameter lists can be extended without losing the comment.
+    let hasCode = false;
+    for (let i = open + 1; i < close; i++) {
+      if (mask[i] === KIND.CODE && !/\s/.test(text[i])) {
+        hasCode = true;
+        break;
+      }
+    }
+    return !hasCode;
+  }
+  const chunks = splitParamListChunks(text, mask, open, close);
+  if (chunks.length !== model.params.length) return false;
+  for (let index = 0; index < model.params.length; index++) {
+    const param = model.params[index];
+    const chunk = chunks[index];
+    if (
+      !chunk ||
+      !Number.isInteger(param.start) ||
+      !Number.isInteger(param.end) ||
+      param.start < chunk.start ||
+      param.end > chunk.end
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -262,6 +379,63 @@ function hasComment(mask, start, end) {
   return false;
 }
 
+/**
+ * Attribute boundary comments of every non-empty chunk to the parameter they
+ * logically belong to. Returns `null` when a chunk has no code core.
+ *
+ * Kept separate from `makeListRegion` so verification can tell which comments
+ * belong to the parameters that were just deleted.
+ */
+function attributeListEntries(text, mask, chunks) {
+  const entries = [];
+  for (let position = 0; position < chunks.length; position++) {
+    const chunk = chunks[position];
+    const trimmed = trimRange(text, chunk.start, chunk.end);
+    if (trimmed.start >= trimmed.end) continue;
+    const split = splitChunk(text, mask, chunk);
+    if (split.coreStart >= split.coreEnd) return null;
+
+    const entry = {
+      item: { start: split.coreStart, end: split.coreEnd },
+      lead: split.lead,
+      trail: split.trail,
+      before: [],
+      after: [],
+      afterComma: [],
+    };
+
+    if (split.leading.length > 0) {
+      if (position === 0) {
+        // Comments after `(` always introduce the first parameter.
+        entry.before.push(...split.leading);
+      } else {
+        const first = split.leading[0];
+        const last = split.leading[split.leading.length - 1];
+        const startsOnCommaLine = !text.slice(chunk.start, first.start).includes('\n');
+        const coreOnSameLine = !text.slice(last.end, split.coreStart).includes('\n');
+        // A comment on the comma line belongs to the previous parameter only
+        // when it is followed by a line break before the code. Any comment
+        // group that starts on its own line, or leads directly into code on the
+        // same line, travels with the parameter it precedes.
+        if (!startsOnCommaLine || coreOnSameLine) {
+          entry.before.push(...split.leading);
+        } else {
+          const previous = entries[entries.length - 1];
+          if (!previous) return null;
+          previous.afterComma.push(...split.leading);
+        }
+      }
+    }
+
+    // Trailing comments always travel with the parameter they follow. The
+    // renderer is responsible for placing the comma before a line comment and
+    // putting the closing parenthesis on its own line.
+    entry.after.push(...split.trailing);
+    entries.push(entry);
+  }
+  return entries;
+}
+
 /** Indentation of the last line of a whitespace run. */
 function lastLineIndent(whitespace) {
   const nl = whitespace.lastIndexOf('\n');
@@ -278,19 +452,59 @@ function lineIndentAt(text, offset) {
 }
 
 /**
+ * Replacement text when an *empty* list (`()`, `(void)` or a comment-only
+ * list) gains literal entries. Comments are kept, never commented out.
+ */
+function emptyListInsertionText(text, open, close, joined) {
+  const trimmed = text.slice(open + 1, close).trim();
+  if (trimmed === '' || trimmed === 'void') return joined;
+  if (trimmed.includes('//')) {
+    return `${trimmed}\n${lineIndentAt(text, close)}${joined}`;
+  }
+  return `${trimmed} ${joined}`;
+}
+
+/**
+ * Declarator text for a parameter that does not exist in the original list.
+ * Appended parameters always follow the language's own spelling.
+ */
+function formatAddedParameter(param, model) {
+  const name = String(param.name === undefined || param.name === null ? '' : param.name).trim();
+  const type = String(param.type === undefined || param.type === null ? '' : param.type).trim();
+  const defaultValue = String(
+    param.defaultValue === undefined || param.defaultValue === null ? '' : param.defaultValue,
+  ).trim();
+  const core =
+    model.style === 'ts'
+      ? `${name}${type ? `: ${type}` : ''}`
+      : `${type}${/[&*]$/.test(type) ? '' : ' '}${name}`.trim();
+  return defaultValue ? `${core} = ${defaultValue}` : core;
+}
+
+/**
  * Build the entries of a comma separated list (parameter list or argument list).
  * `leads`/`trails` keep the whitespace of each *position*, so a reordered
  * multi-line list keeps its indentation exactly.
  *
  * Comments are handled separately: a boundary comment belongs to a parameter,
  * not to a position, so it travels with that parameter through `order`.
+ *
+ * With `options.partial` the order is a strict subset of the chunks (parameter
+ * deletion). The removed slots disappear while surviving parameters keep their
+ * comment attribution, which is computed from the full original list first.
  * @returns {{region: any, reason: null}|{region: null, reason: string}}
  */
-function makeListRegion(text, mask, open, close, chunks, order) {
+function makeListRegionPlain(text, mask, open, close, chunks, order, options = {}) {
+  const partial = options.partial === true;
   if (!Array.isArray(chunks) || !Array.isArray(order)) {
     return { region: null, reason: 'chunks' };
   }
-  if (chunks.length === 0 || chunks.length !== order.length) {
+  if (chunks.length === 0) return { region: null, reason: 'chunks' };
+  if (partial) {
+    if (order.length === 0 || order.length > chunks.length) {
+      return { region: null, reason: 'chunks' };
+    }
+  } else if (chunks.length !== order.length) {
     return { region: null, reason: 'chunks' };
   }
   if (
@@ -321,7 +535,7 @@ function makeListRegion(text, mask, open, close, chunks, order) {
     }
     seen.add(source);
   }
-  if (IDENTITY(order)) return { region: null, reason: 'identity' };
+  if (!partial && IDENTITY(order)) return { region: null, reason: 'identity' };
 
   const items = [];
   const leads = [];
@@ -333,66 +547,62 @@ function makeListRegion(text, mask, open, close, chunks, order) {
     leads.push(text.slice(chunk.start, trimmed.start));
     trails.push(text.slice(trimmed.end, chunk.end));
   }
-  if (items.length === 0 || items.length !== order.length) {
+  if (items.length === 0 || items.length !== chunks.length) {
     return { region: null, reason: 'chunks' };
   }
 
   if (!hasComment(mask, open + 1, close)) {
+    if (!partial) {
+      return {
+        region: { kind: 'list', start: open + 1, end: close, items, leads, trails, order },
+        reason: null,
+      };
+    }
+    // Layout slots are positional, comments are not. Deleting a parameter
+    // inherits the opening/closing layout of the original endpoints so the
+    // rebuilt list never starts with a stray comma separator.
+    const openingLead = leads[0];
+    const finalTrail = trails[trails.length - 1];
+    const remappedItems = order.map((source) => items[source]);
+    const remappedLeads = order.map((_, position) => (position === 0 ? openingLead : leads[position]));
+    const remappedTrails = order.map((_, position) =>
+      position === order.length - 1 ? finalTrail : trails[position],
+    );
     return {
-      region: { kind: 'list', start: open + 1, end: close, items, leads, trails, order },
+      region: {
+        kind: 'list',
+        start: open + 1,
+        end: close,
+        items: remappedItems,
+        leads: remappedLeads,
+        trails: remappedTrails,
+        order: remappedItems.map((_, position) => position),
+      },
       reason: null,
     };
   }
 
   // Slow path: attribute boundary comments to parameters.
-  const entries = [];
-  for (let position = 0; position < chunks.length; position++) {
-    const chunk = chunks[position];
-    const trimmed = trimRange(text, chunk.start, chunk.end);
-    if (trimmed.start >= trimmed.end) continue;
-    const split = splitChunk(text, mask, chunk);
-    if (split.coreStart >= split.coreEnd) return { region: null, reason: 'comments' };
+  const attributed = attributeListEntries(text, mask, chunks);
+  if (!attributed) return { region: null, reason: 'comments' };
+  let entries = attributed;
+  if (entries.length !== chunks.length) return { region: null, reason: 'chunks' };
 
-    const entry = {
-      item: { start: split.coreStart, end: split.coreEnd },
-      lead: split.lead,
-      trail: split.trail,
-      before: [],
-      after: [],
-      afterComma: [],
-    };
-
-    if (split.leading.length > 0) {
-      if (position === 0) {
-        // Comments after `(` always introduce the first parameter.
-        entry.before.push(...split.leading);
-      } else {
-        const first = split.leading[0];
-        const last = split.leading[split.leading.length - 1];
-        const startsOnCommaLine = !text.slice(chunk.start, first.start).includes('\n');
-        const coreOnSameLine = !text.slice(last.end, split.coreStart).includes('\n');
-        // A comment on the comma line belongs to the previous parameter only
-        // when it is followed by a line break before the code. Any comment
-        // group that starts on its own line, or leads directly into code on the
-        // same line, travels with the parameter it precedes.
-        if (!startsOnCommaLine || coreOnSameLine) {
-          entry.before.push(...split.leading);
-        } else {
-          const previous = entries[entries.length - 1];
-          if (!previous) return { region: null, reason: 'comments' };
-          previous.afterComma.push(...split.leading);
-        }
-      }
-    }
-
-    // Trailing comments always travel with the parameter they follow. The
-    // renderer is responsible for placing the comma before a line comment and
-    // putting the closing parenthesis on its own line.
-    entry.after.push(...split.trailing);
-    entries.push(entry);
+  let finalOrder = order;
+  if (partial) {
+    const originalEntries = entries;
+    const openingLead = originalEntries[0].lead;
+    const finalTrail = originalEntries[originalEntries.length - 1].trail;
+    entries = order.map((source, position) => ({
+      ...originalEntries[source],
+      lead: position === 0 ? openingLead : originalEntries[position].lead,
+      trail:
+        position === order.length - 1 ? finalTrail : originalEntries[position].trail,
+    }));
+    finalOrder = entries.map((_, position) => position);
+  } else if (entries.length !== order.length) {
+    return { region: null, reason: 'chunks' };
   }
-
-  if (entries.length !== order.length) return { region: null, reason: 'chunks' };
 
   let probe = open + 1;
   while (probe < close && (text[probe] === ' ' || text[probe] === '\t' || text[probe] === '\r')) {
@@ -416,11 +626,157 @@ function makeListRegion(text, mask, open, close, chunks, order) {
         after: entry.after,
         afterComma: entry.afterComma,
       })),
-      order,
+      order: finalOrder,
       closeIndent,
       closeOnOwnLine,
       multiline: text[probe] === '\n',
       itemIndent: lineIndentAt(text, entries[0].item.start) || closeIndent,
+    },
+    reason: null,
+  };
+}
+
+/**
+ * Dispatch between the unchanged reorder/delete renderer and the list builder
+ * that can splice in literal entries (new parameters or new call arguments).
+ */
+function makeListRegion(text, mask, open, close, chunks, order, options = {}) {
+  const extras = Array.isArray(options.extras) ? options.extras : [];
+  if (extras.length === 0) return makeListRegionPlain(text, mask, open, close, chunks, order, options);
+  return makeListRegionWithExtras(text, mask, open, close, chunks, order, extras, options);
+}
+
+/**
+ * Rebuild a list that mixes original chunks with literal entries.
+ *
+ * Literal entries have no source range and no comments. Every original entry
+ * keeps its attributed comments; appended entries receive a normal separator
+ * and the original closing layout.
+ */
+function makeListRegionWithExtras(text, mask, open, close, chunks, order, extras, options = {}) {
+  const partial = options.partial === true;
+  if (!Array.isArray(chunks) || !Array.isArray(order) || chunks.length === 0) {
+    return { region: null, reason: 'chunks' };
+  }
+  if (
+    !Number.isInteger(open) ||
+    !Number.isInteger(close) ||
+    open < 0 ||
+    close > text.length ||
+    close <= open + 1
+  ) {
+    return { region: null, reason: 'chunks' };
+  }
+  for (const chunk of chunks) {
+    if (
+      !chunk ||
+      !Number.isInteger(chunk.start) ||
+      !Number.isInteger(chunk.end) ||
+      chunk.start < open + 1 ||
+      chunk.end > close ||
+      chunk.start > chunk.end
+    ) {
+      return { region: null, reason: 'chunks' };
+    }
+  }
+  for (const extra of extras) {
+    if (!extra || typeof extra.text !== 'string' || extra.text.trim() === '') {
+      return { region: null, reason: 'chunks' };
+    }
+    if (/[\r\n]/.test(extra.text)) return { region: null, reason: 'chunks' };
+  }
+
+  const totalSources = chunks.length + extras.length;
+  const seen = new Set();
+  for (const source of order) {
+    if (
+      !Number.isInteger(source) ||
+      source < 0 ||
+      source >= totalSources ||
+      seen.has(source)
+    ) {
+      return { region: null, reason: 'chunks' };
+    }
+    seen.add(source);
+  }
+  if (partial) {
+    if (order.length === 0 || order.length > totalSources) {
+      return { region: null, reason: 'chunks' };
+    }
+  } else if (order.length !== totalSources) {
+    return { region: null, reason: 'chunks' };
+  }
+  // New entries are never omitted: only original chunks may be deleted.
+  for (let source = chunks.length; source < totalSources; source++) {
+    if (!seen.has(source)) return { region: null, reason: 'chunks' };
+  }
+
+  const attributed = attributeListEntries(text, mask, chunks);
+  if (!attributed) return { region: null, reason: 'comments' };
+  if (attributed.length !== chunks.length) return { region: null, reason: 'chunks' };
+
+  let probe = open + 1;
+  while (probe < close && (text[probe] === ' ' || text[probe] === '\t' || text[probe] === '\r')) {
+    probe += 1;
+  }
+  const closeIndent = lineIndentAt(text, close);
+  let closeLineStart = close;
+  while (closeLineStart > open && text[closeLineStart - 1] !== '\n') closeLineStart -= 1;
+  const closeOnOwnLine = text.slice(closeLineStart, close).trim() === '';
+  const multiline = text.slice(open + 1, close).includes('\n');
+  const itemIndent = lineIndentAt(text, attributed[0].item.start) || closeIndent;
+
+  const combined = attributed.slice();
+  for (const extra of extras) {
+    combined.push({
+      item: { literal: true, text: extra.text.trim() },
+      lead: '',
+      trail: '',
+      before: [],
+      after: [],
+      afterComma: [],
+    });
+  }
+
+  const openingLead = attributed[0].lead;
+  const finalTrail = attributed[attributed.length - 1].trail;
+  const ordered = order.map((source, position) => {
+    const entry = combined[source];
+    const lead =
+      position === 0
+        ? openingLead
+        : position < attributed.length
+          ? attributed[position].lead
+          : multiline
+            ? `\n${itemIndent}`
+            : ' ';
+    const trail =
+      position === order.length - 1
+        ? finalTrail
+        : position < attributed.length
+          ? attributed[position].trail
+          : '';
+    return { ...entry, lead, trail };
+  });
+
+  return {
+    region: {
+      kind: 'list',
+      start: open + 1,
+      end: close,
+      items: ordered.map((entry) => entry.item),
+      leads: ordered.map((entry) => entry.lead),
+      trails: ordered.map((entry) => entry.trail),
+      decorations: ordered.map((entry) => ({
+        before: entry.before,
+        after: entry.after,
+        afterComma: entry.afterComma,
+      })),
+      order: ordered.map((_, position) => position),
+      closeIndent,
+      closeOnOwnLine,
+      multiline,
+      itemIndent,
     },
     reason: null,
   };
@@ -505,7 +861,7 @@ function renderTree(text, nodes) {
       const inner = (node.children || []).filter(
         (child) => child.start >= item.start && child.end <= item.end,
       );
-      write(renderSpan(item.start, item.end, inner));
+      write(item.literal ? item.text : renderSpan(item.start, item.end, inner));
 
       let commaPlaced = false;
       const placeComma = () => {
@@ -623,7 +979,7 @@ function renderTree(text, nodes) {
       const inner = (node.children || []).filter(
         (child) => child.start >= item.start && child.end <= item.end,
       );
-      parts.push(renderSpan(item.start, item.end, inner));
+      parts.push(item.literal ? item.text : renderSpan(item.start, item.end, inner));
 
       let skipTrail = false;
       if (decoration && decoration.after.length > 0) {
@@ -712,21 +1068,46 @@ function renderTree(text, nodes) {
 /* ------------------------------------------------------------------ */
 
 /**
- * How would this call's arguments have to move?
+ * How would this call's arguments have to move? Removed parameters lose their
+ * supplied argument; appended parameters receive explicit literal expressions
+ * from `addedArgs` (never generated here) inserted before variadic extras;
+ * extra variadic arguments survive unless `...` itself is removed.
+ *
+ * @param {string[]} [addedArgs] literal call arguments for appended parameters
  * @returns {{kind:'none'}|{kind:'skip',reason:string,detail:string}|{kind:'reorder',order:number[]}}
  */
-export function mapCallArguments(model, site, permutation) {
+export function mapCallArguments(model, site, permutation, removedParamIds = [], addedArgs = []) {
+  const extras = Array.isArray(addedArgs)
+    ? addedArgs
+        .map((value) => String(value === undefined || value === null ? '' : value).trim())
+        .filter((value) => value !== '')
+    : [];
+  const extraCount = extras.length;
   const paramCount = model.params.length;
   const argCount = site.args.length;
-  const variadic = isVariadic(model);
+  const removed = new Set();
+  if (Array.isArray(removedParamIds)) {
+    for (const raw of removedParamIds) {
+      const id = Number(raw);
+      if (Number.isInteger(id) && id >= 0 && id < paramCount) removed.add(id);
+    }
+  }
+  const variadicIndex = model.params.findIndex(
+    (param) => param.variadic || param.type === '...' || /\.\.\.\s*$/.test(param.type),
+  );
+  const variadicRemoved = variadicIndex >= 0 && removed.has(variadicIndex);
+  const variadic = variadicIndex >= 0 && !variadicRemoved;
   const fixedCount = variadic ? paramCount - 1 : paramCount;
+  const newCount = Array.isArray(permutation) ? permutation.length : -1;
 
   if (paramCount === 0) {
-    return argCount === 0
-      ? { kind: 'none' }
-      : { kind: 'skip', reason: 'no-params', detail: m('core.call.noParams') };
+    if (argCount > 0) {
+      return { kind: 'skip', reason: 'no-params', detail: m('core.call.noParams') };
+    }
+    if (extraCount === 0) return { kind: 'none' };
+    return { kind: 'reorder', order: extras.map((_, index) => index) };
   }
-  if (!variadic && argCount > paramCount) {
+  if (!variadic && !variadicRemoved && argCount > paramCount) {
     return {
       kind: 'skip',
       reason: 'arg-count',
@@ -740,24 +1121,423 @@ export function mapCallArguments(model, site, permutation) {
       detail: m('core.call.tooFewArgs', { argCount, fixedCount }),
     };
   }
+  if (newCount !== paramCount - removed.size) {
+    return {
+      kind: 'skip',
+      reason: 'partial-args',
+      detail: m('core.call.partialArgs', { provided: Math.min(argCount, paramCount) }),
+    };
+  }
+  if (extraCount > 0) {
+    // A call that still relies on default arguments cannot receive appended
+    // arguments: the literal would bind to the first missing parameter.
+    const required = variadic ? fixedCount : paramCount;
+    if (argCount < required) {
+      return {
+        kind: 'skip',
+        reason: 'partial-args',
+        detail: m('core.call.addBlocked', { provided: argCount }),
+      };
+    }
+  }
+  if (newCount === 0) {
+    // Every fixed survivor is gone. Literals replace the old list entirely.
+    if (extraCount > 0) {
+      return { kind: 'reorder', order: extras.map((_, index) => argCount + index) };
+    }
+    if (argCount === 0) return { kind: 'none' };
+    return { kind: 'reorder', order: [] };
+  }
 
   const provided = Math.min(argCount, paramCount);
   /** @type {number[]} */
   const order = [];
-  for (let position = 0; position < provided; position++) {
+  if (variadic) {
+    // Fixed survivors keep their positional arguments, the appended literals
+    // go right after them, then the variadic's own argument (if supplied) and
+    // finally the extra pack arguments.
+    for (const source of permutation) {
+      if (!Number.isInteger(source) || source < 0 || source >= paramCount) {
+        return {
+          kind: 'skip',
+          reason: 'partial-args',
+          detail: m('core.call.partialArgs', { provided }),
+        };
+      }
+      if (source === variadicIndex) continue;
+      order.push(source);
+    }
+    for (let index = 0; index < extraCount; index++) order.push(argCount + index);
+    if (argCount > fixedCount) {
+      order.push(fixedCount);
+      for (let position = paramCount; position < argCount; position++) order.push(position);
+    }
+    return IDENTITY(order) && order.length === argCount && extraCount === 0
+      ? { kind: 'none' }
+      : { kind: 'reorder', order };
+  }
+
+  for (let position = 0; position < newCount; position++) {
     const source = permutation[position];
-    if (source >= provided) {
+    if (!Number.isInteger(source) || source < 0 || source >= paramCount) {
       return {
         kind: 'skip',
         reason: 'partial-args',
         detail: m('core.call.partialArgs', { provided }),
       };
     }
-    order.push(source);
+    if (source < provided) {
+      order.push(source);
+      continue;
+    }
+    // A parameter without a supplied argument may only trail the call. If a
+    // later survivor still has an argument, the call cannot be mapped.
+    for (let rest = position + 1; rest < newCount; rest++) {
+      if (permutation[rest] < provided) {
+        return {
+          kind: 'skip',
+          reason: 'partial-args',
+          detail: m('core.call.partialArgs', { provided }),
+        };
+      }
+    }
+    break;
   }
-  for (let position = provided; position < argCount; position++) order.push(position);
+  for (let index = 0; index < extraCount; index++) order.push(argCount + index);
+  if (!variadicRemoved) {
+    for (let position = paramCount; position < argCount; position++) order.push(position);
+  }
 
-  return IDENTITY(order) ? { kind: 'none' } : { kind: 'reorder', order };
+  return order.length === argCount && IDENTITY(order)
+    ? { kind: 'none' }
+    : { kind: 'reorder', order };
+}
+
+/* ------------------------------------------------------------------ */
+/* call-site-only planner (project layer)                              */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Build the edits for a file that only *calls* the edited function.
+ *
+ * `buildPlan` owns the declaration and therefore rebuilds + verifies it. A
+ * remote file has no declaration to touch: this helper reuses the same
+ * `mapCallArguments` / `makeListRegion` / `renderTree` machinery and rewrites
+ * only the call sites. It deliberately never renames arbitrary occurrences of
+ * the function name in the remote file (no `&name`, no other declarations);
+ * only the `name(...)` sites listed in `sites` are renamed.
+ *
+ * The caller is expected to have run `buildPlan` for the declaration first.
+ * This function only guards the shape of `edited`, not parameter names/types.
+ *
+ * @param {Object} input
+ * @param {string} input.text
+ * @param {Uint8Array} input.mask
+ * @param {any} input.info
+ * @param {import('./signature.js').FunctionModel} input.model
+ * @param {{name:string, returnType:string, params:{id:number,name:string,type:string,defaultValue?:string,callArg?:string}[], removed?:number[]}} input.edited
+ * @param {import('./callsites.js').CallSite[]} input.sites
+ * @param {{applyRecursivelyToCalls?:boolean, excludedCallSites?:number[]}} [input.options]
+ * @returns {{ok:boolean, errors:{message:string}[], edits:{start:number,end:number,newText:string}[], previews:any[], renderedText:string, stats:any}}
+ */
+export function buildCallSitePlan(input) {
+  const { text, mask, info, model, edited, sites } = input;
+  const options = input.options || {};
+  const originalParams = model.params;
+  const paramCount = originalParams.length;
+
+  /** @type {{message:string}[]} */
+  const errors = [];
+  const failure = () => ({
+    ok: false,
+    errors,
+    edits: [],
+    previews: [],
+    renderedText: text,
+    stats: {
+      nameChanged: false,
+      paramOrderChanged: false,
+      totalCalls: sites.length,
+      reorderedCalls: 0,
+      renamedCalls: 0,
+      skippedCalls: 0,
+      excludedCalls: 0,
+      editCount: 0,
+      changed: false,
+    },
+  });
+  const inconsistent = () => {
+    errors.push({ message: m('core.plan.inconsistentParams') });
+    return failure();
+  };
+
+  const removedParams = new Set();
+  if (Array.isArray(edited.removed)) {
+    for (const raw of edited.removed) {
+      const id = Number(raw);
+      if (!Number.isInteger(id) || id < 0 || id >= paramCount) return inconsistent();
+      removedParams.add(id);
+    }
+  }
+
+  const permutation = [];
+  /** @type {any[]} */
+  const addedParams = [];
+  const seenIds = new Set();
+  for (const param of Array.isArray(edited.params) ? edited.params : []) {
+    const id = param ? param.id : undefined;
+    if (!Number.isInteger(id)) return inconsistent();
+    if (id < 0) {
+      addedParams.push(param);
+      continue;
+    }
+    if (id >= paramCount || seenIds.has(id) || removedParams.has(id)) return inconsistent();
+    seenIds.add(id);
+    permutation.push(id);
+  }
+  if (permutation.length + removedParams.size !== paramCount) return inconsistent();
+
+  const nameChanged = edited.name !== model.name;
+  const applyToCalls = options.applyRecursivelyToCalls !== false;
+  const excludedSites = new Set();
+  if (Array.isArray(options.excludedCallSites)) {
+    for (const raw of options.excludedCallSites) {
+      const id = Number(raw);
+      if (Number.isInteger(id) && id >= 0 && id < sites.length) excludedSites.add(id);
+    }
+  }
+
+  const previews = [];
+  /** @type {any[]} */
+  const nodes = [];
+  const atomKeys = new Set();
+  const addAtom = (start, end, newText) => {
+    const key = `${start}:${end}`;
+    if (atomKeys.has(key)) return;
+    atomKeys.add(key);
+    nodes.push({ kind: 'atom', start, end, newText });
+  };
+
+  let callArgsForAdditions = [];
+  {
+    let lastProvided = -1;
+    const values = addedParams.map((param, position) => {
+      const callArg = String(param.callArg || '').trim();
+      const defaultValue = String(param.defaultValue || '').trim();
+      if (callArg !== '') {
+        lastProvided = position;
+        return callArg;
+      }
+      return defaultValue;
+    });
+    if (lastProvided >= 0 && values.slice(0, lastProvided + 1).every((value) => value !== '')) {
+      callArgsForAdditions = values.slice(0, lastProvided + 1);
+    }
+  }
+
+  const stats = {
+    nameChanged,
+    paramOrderChanged: !isMonotonicOrder(permutation),
+    totalCalls: sites.length,
+    reorderedCalls: 0,
+    renamedCalls: 0,
+    skippedCalls: 0,
+    excludedCalls: 0,
+    editCount: 0,
+    changed: false,
+  };
+
+  const starts = lineStarts(text);
+  for (const site of sites) {
+    const id = site.index;
+    const mapped = mapCallArguments(model, site, permutation, [...removedParams], callArgsForAdditions);
+    const line = lineTextAt(text, starts, site.nameStart);
+    const before = collapse(text.slice(site.nameStart, site.closeParen + 1));
+    const renamedText = nameChanged
+      ? collapse(`${edited.name}${before.slice(model.name.length)}`)
+      : before;
+
+    let region = null;
+    let regionReason = null;
+    if (mapped.kind === 'reorder' && applyToCalls) {
+      if (site.args.length === 0 && callArgsForAdditions.length > 0) {
+        region = {
+          kind: 'atom',
+          start: site.openParen + 1,
+          end: site.closeParen,
+          newText: emptyListInsertionText(
+            text,
+            site.openParen,
+            site.closeParen,
+            callArgsForAdditions.join(', '),
+          ),
+        };
+      } else if (mapped.order.length === 0) {
+        region = { kind: 'atom', start: site.openParen + 1, end: site.closeParen, newText: '' };
+      } else if (site.chunks.length !== site.args.length) {
+        regionReason = 'chunks';
+      } else {
+        const totalSources = site.chunks.length + callArgsForAdditions.length;
+        const listResult = makeListRegion(
+          text,
+          mask,
+          site.openParen,
+          site.closeParen,
+          site.chunks,
+          mapped.order,
+          {
+            partial: mapped.order.length < totalSources,
+            extras: callArgsForAdditions.map((value) => ({ text: value })),
+          },
+        );
+        region = listResult ? listResult.region : null;
+        regionReason = listResult ? listResult.reason : 'chunks';
+      }
+    }
+
+    const selectable = nameChanged || Boolean(region);
+    const row = { id, line: line.line + 1, selected: true, selectable };
+
+    if (selectable && excludedSites.has(id)) {
+      stats.excludedCalls++;
+      previews.push({
+        ...row,
+        status: 'excluded',
+        selected: false,
+        before,
+        after: before,
+        detail: m('core.plan.excludedCall'),
+        code: 'excluded',
+      });
+      continue;
+    }
+
+    if (nameChanged) addAtom(site.nameStart, site.nameEnd, edited.name);
+
+    if (mapped.kind === 'skip') {
+      if (nameChanged) {
+        stats.renamedCalls++;
+        previews.push({
+          ...row,
+          status: 'renamed',
+          before,
+          after: renamedText,
+          detail: mapped.detail,
+          code: 'renamed',
+        });
+      } else {
+        stats.skippedCalls++;
+        previews.push({
+          ...row,
+          status: 'skipped',
+          before,
+          after: before,
+          detail: mapped.detail,
+          code: mapped.reason,
+        });
+      }
+      continue;
+    }
+    if (mapped.kind === 'none') {
+      if (nameChanged) {
+        stats.renamedCalls++;
+        previews.push({
+          ...row,
+          status: 'renamed',
+          before,
+          after: renamedText,
+          detail: '',
+          code: 'renamed',
+        });
+      } else {
+        previews.push({
+          ...row,
+          status: 'unchanged',
+          before,
+          after: before,
+          detail: '',
+          code: 'none',
+        });
+      }
+      continue;
+    }
+
+    if (!applyToCalls) {
+      if (nameChanged) {
+        stats.renamedCalls++;
+        previews.push({
+          ...row,
+          status: 'renamed',
+          before,
+          after: renamedText,
+          detail: m('core.plan.callsDisabled'),
+          code: 'renamed',
+        });
+      } else {
+        stats.skippedCalls++;
+        previews.push({
+          ...row,
+          status: 'skipped',
+          before,
+          after: before,
+          detail: m('core.plan.callsDisabled'),
+          code: 'disabled',
+        });
+      }
+      continue;
+    }
+
+    if (!region) {
+      const commentUnsafe = regionReason === 'comments' || regionReason === 'comment-ambiguous';
+      const detail = commentUnsafe ? m('core.plan.reorderCommentUnsafe') : m('core.plan.reorderUnsafe');
+      if (nameChanged) {
+        stats.renamedCalls++;
+        previews.push({
+          ...row,
+          status: 'renamed',
+          before,
+          after: renamedText,
+          detail,
+          code: 'renamed',
+        });
+      } else {
+        stats.skippedCalls++;
+        previews.push({
+          ...row,
+          status: 'unchanged',
+          before,
+          after: before,
+          detail,
+          code: regionReason,
+        });
+      }
+      continue;
+    }
+
+    nodes.push(region);
+    stats.reorderedCalls++;
+    previews.push({
+      ...row,
+      status: 'reordered',
+      before,
+      after: collapse(`${edited.name}(${renderTree(text, [region]).edits[0].newText})`),
+      detail: '',
+      code: 'reorder',
+    });
+  }
+
+  const rendered = renderTree(text, nodes);
+  assertDisjoint(rendered.edits);
+  stats.editCount = rendered.edits.length;
+  stats.changed = rendered.edits.length > 0;
+  return {
+    ok: true,
+    errors: [],
+    edits: rendered.edits,
+    previews,
+    renderedText: rendered.rendered,
+    stats,
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -770,11 +1550,14 @@ export function mapCallArguments(model, site, permutation) {
  * @param {Uint8Array} input.mask
  * @param {import('./lang.js').langInfo extends never ? never : any} input.info
  * @param {import('./signature.js').FunctionModel} input.model
- * @param {{name:string, returnType:string, params:{id:number,name:string,type:string}[]}} input.edited
+ * @param {{name:string, returnType:string, params:{id:number,name:string,type:string,defaultValue?:string,callArg?:string}[], removed?:number[]}} input.edited
+ *   Negative `id`s mark parameters appended to the fixed list; they may carry
+ *   `defaultValue` (languages with default arguments) and `callArg` (the exact
+ *   expression inserted at every call site; required without a default).
  * @param {import('./callsites.js').CallSite[]} input.sites
  * @param {string} [input.langId] language id used to re-parse the rendered text
  * @param {ReturnType<typeof describeEditable>} [input.editable]
- * @param {{applyRecursivelyToCalls?:boolean, maxImpactItems?:number}} [input.options]
+ * @param {{applyRecursivelyToCalls?:boolean, maxImpactItems?:number, excludedCallSites?:number[]}} [input.options]
  */
 export function buildPlan(input) {
   const { text, mask, info, model, edited, sites } = input;
@@ -814,18 +1597,64 @@ export function buildPlan(input) {
     if (typeError) errors.push({ message: m('core.plan.returnTypePrefix', { message: typeError }), field: 'returnType' });
   }
 
+  const removedParams = new Set();
+  if (Array.isArray(edited.removed)) {
+    for (const raw of edited.removed) {
+      const id = Number(raw);
+      if (!Number.isInteger(id) || id < 0 || id >= paramCount || removedParams.has(id)) {
+        errors.push({ message: m('core.plan.inconsistentParams') });
+        return { ok: false, errors, warnings, edits: [], previews: [], stats: emptyStats() };
+      }
+      removedParams.add(id);
+    }
+  }
+
   const seenIds = new Set();
   const permutation = [];
+  /** @type {any[]} */
+  const addedParams = [];
+  const addedIds = new Set();
+  let additionsOpen = false;
+  let variadicSeen = false;
   for (const param of edited.params) {
     const id = param.id;
-    if (!Number.isInteger(id) || id < 0 || id >= paramCount || seenIds.has(id)) {
+    if (!Number.isInteger(id)) {
       errors.push({ message: m('core.plan.inconsistentParams') });
       return { ok: false, errors, warnings, edits: [], previews: [], stats: emptyStats() };
     }
+    if (id < 0) {
+      additionsOpen = true;
+      if (variadicSeen) {
+        // A variadic parameter is always last; nothing may be appended after it.
+        errors.push({ message: m('core.plan.addOrder'), field: 'params' });
+      }
+      if (addedIds.has(id)) {
+        errors.push({ message: m('core.plan.inconsistentParams') });
+        return { ok: false, errors, warnings, edits: [], previews: [], stats: emptyStats() };
+      }
+      addedIds.add(id);
+      addedParams.push(param);
+      continue;
+    }
+    if (id >= paramCount || seenIds.has(id) || removedParams.has(id)) {
+      errors.push({ message: m('core.plan.inconsistentParams') });
+      return { ok: false, errors, warnings, edits: [], previews: [], stats: emptyStats() };
+    }
+    const original = originalParams[id];
+    const variadicTail =
+      original.variadic || original.type === '...' || /\.\.\.\s*$/.test(original.type);
+    if (additionsOpen) {
+      // A new parameter is appended to the fixed list, i.e. before a trailing
+      // variadic. That variadic is the only survivor allowed after one.
+      if (!variadicTail || param !== edited.params[edited.params.length - 1]) {
+        errors.push({ message: m('core.plan.addOrder'), field: 'params' });
+      }
+    }
+    if (variadicTail) variadicSeen = true;
     seenIds.add(id);
     permutation.push(id);
   }
-  if (permutation.length !== paramCount) {
+  if (permutation.length + removedParams.size !== paramCount) {
     errors.push({ message: m('core.plan.paramCountMismatch') });
     return { ok: false, errors, warnings, edits: [], previews: [], stats: emptyStats() };
   }
@@ -835,8 +1664,11 @@ export function buildPlan(input) {
   const requestedChange =
     edited.name !== model.name ||
     edited.returnType.trim() !== model.returnType.text.trim() ||
-    !IDENTITY(permutation) ||
+    removedParams.size > 0 ||
+    addedParams.length > 0 ||
+    !isMonotonicOrder(permutation) ||
     edited.params.some((param) => {
+      if (param.id < 0) return true;
       const original = originalParams[param.id];
       return (
         param.name.trim() !== original.name.trim() ||
@@ -851,6 +1683,7 @@ export function buildPlan(input) {
   /** final names, used for duplicate detection */
   const finalNames = new Map();
   for (const param of edited.params) {
+    if (param.id < 0) continue;
     const original = originalParams[param.id];
     const name = param.name.trim();
     const type = param.type.trim();
@@ -894,15 +1727,147 @@ export function buildPlan(input) {
     }
   }
 
+  // Reordering must not move a required parameter behind a defaulted one:
+  // C++ and TypeScript reject such a signature. The check only runs when the
+  // order actually changed, so an already-unusual source file can still be
+  // renamed or extended without unrelated errors. A trailing variadic pack is
+  // exempt (defaults may precede `...` / `...rest`).
+  if (!isMonotonicOrder(permutation) && supportsParameterDefaults(info)) {
+    let defaulted = false;
+    for (const id of permutation) {
+      const original = originalParams[id];
+      if (!original) continue;
+      if (original.variadic || original.type === '...' || /\.\.\.\s*$/.test(original.type)) {
+        continue;
+      }
+      const hasDefault =
+        String(original.defaultValue || '').trim() !== '' || original.optional === true;
+      if (hasDefault) {
+        defaulted = true;
+      } else if (defaulted) {
+        errors.push({
+          message: m('core.plan.defaultOrder', { name: original.name || original.index + 1 }),
+          field: 'params',
+        });
+        break;
+      }
+    }
+  }
+
+  // Appended parameters never generate placeholder values: a parameter without
+  // a default must bring its explicit call-site expression, and defaults must
+  // stay trailing (they cannot be followed by a required parameter).
+  let sawDefault = permutation.some((id) => {
+    const original = originalParams[id];
+    return String(original.defaultValue || '').trim() !== '' || original.optional === true;
+  });
+  for (const added of addedParams) {
+    const name = String(added.name === undefined || added.name === null ? '' : added.name).trim();
+    const type = String(added.type === undefined || added.type === null ? '' : added.type).trim();
+    const defaultValue = String(
+      added.defaultValue === undefined || added.defaultValue === null ? '' : added.defaultValue,
+    ).trim();
+    const callArg = String(
+      added.callArg === undefined || added.callArg === null ? '' : added.callArg,
+    ).trim();
+
+    if (name === '') {
+      errors.push({ message: m('core.plan.addNameEmpty'), field: 'params' });
+    } else {
+      if (!isValidIdentifier(name, info)) {
+        errors.push({
+          message: m('core.plan.invalidParamName', {
+            name,
+            lang: info.label,
+            reserved: info.reserved.has(name) ? m('core.plan.reservedSuffix') : '',
+          }),
+          field: 'params',
+        });
+      }
+      if (name === edited.name) {
+        errors.push({ message: m('core.plan.paramSameAsFunction', { name }), field: 'params' });
+      }
+      if (finalNames.has(name)) {
+        errors.push({ message: m('core.plan.duplicateParam', { name }), field: 'params' });
+      }
+    }
+    finalNames.set(name, true);
+
+    if (info.style === 'cpp' && type === '') {
+      errors.push({ message: m('core.plan.addTypeEmpty', { param: name || '?' }), field: 'params' });
+    }
+    if (type !== '') {
+      const typeError = validateTypeText(type);
+      if (typeError) {
+        errors.push({
+          message: m('core.plan.paramTypeError', { param: name || '?', message: typeError }),
+          field: 'params',
+        });
+      }
+    }
+
+    if (defaultValue !== '') {
+      if (!supportsParameterDefaults(info)) {
+        errors.push({
+          message: m('core.plan.addDefaultUnsupported', { lang: info.label }),
+          field: 'params',
+        });
+      } else {
+        const exprError = validateExpressionText(defaultValue);
+        if (exprError) {
+          errors.push({ message: m('core.plan.addDefaultError', { message: exprError }), field: 'params' });
+        }
+      }
+      sawDefault = true;
+    } else if (sawDefault) {
+      errors.push({ message: m('core.plan.addDefaultOrder', { name: name || '?' }), field: 'params' });
+    }
+
+    if (callArg !== '') {
+      const exprError = validateExpressionText(callArg);
+      if (exprError) {
+        errors.push({
+          message: m('core.plan.addCallArgError', { param: name || '?', message: exprError }),
+          field: 'params',
+        });
+      }
+    } else if (defaultValue === '') {
+      errors.push({ message: m('core.plan.addCallArgRequired', { name: name || '?' }), field: 'params' });
+    }
+  }
+
   const variadicParam = originalParams.findIndex((param) => param.variadic || param.type === '...');
-  if (variadicParam >= 0 && permutation[permutation.length - 1] !== variadicParam) {
+  if (
+    variadicParam >= 0 &&
+    !removedParams.has(variadicParam) &&
+    permutation[permutation.length - 1] !== variadicParam
+  ) {
     errors.push({ message: m('core.plan.variadicLast') });
   }
 
   const stats = emptyStats();
-  stats.paramOrderChanged = !IDENTITY(permutation);
+  const orderChanged = !isMonotonicOrder(permutation);
+  const listRebuilt = orderChanged || removedParams.size > 0 || addedParams.length > 0;
+  stats.paramOrderChanged = orderChanged;
+  stats.paramsRemoved = removedParams.size;
+  stats.paramsAdded = addedParams.length;
   stats.nameChanged = edited.name !== model.name;
   stats.returnTypeChanged = edited.returnType.trim() !== model.returnType.text.trim();
+
+  // Call sites the user explicitly unchecked. Ids are the stable `site.index`
+  // values from `findCallSites`. An excluded site is left completely untouched:
+  // both its argument order and its function-name token stay as written.
+  const excludedCallSites = new Set();
+  if (Array.isArray(options.excludedCallSites)) {
+    for (const raw of options.excludedCallSites) {
+      const id = Number(raw);
+      if (Number.isInteger(id) && id >= 0 && id < sites.length) excludedCallSites.add(id);
+    }
+  }
+  const excludedCallNameStarts = new Set();
+  for (const site of sites) {
+    if (excludedCallSites.has(site.index)) excludedCallNameStarts.add(site.nameStart);
+  }
 
   /* ----- per-field safety ---------------------------------------- */
 
@@ -913,6 +1878,7 @@ export function buildPlan(input) {
     errors.push({ message: m('core.plan.returnTypeUnsafe'), field: 'returnType' });
   }
   for (const param of edited.params) {
+    if (param.id < 0) continue;
     const original = originalParams[param.id];
     const nameUnsafe =
       param.name.trim() !== original.name.trim() && !editable.paramNames[param.id];
@@ -929,8 +1895,19 @@ export function buildPlan(input) {
       });
     }
   }
-  if (stats.paramOrderChanged && !editable.reorder) {
-    errors.push({ message: m('core.plan.reorderUnsafe'), field: 'params' });
+  if (addedParams.length > 0 && !canAddParameter(model, text, mask, editable, info)) {
+    errors.push({ message: m('core.plan.addUnsafe'), field: 'params' });
+  }
+  if (listRebuilt && !editable.reorder) {
+    errors.push({
+      message:
+        removedParams.size > 0
+          ? m('core.plan.deleteUnsafe')
+          : addedParams.length > 0
+            ? m('core.plan.addUnsafe')
+            : m('core.plan.reorderUnsafe'),
+      field: 'params',
+    });
   }
 
   /** @type {any[]} */
@@ -953,6 +1930,7 @@ export function buildPlan(input) {
     let match;
     while ((match = pattern.exec(text)) !== null) {
       if (mask[match.index] !== KIND.CODE) continue;
+      if (excludedCallNameStarts.has(match.index)) continue;
       addAtom(match.index, match.index + model.name.length, edited.name);
     }
   }
@@ -963,6 +1941,7 @@ export function buildPlan(input) {
   const scanEnd = model.bodyEnd > 0 ? model.bodyEnd : model.headEnd;
 
   for (const param of edited.params) {
+    if (param.id < 0) continue; // additions have no original spans to update
     const original = originalParams[param.id];
     const oldName = original.name;
     const newName = param.name.trim();
@@ -1001,6 +1980,7 @@ export function buildPlan(input) {
   /* ----- parameter types ----------------------------------------- */
 
   for (const param of edited.params) {
+    if (param.id < 0) continue; // additions are written by the list rebuild
     const original = originalParams[param.id];
     const newType = param.type.trim();
     if (newType === original.type.trim()) continue;
@@ -1030,32 +2010,76 @@ export function buildPlan(input) {
     }
   }
 
-  /* ----- parameter list reorder ---------------------------------- */
+  /* ----- parameter list rebuild (reorder / deletion) -------------- */
 
-  let reorderBlocked = false;
-  if (stats.paramOrderChanged) {
-    reorderBlocked = true;
+  const listUnsafeMessage = (commentUnsafe) => {
+    if (removedParams.size > 0) {
+      return commentUnsafe ? m('core.plan.deleteCommentUnsafe') : m('core.plan.deleteUnsafe');
+    }
+    if (addedParams.length > 0) {
+      return commentUnsafe ? m('core.plan.addCommentUnsafe') : m('core.plan.addUnsafe');
+    }
+    return commentUnsafe ? m('core.plan.reorderCommentUnsafe') : m('core.plan.reorderUnsafe');
+  };
+
+  let listBlocked = false;
+  if (listRebuilt) {
+    listBlocked = true;
     if (editable.reorder && model.paramListOpen >= 0) {
-      const result = makeListRegion(
-        text,
-        mask,
-        model.paramListOpen,
-        model.paramListClose,
-        splitParamListChunks(text, mask, model.paramListOpen, model.paramListClose),
-        permutation,
-      );
-      if (result && result.region) {
-        nodes.push(result.region);
-        reorderBlocked = false;
+      const addedText = addedParams.map((param) => formatAddedParameter(param, model));
+      if (paramCount === 0) {
+        // `()` and the C/C++ `(void)` sentinel have no chunks to reconcile.
+        if (addedText.length > 0) {
+          addAtom(
+            model.paramListOpen + 1,
+            model.paramListClose,
+            emptyListInsertionText(text, model.paramListOpen, model.paramListClose, addedText.join(', ')),
+          );
+          listBlocked = false;
+        }
       } else {
-        const reason = result ? result.reason : 'chunks';
-        errors.push({
-          message:
-            reason === 'comments' || reason === 'comment-ambiguous'
-              ? m('core.plan.reorderCommentUnsafe')
-              : m('core.plan.reorderUnsafe'),
-          field: 'params',
-        });
+        const paramChunks = splitParamListChunks(
+          text,
+          mask,
+          model.paramListOpen,
+          model.paramListClose,
+        );
+        if (paramChunks.length !== paramCount) {
+          errors.push({ message: listUnsafeMessage(false), field: 'params' });
+        } else {
+          // Combined source indices: original chunks keep their parameter id,
+          // literal entries follow them in the order the user added them.
+          const combinedOrder = [];
+          let addedOffset = 0;
+          for (const param of edited.params) {
+            combinedOrder.push(param.id >= 0 ? param.id : paramCount + addedOffset++);
+          }
+          if (permutation.length === 0 && addedText.length === 0) {
+            addAtom(model.paramListOpen + 1, model.paramListClose, '');
+            listBlocked = false;
+          } else {
+            const result = makeListRegion(
+              text,
+              mask,
+              model.paramListOpen,
+              model.paramListClose,
+              paramChunks,
+              combinedOrder,
+              {
+                partial: removedParams.size > 0,
+                extras: addedText.map((value) => ({ text: value })),
+              },
+            );
+            if (result && result.region) {
+              nodes.push(result.region);
+              listBlocked = false;
+            } else {
+              const reason = result ? result.reason : 'chunks';
+              const commentUnsafe = reason === 'comments' || reason === 'comment-ambiguous';
+              errors.push({ message: listUnsafeMessage(commentUnsafe), field: 'params' });
+            }
+          }
+        }
       }
     }
   }
@@ -1066,85 +2090,236 @@ export function buildPlan(input) {
   const starts = lineStarts(text);
   const previews = [];
   stats.totalCalls = sites.length;
+  const listUnsafeDetail = listUnsafeMessage(false);
+  const listCommentUnsafeDetail = listUnsafeMessage(true);
+
+  // Literal call arguments for the appended parameters: everything up to the
+  // last parameter that has an explicit call-site expression. A defaulted gap
+  // is filled with its own default expression (passing it is equivalent).
+  let callArgsForAdditions = [];
+  {
+    let lastProvided = -1;
+    const values = addedParams.map((param, position) => {
+      const callArg = String(param.callArg || '').trim();
+      const defaultValue = String(param.defaultValue || '').trim();
+      if (callArg !== '') {
+        lastProvided = position;
+        return callArg;
+      }
+      return defaultValue;
+    });
+    if (lastProvided >= 0 && values.slice(0, lastProvided + 1).every((value) => value !== '')) {
+      callArgsForAdditions = values.slice(0, lastProvided + 1);
+    }
+  }
 
   for (const site of sites) {
-    const mapped = mapCallArguments(model, site, permutation);
+    const id = site.index;
+    const mapped = mapCallArguments(model, site, permutation, [...removedParams], callArgsForAdditions);
     const line = lineTextAt(text, starts, site.nameStart);
     const before = collapse(text.slice(site.nameStart, site.closeParen + 1));
+    const renamedText = stats.nameChanged
+      ? collapse(`${edited.name}${before.slice(model.name.length)}`)
+      : before;
 
-    if (mapped.kind === 'skip') {
-      stats.skippedCalls++;
+    // Build the rebuilt argument region up-front: whether it can be built
+    // also determines if this row is worth showing a checkbox for.
+    let region = null;
+    let regionReason = null;
+    if (mapped.kind === 'reorder' && !listBlocked && applyToCalls) {
+      if (site.args.length === 0 && callArgsForAdditions.length > 0) {
+        // `f()` gains its first arguments; comments inside the parentheses win.
+        region = {
+          kind: 'atom',
+          start: site.openParen + 1,
+          end: site.closeParen,
+          newText: emptyListInsertionText(
+            text,
+            site.openParen,
+            site.closeParen,
+            callArgsForAdditions.join(', '),
+          ),
+        };
+      } else if (mapped.order.length === 0) {
+        region = {
+          kind: 'atom',
+          start: site.openParen + 1,
+          end: site.closeParen,
+          newText: '',
+        };
+      } else if (site.chunks.length !== site.args.length) {
+        // Empty/trailing chunks cannot be addressed by argument index.
+        regionReason = 'chunks';
+      } else {
+        const totalSources = site.chunks.length + callArgsForAdditions.length;
+        const listResult = makeListRegion(
+          text,
+          mask,
+          site.openParen,
+          site.closeParen,
+          site.chunks,
+          mapped.order,
+          {
+            partial: mapped.order.length < totalSources,
+            extras: callArgsForAdditions.map((value) => ({ text: value })),
+          },
+        );
+        region = listResult ? listResult.region : null;
+        regionReason = listResult ? listResult.reason : 'chunks';
+      }
+    }
+
+    const selectable = stats.nameChanged || Boolean(region);
+    const row = {
+      id,
+      line: line.line + 1,
+      selected: true,
+      selectable,
+    };
+
+    if (selectable && excludedCallSites.has(id)) {
+      stats.excludedCalls++;
       previews.push({
-        line: line.line + 1,
-        status: 'skipped',
+        ...row,
+        status: 'excluded',
+        selected: false,
         before,
         after: before,
-        detail: mapped.detail,
-        code: mapped.reason,
+        detail: m('core.plan.excludedCall'),
+        code: 'excluded',
       });
+      continue;
+    }
+
+    if (mapped.kind === 'skip') {
+      if (stats.nameChanged) {
+        stats.renamedCalls++;
+        previews.push({
+          ...row,
+          status: 'renamed',
+          before,
+          after: renamedText,
+          detail: mapped.detail,
+          code: 'renamed',
+        });
+      } else {
+        stats.skippedCalls++;
+        previews.push({
+          ...row,
+          status: 'skipped',
+          before,
+          after: before,
+          detail: mapped.detail,
+          code: mapped.reason,
+        });
+      }
       continue;
     }
     if (mapped.kind === 'none') {
-      previews.push({ line: line.line + 1, status: 'unchanged', before, after: before, detail: '', code: 'none' });
+      if (stats.nameChanged) {
+        stats.renamedCalls++;
+        previews.push({
+          ...row,
+          status: 'renamed',
+          before,
+          after: renamedText,
+          detail: '',
+          code: 'renamed',
+        });
+      } else {
+        previews.push({
+          ...row,
+          status: 'unchanged',
+          before,
+          after: before,
+          detail: '',
+          code: 'none',
+        });
+      }
       continue;
     }
 
-    if (reorderBlocked) {
-      stats.skippedCalls++;
-      previews.push({
-        line: line.line + 1,
-        status: 'skipped',
-        before,
-        after: before,
-        detail: m('core.plan.reorderUnsafe'),
-        code: 'declaration-unsafe',
-      });
-      continue;
-    }
-
-    const listResult = makeListRegion(
-      text,
-      mask,
-      site.openParen,
-      site.closeParen,
-      site.chunks,
-      mapped.order,
-    );
-    const region = listResult ? listResult.region : null;
-    if (!region) {
-      const reason = listResult ? listResult.reason : 'chunks';
-      const commentUnsafe = reason === 'comments' || reason === 'comment-ambiguous';
-      stats.skippedCalls++;
-      previews.push({
-        line: line.line + 1,
-        status: 'unchanged',
-        before,
-        after: before,
-        detail: commentUnsafe
-          ? m('core.plan.reorderCommentUnsafe')
-          : m('core.plan.reorderUnsafe'),
-        code: reason,
-      });
+    if (listBlocked) {
+      if (stats.nameChanged) {
+        stats.renamedCalls++;
+        previews.push({
+          ...row,
+          status: 'renamed',
+          before,
+          after: renamedText,
+          detail: listUnsafeDetail,
+          code: 'renamed',
+        });
+      } else {
+        stats.skippedCalls++;
+        previews.push({
+          ...row,
+          status: 'skipped',
+          before,
+          after: before,
+          detail: listUnsafeDetail,
+          code: 'declaration-unsafe',
+        });
+      }
       continue;
     }
 
     if (!applyToCalls) {
-      stats.skippedCalls++;
-      previews.push({
-        line: line.line + 1,
-        status: 'skipped',
-        before,
-        after: before,
-        detail: m('core.plan.callsDisabled'),
-        code: 'disabled',
-      });
+      if (stats.nameChanged) {
+        stats.renamedCalls++;
+        previews.push({
+          ...row,
+          status: 'renamed',
+          before,
+          after: renamedText,
+          detail: m('core.plan.callsDisabled'),
+          code: 'renamed',
+        });
+      } else {
+        stats.skippedCalls++;
+        previews.push({
+          ...row,
+          status: 'skipped',
+          before,
+          after: before,
+          detail: m('core.plan.callsDisabled'),
+          code: 'disabled',
+        });
+      }
+      continue;
+    }
+
+    if (!region) {
+      const commentUnsafe = regionReason === 'comments' || regionReason === 'comment-ambiguous';
+      const detail = commentUnsafe ? listCommentUnsafeDetail : listUnsafeDetail;
+      if (stats.nameChanged) {
+        stats.renamedCalls++;
+        previews.push({
+          ...row,
+          status: 'renamed',
+          before,
+          after: renamedText,
+          detail,
+          code: 'renamed',
+        });
+      } else {
+        stats.skippedCalls++;
+        previews.push({
+          ...row,
+          status: 'unchanged',
+          before,
+          after: before,
+          detail,
+          code: regionReason,
+        });
+      }
       continue;
     }
 
     nodes.push(region);
     stats.reorderedCalls++;
     previews.push({
-      line: line.line + 1,
+      ...row,
       status: 'reordered',
       before,
       after: collapse(`${edited.name}(${renderTree(text, [region]).edits[0].newText})`),
@@ -1156,6 +2331,11 @@ export function buildPlan(input) {
   if (stats.skippedCalls > 0) {
     warnings.push({
       message: m('core.plan.skippedCalls', { count: stats.skippedCalls }),
+    });
+  }
+  if (stats.excludedCalls > 0) {
+    warnings.push({
+      message: m('core.plan.excludedCalls', { count: stats.excludedCalls }),
     });
   }
 
@@ -1193,6 +2373,7 @@ export function buildPlan(input) {
     langId: input.langId || (info && info.id),
     mask,
     paramReordered: stats.paramOrderChanged,
+    removedParamIds: [...removedParams],
   });
   if (!verification.ok) {
     errors.push({
@@ -1255,13 +2436,15 @@ function identityEdited(model) {
  * @param {string} input.newText
  * @param {{start:number,end:number,newText:string}[]} input.edits
  * @param {import('./signature.js').FunctionModel} input.model
- * @param {{name:string, returnType:string, params:{id:number,name:string,type:string}[]}} input.edited
+ * @param {{name:string, returnType:string, params:{id:number,name:string,type:string}[], removed?:number[]}} input.edited
  * @param {any} input.info language info from `langInfo()`
  * @param {string} input.langId
  * @param {Uint8Array|null} [input.mask] original analysis mask; required for the
  *   comment-preservation check
  * @param {boolean} [input.paramReordered] the caller reordered parameters, so
  *   declarator structure and comments must be compared as well
+ * @param {number[]} [input.removedParamIds] parameters the caller deleted, so
+ *   their own comments are allowed to disappear
  * @returns {{ok:true, skipped?:boolean}|{ok:false, reason:string}}
  */
 export function verifyRendered({
@@ -1274,6 +2457,7 @@ export function verifyRendered({
   langId,
   mask = null,
   paramReordered = false,
+  removedParamIds = [],
   extraction = null,
 }) {
   if (
@@ -1292,6 +2476,13 @@ export function verifyRendered({
     return { ok: true, skipped: true };
   }
   if (edits.length === 0) return { ok: true, skipped: true };
+  const removedList = Array.isArray(removedParamIds)
+    ? removedParamIds.map((raw) => Number(raw)).filter((id) => Number.isInteger(id))
+    : [];
+  const addedList = Array.isArray(edited.params)
+    ? edited.params.filter((param) => Number.isInteger(param.id) && param.id < 0)
+    : [];
+  const listRebuilt = paramReordered || removedList.length > 0 || addedList.length > 0;
   if (
     !Number.isInteger(model.nameStart) ||
     !Number.isInteger(model.nameEnd) ||
@@ -1333,14 +2524,27 @@ export function verifyRendered({
   if (actual.length !== expected.length) return { ok: false, reason: 'params' };
   for (let i = 0; i < expected.length; i++) {
     const target = expected[i];
-    const original = model.params[target.id];
     if (collapse(actual[i].name) !== collapse(target.name)) {
       return { ok: false, reason: 'params' };
     }
-    if (original && Boolean(actual[i].variadic) !== Boolean(original.variadic)) {
+    if (target.id < 0) {
+      // Appended parameters have no original declarator to compare against,
+      // so their type, default value and non-variadic shape are checked
+      // directly.
+      if (actual[i].variadic) return { ok: false, reason: 'params' };
+      if (collapse(actual[i].type) !== collapse(target.type || '')) {
+        return { ok: false, reason: 'params' };
+      }
+      if (collapse(actual[i].defaultValue) !== collapse(target.defaultValue || '')) {
+        return { ok: false, reason: 'defaults' };
+      }
+      continue;
+    }
+    const original = model.params[target.id];
+    if (!original) return { ok: false, reason: 'params' };
+    if (Boolean(actual[i].variadic) !== Boolean(original.variadic)) {
       return { ok: false, reason: 'params' };
     }
-    if (!original) continue;
 
     const typeChanged = collapse(target.type) !== collapse(original.type);
     if (typeChanged) {
@@ -1350,16 +2554,17 @@ export function verifyRendered({
       continue;
     }
 
-    // A reorder moves whole declarators. Names and offsets are deliberately
+    // A rebuild moves whole declarators. Names and offsets are deliberately
     // ignored; a type can only be "unchanged" if its full shape survived.
-    if (paramReordered && paramTypeShape(actual[i]) !== paramTypeShape(original)) {
+    if (listRebuilt && paramTypeShape(actual[i]) !== paramTypeShape(original)) {
       return { ok: false, reason: 'structure' };
     }
   }
 
-  // Reordering must not silently drop comments. Compare the comment multiset
+  // Rebuilding must not silently drop comments. Compare the comment multiset
   // of the original and rebuilt parameter lists (fresh mask from `after`).
-  if (paramReordered && mask) {
+  // Comments that lived inside a deleted parameter chunk are allowed to go.
+  if (listRebuilt && mask) {
     const beforeComments = collectCommentTokens(
       originalText,
       mask,
@@ -1372,7 +2577,25 @@ export function verifyRendered({
       after.model.paramListOpen,
       after.model.paramListClose,
     );
-    if (findLostComment(beforeComments, afterComments)) {
+    let allowed = afterComments;
+    if (removedList.length > 0) {
+      const chunks = splitParamListChunks(
+        originalText,
+        mask,
+        model.paramListOpen,
+        model.paramListClose,
+      );
+      if (chunks.length !== model.params.length) return { ok: false, reason: 'params' };
+      const entries = attributeListEntries(originalText, mask, chunks);
+      if (!entries || entries.length !== chunks.length) return { ok: false, reason: 'comments' };
+      const removedComments = [];
+      for (const id of removedList) {
+        if (id < 0 || id >= entries.length) return { ok: false, reason: 'params' };
+        removedComments.push(...entryComments(originalText, mask, entries[id]));
+      }
+      allowed = afterComments.concat(removedComments);
+    }
+    if (findLostComment(beforeComments, allowed)) {
       return { ok: false, reason: 'comments' };
     }
   }
@@ -1594,6 +2817,42 @@ function collectCommentTokens(text, mask, open, close) {
   return tokens;
 }
 
+/** Comment texts inside one source range, in source order. */
+function collectCommentsInRange(text, mask, start, end) {
+  const tokens = [];
+  if (!mask) return tokens;
+  const limit = Math.min(end, text.length);
+  let i = Math.max(0, start);
+  while (i < limit) {
+    if (mask[i] !== KIND.COMMENT) {
+      i += 1;
+      continue;
+    }
+    let runEnd = i;
+    while (runEnd < limit && mask[runEnd] === KIND.COMMENT) runEnd += 1;
+    let cursor = i;
+    while (cursor < runEnd) {
+      while (cursor < runEnd && /\s/.test(text[cursor])) cursor += 1;
+      if (cursor >= runEnd) break;
+      const token = readCommentToken(text, cursor, limit);
+      tokens.push(collapse(token.text));
+      cursor = Math.max(token.end, cursor + 1);
+    }
+    i = runEnd;
+  }
+  return tokens;
+}
+
+/** Comments owned by one attributed list entry, including its declarator core. */
+function entryComments(text, mask, entry) {
+  const tokens = [];
+  for (const list of [entry.before, entry.after, entry.afterComma]) {
+    for (const comment of list) tokens.push(collapse(comment.text));
+  }
+  tokens.push(...collectCommentsInRange(text, mask, entry.item.start, entry.item.end));
+  return tokens;
+}
+
 /** Return the first original comment whose occurrence count was not kept. */
 function findLostComment(before, after) {
   const counts = new Map();
@@ -1610,9 +2869,13 @@ function emptyStats() {
   return {
     totalCalls: 0,
     reorderedCalls: 0,
+    renamedCalls: 0,
     skippedCalls: 0,
+    excludedCalls: 0,
     renamedParams: 0,
     retypedParams: 0,
+    paramsRemoved: 0,
+    paramsAdded: 0,
     paramOrderChanged: false,
     nameChanged: false,
     returnTypeChanged: false,
@@ -1627,7 +2890,9 @@ export function previewSignature(model, edited) {
     const params = edited.params.map((param) => {
       const name = param.name.trim();
       const type = param.type.trim();
-      return type ? `${name}: ${type}` : name;
+      const defaultValue = String(param.defaultValue || '').trim();
+      const core = type ? `${name}: ${type}` : name;
+      return defaultValue ? `${core} = ${defaultValue}` : core;
     });
     const returnType = edited.returnType.trim();
     return `${edited.name}(${params.join(', ')})${returnType ? `: ${returnType}` : ''}`;
@@ -1641,21 +2906,36 @@ export function previewSignature(model, edited) {
         ? model.structured.returns
         : { kind: 'base', text: edited.returnType.trim() };
     const params = edited.params.map((param) => {
-      const original = model.params[param.id];
+      const original = param.id >= 0 ? model.params[param.id] : null;
       const name = param.name.trim();
       const type = param.type.trim();
+      const defaultValue = String(param.defaultValue ?? original?.defaultValue ?? '').trim();
       if (original && original.typeSynthetic && original.typeNode) {
-        return { name, typeNode: original.typeNode, variadic: original.variadic };
+        return {
+          name,
+          typeNode: original.typeNode,
+          variadic: original.variadic,
+          defaultValue,
+        };
       }
-      return { name, typeNode: { kind: 'base', text: type }, variadic: original?.variadic };
+      return {
+        name,
+        typeNode: { kind: 'base', text: type },
+        variadic: original?.variadic,
+        defaultValue,
+      };
     });
     return spellType({ kind: 'function', returns: returnsNode, params }, edited.name.trim());
   }
 
   const params = edited.params.map((param) => {
-    const original = model.params[param.id];
+    const original = param.id >= 0 ? model.params[param.id] : null;
     const name = param.name.trim();
     const type = param.type.trim();
+    if (!original) {
+      const defaultValue = String(param.defaultValue || '').trim();
+      return `${type} ${name}`.trim() + (defaultValue ? ` = ${defaultValue}` : '');
+    }
     if (!name && !type) return original.text;
     if (!name) return type;
     return `${type} ${name}`.trim();

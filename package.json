@@ -41,7 +41,25 @@
   },
   "icon": "media/icon.png",
   "main": "./dist/extension.js",
-  "activationEvents": [],
+  "activationEvents": [
+    "onLanguage:c",
+    "onLanguage:cpp",
+    "onLanguage:cuda-cpp",
+    "onLanguage:objective-c",
+    "onLanguage:objective-cpp",
+    "onLanguage:typescript",
+    "onLanguage:typescriptreact",
+    "onLanguage:javascript",
+    "onLanguage:javascriptreact",
+    "onLanguage:java",
+    "onLanguage:csharp",
+    "onLanguage:rust",
+    "onLanguage:go",
+    "onLanguage:swift",
+    "onLanguage:kotlin",
+    "onLanguage:php",
+    "onLanguage:dart"
+  ],
   "contributes": {
     "commands": [
       {
@@ -110,6 +128,12 @@
           "default": true,
           "scope": "window",
           "description": "%config.applyRecursivelyToCalls.description%"
+        },
+        "signatureRefactor.crossFileCallSites": {
+          "type": "boolean",
+          "default": true,
+          "scope": "window",
+          "description": "%config.crossFileCallSites.description%"
         },
         "signatureRefactor.typedefExtractPrompt": {
           "type": "string",
@@ -269,7 +293,7 @@
     "preview": "node scripts/preview-panel.mjs",
     "icon": "py -3 scripts/make-icon.py",
     "vsix": "node scripts/build.mjs && node scripts/package.mjs",
-    "test:ui": "node scripts/test-webview.mjs && node scripts/test-typedef-webview.mjs && node scripts/test-responsive.mjs && node scripts/test-complex-webview.mjs && node scripts/test-comment-webview.mjs",
+    "test:ui": "node scripts/test-webview.mjs && node scripts/test-typedef-webview.mjs && node scripts/test-delete-webview.mjs && node scripts/test-remote-webview.mjs && node scripts/test-add-webview.mjs && node scripts/test-responsive.mjs && node scripts/test-complex-webview.mjs && node scripts/test-comment-webview.mjs",
     "smoke": "node scripts/smoke.mjs"
   },
   "devDependencies": {

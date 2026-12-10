@@ -207,7 +207,11 @@ export function spellType(type, name = '') {
       const params = (type.params || []).map((param) => {
         const node = param.typeNode || (param.type && typeof param.type === 'object' ? param.type : null);
         const isVararg = param.variadic || (node && node.kind === 'base' && node.text === '...');
-        return isVararg ? '...' : spellType(node, param.name || '');
+        if (isVararg) return '...';
+        const spelled = spellType(node, param.name || '');
+        const defaultValue =
+          typeof param.defaultValue === 'string' ? param.defaultValue.trim() : '';
+        return defaultValue ? `${spelled} = ${defaultValue}` : spelled;
       });
       if (type.variadic && params[params.length - 1] !== '...') params.push('...');
       return spellType(type.returns || baseNode(''), `${name}(${params.join(', ')})`);

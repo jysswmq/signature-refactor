@@ -102,10 +102,21 @@ export function renderHtml({ cspSource, nonce, cssUri, jsUri, state, title }) {
       <div class="impact-body" id="impact-body" role="list"></div>
     </div>
 
+    <section class="impact" id="remote" data-open="true" hidden aria-labelledby="remote-head">
+      <div class="impact-head" id="remote-head" role="button" tabindex="0" aria-expanded="true" aria-controls="remote-body" aria-label="${escapeHtml(tr('impact.remote.toggleAria'))}" data-i18n-aria-label="impact.remote.toggleAria" aria-keyshortcuts="Enter Space">
+        <span class="chev" aria-hidden="true">▾</span>
+        <span data-i18n="impact.remote.title">${escapeHtml(tr('impact.remote.title'))}</span>
+        <span class="impact-count" id="remote-count"></span>
+      </div>
+      <div class="impact-banner" id="remote-banner" hidden></div>
+      <div class="impact-body" id="remote-body" role="list"></div>
+    </section>
+
     <div class="summary" id="summary" role="status" aria-live="polite"></div>
     <div class="status" id="status" role="status" aria-live="polite"></div>
 
     <div class="foot">
+      <button type="button" class="btn btn-secondary" id="diff" disabled title="${escapeHtml(tr('panel.diffTitle'))}" data-i18n="panel.diff" data-i18n-title="panel.diffTitle">${escapeHtml(tr('panel.diff'))}</button>
       <button type="button" class="btn btn-secondary" id="cancel" data-i18n="panel.cancel">${escapeHtml(tr('panel.cancel'))}</button>
       <button type="button" class="btn btn-primary" id="apply" disabled data-i18n="panel.apply" aria-describedby="summary">${escapeHtml(tr('panel.apply'))}</button>
     </div>

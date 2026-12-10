@@ -58,6 +58,26 @@
     warnings: boot.warnings || [],
     previews: boot.previews || [],
     stats: null,
+    /** Call-site ids the user unchecked (advisory confidence is never auto-applied). */
+    excludedCallIds: new Set(),
+    /** Parameter ids the user deleted locally; the host confirms usages first. */
+    removedParamIds: new Set(),
+    /** Locally added parameters. Negative ids mark them as additions. */
+    drafts: [],
+    canAddParam: boot.canAddParam === true,
+    /** Whether the language supports default parameter values (C++ / TS). */
+    defaultsEnabled: boot.defaultsEnabled === true,
+    /** id -> semantic | mismatch | unverified, from the language server. */
+    callConfidence: new Map(),
+    /** Project layer: scan status plus the calls found in other files. */
+    remote: boot.remote || { status: 'off' },
+    remoteFiles: [],
+    remoteStats: null,
+    /** `${uid}\u0000${id}` keys the user unchecked in other files. */
+    excludedRemote: new Set(),
+    remoteConfidence: new Map(),
+    remoteOpen: true,
+    remoteFocus: null,
     dragging: false,
     holdUntil: 0,
     focusKey: null,
@@ -335,11 +355,14 @@
     });
 
     const paramsEl = h('span', { class: 'params' });
-    state.params.forEach((param, index) => {
+    const entries = displayEntries();
+    entries.forEach((entry, index) => {
       if (index > 0) paramsEl.append(h('span', { class: 'comma', text: ',' }));
-      paramsEl.append(groupEl(param, index));
+      paramsEl.append(
+        entry.kind === 'draft' ? draftGroupEl(entry.draft, index) : groupEl(entry.param, index),
+      );
     });
-    if (state.params.length === 0) {
+    if (entries.length === 0) {
       paramsEl.append(h('span', { class: 'proto-empty', text: L('proto.noParams') }));
     }
 
@@ -361,6 +384,8 @@
         paramsEl,
         h('span', { class: 'paren', text: ')' }),
       );
+      const addInEditor = addParamButton();
+      if (addInEditor) editor.append(addInEditor);
       proto.append(editor);
       return;
     }
@@ -374,6 +399,8 @@
     }
 
     proto.append(paramsEl, h('span', { class: 'paren', text: ')' }));
+    const addButton = addParamButton();
+    if (addButton) proto.append(addButton);
 
     if (state.style === 'ts') {
       // keep `: ReturnType` together when the prototype wraps
@@ -693,10 +720,41 @@
     });
   }
 
+  /**
+   * Per-parameter delete affordance. The host asks before removing a parameter
+   * that is still referenced, then replies with `removeParam`.
+   */
+  function deleteParamButton(param) {
+    if (param.canDelete !== true) return null;
+    const name = param.name || L('param.unnamed');
+    return h('button', {
+      type: 'button',
+      class: 'delete-btn',
+      'data-delete-id': String(param.id),
+      title: L('param.deleteTitle', { name }),
+      'aria-label': L('param.deleteAria', { name }),
+      text: '×',
+      on: {
+        pointerdown: (event) => event.stopPropagation(),
+        click: (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          vscode.postMessage({ type: 'deleteParam', paramId: param.id });
+        },
+        keydown: (event) => {
+          if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+            event.stopPropagation();
+          }
+        },
+      },
+    });
+  }
+
   function groupEl(param, index) {
     const canRename = param.nameEditable !== false && param.mode !== 'pattern';
     const canRetype = param.typeEditable !== false;
-    const canReorder = state.reorderEnabled !== false;
+    const reorderLocked = state.drafts.length > 0;
+    const canReorder = state.reorderEnabled !== false && !reorderLocked;
     const group = h('span', {
       class: 'group',
       'data-param-id': String(param.id),
@@ -708,7 +766,11 @@
         type: param.type || L('param.typePlaceholder'),
       }),
       'aria-keyshortcuts': canReorder ? 'Alt+ArrowLeft Alt+ArrowRight' : undefined,
-      title: canReorder ? L('group.dragTitle') : L('group.reorderDisabledTitle'),
+      title: canReorder
+        ? L('group.dragTitle')
+        : reorderLocked
+          ? L('group.reorderLockedTitle')
+          : L('group.reorderDisabledTitle'),
     });
 
     group.append(h('span', { class: 'grip', 'aria-hidden': 'true' }));
@@ -766,8 +828,188 @@
 
     const extractButton = typedefButton(param);
     if (extractButton) group.append(extractButton);
+    const removeButton = deleteParamButton(param);
+    if (removeButton) group.append(removeButton);
 
     if (canReorder) attachGroupInteractions(group, param);
+    return group;
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* adding parameters                                                */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * Fixed parameters plus pending drafts, with drafts inserted before a
+   * trailing variadic parameter (which must stay last).
+   */
+  function displayEntries() {
+    const entries = state.params.map((param) => ({ kind: 'param', param }));
+    const drafts = state.drafts.map((draft) => ({ kind: 'draft', draft }));
+    if (drafts.length === 0) return entries;
+    const variadicIndex = state.params.findIndex((param) => param.variadic);
+    const insertAt = variadicIndex >= 0 ? variadicIndex : entries.length;
+    entries.splice(insertAt, 0, ...drafts);
+    return entries;
+  }
+
+  function addParamButton() {
+    if (!state.canAddParam) return null;
+    return h('button', {
+      type: 'button',
+      class: 'add-param-btn',
+      'data-add-param': '1',
+      title: L('param.addTitle'),
+      'aria-label': L('param.addAria'),
+      text: '+',
+      on: {
+        pointerdown: (event) => event.stopPropagation(),
+        click: (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          addDraft();
+        },
+        keydown: (event) => {
+          if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+            event.stopPropagation();
+          }
+        },
+      },
+    });
+  }
+
+  function addDraft() {
+    if (!state.canAddParam) return;
+    let id = -1;
+    while (state.drafts.some((draft) => draft.id === id)) id -= 1;
+    const draft = { id, name: '', type: '', defaultValue: '', callArg: '' };
+    state.drafts.push(draft);
+    state.focusKey = `p${draft.id}-name`;
+    render();
+    schedulePreview(0);
+  }
+
+  function removeDraft(id) {
+    const index = state.drafts.findIndex((draft) => draft.id === id);
+    if (index < 0) return;
+    state.drafts.splice(index, 1);
+    const neighbor = state.drafts[index] || state.drafts[index - 1] || null;
+    state.focusKey = neighbor ? `p${neighbor.id}-name` : 'name';
+    render();
+    schedulePreview(0);
+  }
+
+  /**
+   * Draft row: editable name / type chips, an optional default value
+   * (languages with default arguments) and the expression to pass at call
+   * sites. Drafts never take part in drag reorder.
+   */
+  function draftGroupEl(draft, index) {
+    const group = h('span', {
+      class: 'group is-new',
+      'data-param-id': String(draft.id),
+      'data-draft': '1',
+      role: 'group',
+      'aria-label': L('param.newGroupAria', { index: index + 1 }),
+      title: L('param.newGroupAria', { index: index + 1 }),
+    });
+
+    const nameChip = chip({
+      key: `p${draft.id}-name`,
+      cls: 'chip-name',
+      text: draft.name,
+      placeholder: L('param.unnamed'),
+      empty: !draft.name,
+      title: L('param.nameTitle'),
+      aria: L('param.nameAria', { name: draft.name || L('param.unnamed') }),
+      commit: (value) => {
+        draft.name = value;
+        pushEdit();
+      },
+    });
+
+    const typeChip = chip({
+      key: `p${draft.id}-type`,
+      cls: 'chip-type',
+      text: draft.type,
+      placeholder: L('param.typePlaceholder'),
+      empty: !draft.type,
+      title: L('param.typeTitle'),
+      aria: L('param.typeAria', { type: draft.type || L('param.typePlaceholder') }),
+      commit: (value) => {
+        draft.type = value;
+        pushEdit();
+      },
+    });
+
+    if (state.style === 'ts') {
+      group.append(nameChip, h('span', { class: 'paren', text: ':' }), typeChip);
+    } else {
+      group.append(typeChip, nameChip);
+    }
+
+    if (state.defaultsEnabled) {
+      group.append(h('span', { class: 'paren', text: '=' }));
+      group.append(
+        chip({
+          key: `p${draft.id}-default`,
+          cls: 'chip-type chip-default',
+          text: draft.defaultValue,
+          placeholder: L('param.defaultPlaceholder'),
+          empty: !draft.defaultValue,
+          title: L('param.defaultTitle'),
+          aria: L('param.defaultAria', {
+            value: draft.defaultValue || L('param.defaultPlaceholder'),
+          }),
+          commit: (value) => {
+            draft.defaultValue = value;
+            pushEdit();
+          },
+        }),
+      );
+    }
+
+    group.append(h('span', { class: 'paren', text: '→' }));
+    group.append(
+      chip({
+        key: `p${draft.id}-call`,
+        cls: 'chip-type chip-call',
+        text: draft.callArg,
+        placeholder: L('param.callPlaceholder'),
+        empty: !draft.callArg,
+        title: L('param.callTitle'),
+        aria: L('param.callAria', { value: draft.callArg || L('param.callPlaceholder') }),
+        commit: (value) => {
+          draft.callArg = value;
+          pushEdit();
+        },
+      }),
+    );
+
+    group.append(
+      h('button', {
+        type: 'button',
+        class: 'delete-btn draft-delete',
+        'data-delete-id': String(draft.id),
+        title: L('param.draftDeleteTitle'),
+        'aria-label': L('param.draftDeleteAria', { name: draft.name || L('param.unnamed') }),
+        text: '×',
+        on: {
+          pointerdown: (event) => event.stopPropagation(),
+          click: (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            removeDraft(draft.id);
+          },
+          keydown: (event) => {
+            if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+              event.stopPropagation();
+            }
+          },
+        },
+      }),
+    );
+
     return group;
   }
 
@@ -793,7 +1035,8 @@
       if (
         event.target.closest('.chip') ||
         event.target.closest('input') ||
-        event.target.closest('.typedef-btn')
+        event.target.closest('.typedef-btn') ||
+        event.target.closest('.delete-btn')
       ) {
         return;
       }
@@ -928,20 +1171,46 @@
     }
   }
 
+  function confidenceBadge(id) {
+    const level = state.callConfidence.get(Number(id));
+    if (level !== 'semantic' && level !== 'unverified' && level !== 'mismatch') return null;
+    return h('span', {
+      class: `row-confidence is-${level}`,
+      text: L(`impact.confidence.${level}`),
+      title: L(`impact.confidence.${level}.title`),
+    });
+  }
+
   function renderImpact() {
     const body = $('impact-body');
+    const focused = document.activeElement;
+    const focusId =
+      focused && focused.classList && focused.classList.contains('row-check')
+        ? focused.dataset.callId
+        : null;
     body.textContent = '';
 
     const rows = state.previews || [];
-    const changed = rows.filter((row) => row.status === 'reordered').length;
-    const skipped = rows.filter((row) => row.status === 'skipped').length;
-    const total = state.stats ? state.stats.totalCalls : rows.length;
+    const count = (key, status) =>
+      state.stats && typeof state.stats[key] === 'number'
+        ? state.stats[key]
+        : rows.filter((row) => row.status === status).length;
+    const changed = count('reorderedCalls', 'reordered');
+    const renamed = count('renamedCalls', 'renamed');
+    const skipped = count('skippedCalls', 'skipped');
+    const excluded = count('excludedCalls', 'excluded');
+    const total =
+      state.stats && typeof state.stats.totalCalls === 'number'
+        ? state.stats.totalCalls
+        : rows.length;
 
     $('impact-count').textContent =
       total === 0
         ? L('impact.noCalls')
         : L('impact.countTotal', { total }) +
           (changed ? L('impact.countChanged', { changed }) : '') +
+          (renamed ? L('impact.countRenamed', { renamed }) : '') +
+          (excluded ? L('impact.countExcluded', { excluded }) : '') +
           (skipped ? L('impact.countSkipped', { skipped }) : '');
 
     if (rows.length === 0) {
@@ -951,32 +1220,70 @@
 
     const limit = state.maxImpactItems;
     for (const row of rows.slice(0, limit)) {
-      const cls =
+      const statusClass =
         row.status === 'reordered'
-          ? 'row'
+          ? ''
           : row.status === 'skipped'
-            ? 'row is-skipped'
-            : 'row is-unchanged';
+            ? ' is-skipped'
+            : row.status === 'renamed'
+              ? ' is-renamed'
+              : row.status === 'excluded'
+                ? ' is-excluded'
+                : ' is-unchanged';
       const bodyCell = h('div', { class: 'row-body' });
-      if (row.status === 'reordered') {
+      const badge = confidenceBadge(row.id);
+      if (badge) bodyCell.append(badge);
+      if (row.status === 'reordered' || row.status === 'renamed') {
         bodyCell.append(
           h('span', { class: 'row-before', text: row.before }),
           h('span', { class: 'row-arrow', text: '→' }),
           h('span', { class: 'row-after', text: row.after }),
         );
-      } else if (row.status === 'skipped') {
+        if (row.status === 'renamed' && row.detail) {
+          bodyCell.append(h('span', { class: 'row-note', text: row.detail }));
+        }
+      } else if (row.status === 'skipped' || row.status === 'excluded') {
         bodyCell.append(
           h('span', { class: 'row-before', text: row.before }),
-          h('span', { class: 'row-note', text: `⚠ ${row.detail || L('impact.skippedFallback')}` }),
+          h('span', {
+            class: 'row-note',
+            text: `⚠ ${
+              row.detail ||
+              L(row.status === 'excluded' ? 'impact.excludedFallback' : 'impact.skippedFallback')
+            }`,
+          }),
         );
       } else {
         bodyCell.append(h('span', { class: 'row-before', text: row.before }));
       }
+
+      const lineCell = h('div', { class: 'row-line' });
+      const rowSelectable = row.selectable === true && Number.isInteger(Number(row.id));
+      if (rowSelectable) {
+        const checkbox = h('input', {
+          type: 'checkbox',
+          class: 'row-check',
+          'data-call-id': String(row.id),
+          'aria-label': L('impact.selectCallAria', {
+            call: row.before,
+            line: row.line,
+          }),
+          title: L('impact.selectCallAria', {
+            call: row.before,
+            line: row.line,
+          }),
+        });
+        checkbox.checked = row.selected !== false;
+        checkbox.addEventListener('change', () => toggleCallSite(row, checkbox));
+        lineCell.append(checkbox);
+      }
+      lineCell.append(h('span', { class: 'row-line-label', text: `L${row.line}` }));
+
       body.append(
         h(
           'div',
-          { class: cls, role: 'listitem' },
-          h('div', { class: 'row-line', text: `L${row.line}` }),
+          { class: `row${statusClass}`, role: 'listitem' },
+          lineCell,
           bodyCell,
         ),
       );
@@ -984,6 +1291,277 @@
 
     if (rows.length > limit) {
       body.append(h('div', { class: 'empty', text: L('impact.more', { count: rows.length - limit }) }));
+    }
+
+    if (focusId !== null) {
+      const next = body.querySelector(`.row-check[data-call-id="${focusId}"]`);
+      if (next) next.focus();
+    }
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* project layer: calls in other files                              */
+  /* ---------------------------------------------------------------- */
+
+  const REMOTE_SEP = '\u0000';
+
+  function remoteKey(uid, id) {
+    return `${uid}${REMOTE_SEP}${Number(id)}`;
+  }
+
+  function remoteConfidenceBadge(uid, id) {
+    const level = state.remoteConfidence.get(remoteKey(uid, id));
+    if (level !== 'semantic' && level !== 'unverified' && level !== 'mismatch') return null;
+    return h('span', {
+      class: `row-confidence is-${level}`,
+      text: L(`impact.confidence.${level}`),
+      title: L(`impact.confidence.${level}.title`),
+    });
+  }
+
+  function remoteRowEl(file, row) {
+    const id = Number(row.id);
+    const selectable = row.selectable === true && Number.isInteger(id);
+    const key = remoteKey(file.uid, id);
+    const excluded = selectable && state.excludedRemote.has(key);
+    const status = excluded ? 'excluded' : row.status;
+    const statusClass =
+      status === 'reordered'
+        ? ''
+        : status === 'skipped'
+          ? ' is-skipped'
+          : status === 'renamed'
+            ? ' is-renamed'
+            : status === 'excluded'
+              ? ' is-excluded'
+              : ' is-unchanged';
+
+    const lineCell = h('div', { class: 'row-line' });
+    if (selectable) {
+      const callAria = L('impact.remote.selectCallAria', { file: file.file, line: row.line });
+      const checkbox = h('input', {
+        type: 'checkbox',
+        class: 'row-check',
+        'data-remote-file': file.uid,
+        'data-remote-id': String(id),
+        'aria-label': callAria,
+        title: callAria,
+      });
+      checkbox.checked = !excluded;
+      checkbox.addEventListener('change', () => toggleRemoteRow(file, row, checkbox.checked));
+      lineCell.append(checkbox);
+    }
+    lineCell.append(h('span', { class: 'row-line-label', text: `L${row.line}` }));
+
+    const bodyCell = h('div', { class: 'row-body' });
+    const badge = remoteConfidenceBadge(file.uid, id);
+    if (badge) bodyCell.append(badge);
+    if (status === 'reordered' || status === 'renamed') {
+      bodyCell.append(
+        h('span', { class: 'row-before', text: row.before }),
+        h('span', { class: 'row-arrow', text: '→' }),
+        h('span', { class: 'row-after', text: row.after }),
+      );
+      if (status === 'renamed' && row.detail) {
+        bodyCell.append(h('span', { class: 'row-note', text: row.detail }));
+      }
+    } else if (status === 'skipped' || status === 'excluded') {
+      bodyCell.append(
+        h('span', { class: 'row-before', text: row.before }),
+        h('span', {
+          class: 'row-note',
+          text: `⚠ ${
+            row.detail ||
+            L(status === 'excluded' ? 'impact.excludedFallback' : 'impact.skippedFallback')
+          }`,
+        }),
+      );
+    } else {
+      bodyCell.append(h('span', { class: 'row-before', text: row.before }));
+    }
+
+    return h(
+      'div',
+      { class: `row${statusClass}`, role: 'listitem', 'data-remote-row': key },
+      lineCell,
+      bodyCell,
+    );
+  }
+
+  function remoteFileEl(file) {
+    const rows = Array.isArray(file.rows) ? file.rows : [];
+    const selectable = rows.filter(
+      (row) => row.selectable === true && Number.isInteger(Number(row.id)),
+    );
+    const head = h('div', { class: 'remote-file-head' });
+    if (selectable.length > 0) {
+      const chosen = selectable.filter(
+        (row) => !state.excludedRemote.has(remoteKey(file.uid, row.id)),
+      ).length;
+      const aria = L('impact.remote.selectFileAria', { file: file.file });
+      const check = h('input', {
+        type: 'checkbox',
+        class: 'row-check remote-file-check',
+        'data-remote-file': file.uid,
+        'aria-label': aria,
+        title: aria,
+      });
+      check.checked = chosen === selectable.length;
+      check.indeterminate = chosen > 0 && chosen < selectable.length;
+      check.addEventListener('change', () => toggleRemoteFile(file, check.checked));
+      head.append(check);
+    }
+    head.append(h('span', { class: 'remote-file-name', title: file.file, text: file.file }));
+    head.append(
+      h('span', {
+        class: 'remote-file-count',
+        text: L('impact.remote.fileCount', { count: rows.length }),
+      }),
+    );
+
+    const wrap = h('div', { class: 'remote-file', 'data-remote-uid': file.uid }, head);
+    rows.forEach((row) => wrap.append(remoteRowEl(file, row)));
+    return wrap;
+  }
+
+  function restoreRemoteFocus(focus) {
+    if (!focus || !focus.uid) return;
+    const body = $('remote-body');
+    const selector = focus.kind === 'file' ? '.remote-file-check' : '.row-check';
+    const target = Array.from(body.querySelectorAll(selector)).find(
+      (box) =>
+        box.dataset.remoteFile === focus.uid &&
+        (focus.kind === 'file' || box.dataset.remoteId === String(focus.id)),
+    );
+    if (target) target.focus();
+  }
+
+  function renderRemote() {
+    const section = $('remote');
+    const remote = state.remote || { status: 'off' };
+    const visible = remote.status !== 'off';
+    section.hidden = !visible;
+    if (!visible) return;
+
+    const open = state.remoteOpen !== false;
+    section.dataset.open = String(open);
+    $('remote-head').setAttribute('aria-expanded', String(open));
+    const body = $('remote-body');
+    body.hidden = !open;
+
+    // Keep keyboard focus on the checkbox the user just toggled, even when a
+    // validation round-trip re-renders the section.
+    const active = document.activeElement;
+    let focus = state.remoteFocus;
+    if (
+      !focus &&
+      active &&
+      body.contains(active) &&
+      active.classList &&
+      active.classList.contains('row-check')
+    ) {
+      focus = {
+        kind: active.classList.contains('remote-file-check') ? 'file' : 'row',
+        uid: active.dataset.remoteFile,
+        id: active.dataset.remoteId,
+      };
+    }
+    state.remoteFocus = null;
+
+    const status = remote.status || 'off';
+    const files = Array.isArray(state.remoteFiles) ? state.remoteFiles : [];
+    const stats = state.remoteStats || {};
+    const sites =
+      typeof stats.sites === 'number'
+        ? stats.sites
+        : files.reduce((sum, file) => sum + (Array.isArray(file.rows) ? file.rows.length : 0), 0);
+    const ready = status === 'ready';
+
+    $('remote-count').textContent =
+      ready && files.length > 0
+        ? L('impact.remote.count', { files: files.length, sites })
+        : '';
+    const banner = $('remote-banner');
+    banner.hidden = !(ready && files.length > 0);
+    if (!banner.hidden) banner.textContent = L('impact.remote.banner');
+
+    section.classList.toggle('is-scanning', status === 'scanning');
+    body.textContent = '';
+
+    if (status === 'scanning') {
+      body.append(
+        h(
+          'div',
+          { class: 'empty' },
+          h('span', { class: 'spinner', 'aria-hidden': 'true' }),
+          L('impact.remote.scanning'),
+        ),
+      );
+      return;
+    }
+    if (status === 'unsupported') {
+      body.append(h('div', { class: 'empty', text: L('impact.remote.unsupported') }));
+      return;
+    }
+    if (status === 'error') {
+      body.append(h('div', { class: 'empty', text: L('impact.remote.error') }));
+      return;
+    }
+    if (files.length === 0) {
+      body.append(h('div', { class: 'empty', text: L('impact.remote.empty') }));
+      return;
+    }
+
+    if (remote.truncated === true) {
+      body.append(h('div', { class: 'impact-note', text: L('impact.remote.truncated') }));
+    }
+    for (const file of files) body.append(remoteFileEl(file));
+    restoreRemoteFocus(focus);
+  }
+
+  function toggleRemoteRow(file, row, checked) {
+    if (row.selectable !== true) return;
+    const id = Number(row.id);
+    const key = remoteKey(file.uid, id);
+    if (checked) state.excludedRemote.delete(key);
+    else state.excludedRemote.add(key);
+    row.selected = checked;
+    state.remoteFocus = { kind: 'row', uid: file.uid, id };
+    renderRemote();
+    schedulePreview(0);
+  }
+
+  function toggleRemoteFile(file, checked) {
+    const rows = Array.isArray(file.rows) ? file.rows : [];
+    for (const row of rows) {
+      if (row.selectable !== true || !Number.isInteger(Number(row.id))) continue;
+      const key = remoteKey(file.uid, Number(row.id));
+      if (checked) state.excludedRemote.delete(key);
+      else state.excludedRemote.add(key);
+      row.selected = checked;
+    }
+    state.remoteFocus = { kind: 'file', uid: file.uid };
+    renderRemote();
+    schedulePreview(0);
+  }
+
+  /**
+   * The validation payload is authoritative for which remote rows exist. Keep
+   * the local exclusion set in sync, dropping ids that are no longer present.
+   */
+  function maintainRemoteExclusions() {
+    const known = new Set();
+    for (const file of state.remoteFiles) {
+      for (const row of Array.isArray(file.rows) ? file.rows : []) {
+        if (row.selectable !== true || !Number.isInteger(Number(row.id))) continue;
+        const key = remoteKey(file.uid, row.id);
+        known.add(key);
+        if (row.selected === false) state.excludedRemote.add(key);
+        else state.excludedRemote.delete(key);
+      }
+    }
+    for (const key of Array.from(state.excludedRemote)) {
+      if (!known.has(key)) state.excludedRemote.delete(key);
     }
   }
 
@@ -993,9 +1571,15 @@
     if (stats.returnTypeChanged) parts.push(L('host.summary.returnType'));
     if (stats.renamedParams) parts.push(L('host.summary.paramsRenamed', { count: stats.renamedParams }));
     if (stats.retypedParams) parts.push(L('host.summary.paramsRetyped', { count: stats.retypedParams }));
+    if (stats.paramsRemoved) parts.push(L('host.summary.paramsRemoved', { count: stats.paramsRemoved }));
+    if (stats.paramsAdded) parts.push(L('host.summary.paramsAdded', { count: stats.paramsAdded }));
     if (stats.paramOrderChanged) parts.push(L('host.summary.paramOrder'));
     if (stats.reorderedCalls) parts.push(L('host.summary.callsReordered', { count: stats.reorderedCalls }));
     return parts;
+  }
+
+  function remoteChanged() {
+    return Boolean(state.remoteStats && state.remoteStats.changed);
   }
 
   function renderSummary() {
@@ -1009,11 +1593,14 @@
       summary.textContent = L('summary.hint');
       return;
     }
-    if (!stats.changed) {
+    if (!stats.changed && !remoteChanged()) {
       summary.textContent = L('summary.none');
       return;
     }
     const parts = summaryParts(stats);
+    if (state.remoteStats && state.remoteStats.filesWithEdits > 0) {
+      parts.push(L('summary.remoteFiles', { files: state.remoteStats.filesWithEdits }));
+    }
     summary.textContent = parts.length
       ? L('summary.prefix', { parts: parts.join(' · ') })
       : L('summary.none');
@@ -1031,8 +1618,9 @@
 
   function renderButtons() {
     const apply = $('apply');
+    const diff = $('diff');
     const hasErrors = state.errors.length > 0;
-    const changed = Boolean(state.stats && state.stats.changed);
+    const changed = Boolean((state.stats && state.stats.changed) || remoteChanged());
     apply.disabled = state.busy || hasErrors || !changed || state.structureOnly;
     apply.title = state.structureOnly
       ? L('summary.structureOnly')
@@ -1042,6 +1630,17 @@
           ? L('apply.errors')
           : changed
             ? L('apply.ready')
+            : L('apply.none');
+
+    diff.disabled = state.busy || hasErrors || !changed || state.structureOnly;
+    diff.title = state.structureOnly
+      ? L('summary.structureOnly')
+      : state.busy
+        ? L('panel.applying')
+        : hasErrors
+          ? L('apply.errors')
+          : changed
+            ? L('panel.diffTitle')
             : L('apply.none');
   }
 
@@ -1069,6 +1668,7 @@
     renderStructure();
     renderMessages();
     renderImpact();
+    renderRemote();
     renderSummary();
     renderButtons();
     renderStatus();
@@ -1086,30 +1686,100 @@
   let previewTimer = null;
 
   function currentEdit() {
+    const entries = displayEntries();
     return {
       name: state.name,
       returnType: state.returnType,
-      params: state.params.map((param) => ({
-        id: param.id,
-        name: param.name,
-        type: param.type,
-      })),
+      params: entries.map((entry) =>
+        entry.kind === 'draft'
+          ? {
+              id: entry.draft.id,
+              name: entry.draft.name,
+              type: entry.draft.type,
+              defaultValue: entry.draft.defaultValue,
+              callArg: entry.draft.callArg,
+            }
+          : {
+              id: entry.param.id,
+              name: entry.param.name,
+              type: entry.param.type,
+            },
+      ),
+      removed: Array.from(state.removedParamIds)
+        .map((value) => Number(value))
+        .filter((value) => Number.isInteger(value))
+        .sort((a, b) => a - b),
     };
+  }
+
+  function currentExcluded() {
+    return Array.from(state.excludedCallIds)
+      .map((value) => Number(value))
+      .filter((value) => Number.isInteger(value))
+      .sort((a, b) => a - b);
+  }
+
+  function currentExcludedRemote() {
+    const out = [];
+    for (const key of state.excludedRemote) {
+      const sep = key.lastIndexOf(REMOTE_SEP);
+      if (sep < 0) continue;
+      const file = key.slice(0, sep);
+      const id = Number(key.slice(sep + 1));
+      if (!file || !Number.isInteger(id)) continue;
+      out.push({ file, id });
+    }
+    return out.sort((a, b) => (a.file === b.file ? a.id - b.id : a.file.localeCompare(b.file)));
+  }
+
+  function schedulePreview(delay = 80) {
+    if (previewTimer) clearTimeout(previewTimer);
+    previewTimer = setTimeout(() => {
+      previewTimer = null;
+      vscode.postMessage({
+        type: 'preview',
+        edited: currentEdit(),
+        excluded: currentExcluded(),
+        excludedRemote: currentExcludedRemote(),
+      });
+    }, delay);
   }
 
   function pushEdit() {
     render();
-    if (previewTimer) clearTimeout(previewTimer);
-    previewTimer = setTimeout(() => {
-      previewTimer = null;
-      vscode.postMessage({ type: 'preview', edited: currentEdit() });
-    }, 80);
+    schedulePreview();
+  }
+
+  function toggleCallSite(row, checkbox) {
+    if (!row.selectable) return;
+    const id = Number(row.id);
+    if (checkbox.checked) state.excludedCallIds.delete(id);
+    else state.excludedCallIds.add(id);
+    row.selected = checkbox.checked;
+    const rowEl = checkbox.closest('.row');
+    if (rowEl) rowEl.classList.toggle('is-excluded', !checkbox.checked);
+    schedulePreview(0);
   }
 
   function applyNow() {
     if ($('apply').disabled || state.busy) return;
     setBusy(true);
-    vscode.postMessage({ type: 'apply', edited: currentEdit() });
+    vscode.postMessage({
+      type: 'apply',
+      edited: currentEdit(),
+      excluded: currentExcluded(),
+      excludedRemote: currentExcludedRemote(),
+    });
+  }
+
+  function diffNow() {
+    if ($('diff').disabled || state.busy) return;
+    vscode.postMessage({
+      type: 'diff',
+      edited: currentEdit(),
+      excluded: currentExcluded(),
+      excludedRemote: currentExcludedRemote(),
+    });
   }
 
   window.addEventListener('message', (event) => {
@@ -1121,6 +1791,9 @@
       state.warnings = payload.warnings || [];
       state.previews = payload.previews || [];
       state.stats = payload.stats || null;
+      state.remoteFiles = Array.isArray(payload.remoteFiles) ? payload.remoteFiles : [];
+      state.remoteStats = payload.remoteStats || null;
+      maintainRemoteExclusions();
       if (typeof payload.signatureBefore === 'string' && payload.signatureBefore) {
         state.signatureBefore = payload.signatureBefore;
       }
@@ -1133,8 +1806,51 @@
       setBusy(false);
       renderMessages();
       renderImpact();
+      renderRemote();
       renderSummary();
       renderButtons();
+    } else if (message.type === 'remote') {
+      const payload = message.payload || {};
+      const status = payload.status || 'off';
+      state.remote = {
+        status,
+        scannedFiles: payload.scannedFiles,
+        candidateFiles: payload.candidateFiles,
+        totalSites: payload.totalSites,
+        truncated: payload.truncated === true,
+        error: payload.error || '',
+      };
+      state.remoteFiles = Array.isArray(payload.files) ? payload.files : [];
+      state.remoteStats = payload.stats || null;
+      if (status === 'scanning') {
+        // A new scan invalidates every previous row and checkbox.
+        state.excludedRemote.clear();
+        state.remoteConfidence.clear();
+      }
+      renderRemote();
+      renderSummary();
+      renderButtons();
+    } else if (message.type === 'remoteConfidence') {
+      const items =
+        message.payload && Array.isArray(message.payload.items)
+          ? message.payload.items
+          : [];
+      state.remoteConfidence = new Map(
+        items
+          .filter((item) => item && typeof item.file === 'string')
+          .map((item) => [remoteKey(item.file, item.id), item.level]),
+      );
+      renderRemote();
+    } else if (message.type === 'confidence') {
+      const items = message.payload && Array.isArray(message.payload.items)
+        ? message.payload.items
+        : [];
+      state.callConfidence = new Map(
+        items
+          .map((item) => [Number(item && item.id), item && item.level])
+          .filter((entry) => Number.isInteger(entry[0])),
+      );
+      renderImpact();
     } else if (message.type === 'busy') {
       setBusy(message.value === true);
     } else if (message.type === 'settings') {
@@ -1150,7 +1866,23 @@
       applyStaticStrings();
       render();
       // Re-run validation so core messages/impact details switch language too.
-      vscode.postMessage({ type: 'preview', edited: currentEdit() });
+      vscode.postMessage({
+        type: 'preview',
+        edited: currentEdit(),
+        excluded: currentExcluded(),
+        excludedRemote: currentExcludedRemote(),
+      });
+    } else if (message.type === 'removeParam') {
+      const payload = message.payload || {};
+      const paramId = Number(payload.paramId);
+      const index = state.params.findIndex((param) => Number(param.id) === paramId);
+      if (index < 0) return;
+      state.removedParamIds.add(paramId);
+      state.params.splice(index, 1);
+      const neighbor = state.params[index] || state.params[index - 1] || null;
+      state.focusKey = neighbor ? `p${neighbor.id}-name` : 'name';
+      render();
+      schedulePreview(0);
     } else if (message.type === 'notice') {
       setBusy(false);
       const host = $('messages');
@@ -1180,6 +1912,7 @@
   });
 
   $('cancel').addEventListener('click', () => vscode.postMessage({ type: 'cancel' }));
+  $('diff').addEventListener('click', diffNow);
   $('apply').addEventListener('click', applyNow);
   $('close').addEventListener('click', () => vscode.postMessage({ type: 'cancel' }));
 
@@ -1194,6 +1927,19 @@
     if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
       event.preventDefault();
       toggleImpact();
+    }
+  });
+
+  function toggleRemote() {
+    state.remoteOpen = !state.remoteOpen;
+    renderRemote();
+  }
+
+  $('remote-head').addEventListener('click', toggleRemote);
+  $('remote-head').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
+      event.preventDefault();
+      toggleRemote();
     }
   });
 

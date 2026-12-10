@@ -29,6 +29,9 @@ const LANGUAGE_TABLE = {
   dart: { family: 'generic', style: 'cpp', label: 'Dart' },
 };
 
+/** Language ids with a parser/tokenizer entry; used by the Code Action provider. */
+export const LANGUAGE_IDS = Object.freeze(Object.keys(LANGUAGE_TABLE));
+
 const CPP_RESERVED = new Set([
   'alignas', 'alignof', 'and', 'and_eq', 'asm', 'auto', 'bitand', 'bitor', 'bool', 'break', 'case',
   'catch', 'char', 'char8_t', 'char16_t', 'char32_t', 'class', 'compl', 'concept', 'const',
@@ -83,6 +86,79 @@ export function isValidIdentifier(name, info) {
   const pattern = info.family === 'cpp' ? /^[A-Za-z_][A-Za-z0-9_]*$/ : /^[A-Za-z_$][A-Za-z0-9_$]*$/;
   if (!pattern.test(name)) return false;
   return !info.reserved.has(name);
+}
+
+/** Languages without default arguments (C, Objective-C, Java, Go, ...). */
+const NO_DEFAULT_ARGUMENTS = new Set([
+  'c',
+  'objective-c',
+  'java',
+  'go',
+  'rust',
+  'swift',
+  'kotlin',
+  'dart',
+]);
+
+/** Can a new parameter carry `= value` in this language? */
+export function supportsParameterDefaults(info) {
+  if (!info) return false;
+  if (info.style === 'ts') return true;
+  if (info.family !== 'cpp') return false;
+  return !NO_DEFAULT_ARGUMENTS.has(info.id);
+}
+
+/**
+ * Languages whose parameter spelling the panel can produce safely.
+ *
+ * `Type name` languages are the C family plus Java / C# / Dart. TypeScript and
+ * JavaScript use `name: Type`. Go (`name Type`), Rust / Swift / Kotlin
+ * (`name: Type` but parsed through the C-family declarator rules) and PHP
+ * (`$name`) are deliberately excluded: appending a parameter there would spell
+ * it with the wrong grammar.
+ */
+const PARAM_ADDITION_LANGUAGES = new Set([
+  'c',
+  'cpp',
+  'cuda-cpp',
+  'objective-c',
+  'objective-cpp',
+  'java',
+  'csharp',
+  'dart',
+  'typescript',
+  'typescriptreact',
+  'javascript',
+  'javascriptreact',
+]);
+
+export function supportsParameterAddition(info) {
+  return Boolean(info && PARAM_ADDITION_LANGUAGES.has(info.id));
+}
+
+/**
+ * Validate a single default value or call-argument expression. This is not a
+ * full expression parser; it only guarantees that the snippet cannot escape
+ * the comma-separated list it is inserted into.
+ * @returns {string|null} error message, or null when fine
+ */
+export function validateExpressionText(text) {
+  const value = typeof text === 'string' ? text.trim() : '';
+  if (value.length === 0) return m('core.expr.empty');
+  if (value.includes(';')) return m('core.expr.semicolon');
+  if (value.includes('//') || value.includes('/*')) return m('core.expr.comment');
+  const stack = [];
+  const pairs = { '(': ')', '[': ']', '{': '}' };
+  for (const ch of value) {
+    if (pairs[ch]) stack.push(pairs[ch]);
+    else if (ch === ')' || ch === ']' || ch === '}') {
+      if (stack.pop() !== ch) return m('core.expr.bracketMismatch', { char: ch });
+    } else if (ch === ',' && stack.length === 0) {
+      return m('core.expr.comma');
+    }
+  }
+  if (stack.length > 0) return m('core.expr.unclosed');
+  return null;
 }
 
 /**

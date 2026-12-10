@@ -79,42 +79,91 @@ export function relocateDeclaration(text, langId, previous) {
  * Convert the webview payload into the planner's `edited` shape, dropping
  * anything malformed so a stale panel can never corrupt the document.
  *
+ * Parameters listed in `payload.removed` are explicit deletions; they are not
+ * re-added by the defensive survivor loop. Parameters with a negative id are
+ * pending additions: they keep their `defaultValue` / `callArg` and stay at the
+ * position the panel put them in (before a trailing variadic parameter).
+ *
  * @param {import('../core/signature.js').FunctionModel} model
- * @param {{name?:string, returnType?:string, params?:{id:number,name:string,type:string}[]}} payload
+ * @param {{name?:string, returnType?:string, params?:{id:number,name:string,type:string,defaultValue?:string,callArg?:string}[], removed?:number[]}} payload
  */
 export function toEdited(model, payload) {
   const seen = new Map();
-  const order = [];
+  const seenAdds = new Set();
+  const removed = new Set();
+  if (payload && Array.isArray(payload.removed)) {
+    for (const raw of payload.removed) {
+      const id = Number(raw);
+      if (Number.isInteger(id) && id >= 0 && id < model.params.length) removed.add(id);
+    }
+  }
+  const entries = [];
   const rawParams = payload && Array.isArray(payload.params) ? payload.params : [];
   for (const raw of rawParams) {
     const id = Number(raw && raw.id);
-    if (!Number.isInteger(id) || id < 0 || id >= model.params.length) continue;
-    if (seen.has(id)) continue;
+    if (!Number.isInteger(id)) continue;
+    if (id < 0) {
+      if (seenAdds.has(id)) continue;
+      seenAdds.add(id);
+      entries.push({
+        kind: 'add',
+        id,
+        name: typeof raw.name === 'string' ? raw.name : '',
+        type: typeof raw.type === 'string' ? raw.type : '',
+        defaultValue: typeof raw.defaultValue === 'string' ? raw.defaultValue : '',
+        callArg: typeof raw.callArg === 'string' ? raw.callArg : '',
+      });
+      continue;
+    }
+    if (id >= model.params.length) continue;
+    if (seen.has(id) || removed.has(id)) continue;
     seen.set(id, {
       name: typeof raw.name === 'string' ? raw.name : model.params[id].name,
       type: typeof raw.type === 'string' ? raw.type : model.params[id].type,
     });
-    order.push(id);
+    entries.push({ kind: 'orig', id });
   }
-  const params = order.map((id) => ({ id, name: seen.get(id).name, type: seen.get(id).type }));
-  // Defensive: a payload that lost a parameter keeps it at the end instead of
-  // silently deleting the parameter from the signature.
-  for (let id = 0; id < model.params.length; id++) {
-    if (!seen.has(id)) {
-      params.push({ id, name: model.params[id].name, type: model.params[id].type });
+  const params = [];
+  let survivorsAdded = false;
+  const addSurvivors = () => {
+    if (survivorsAdded) return;
+    survivorsAdded = true;
+    // Defensive: a payload that lost a parameter keeps it instead of silently
+    // deleting it from the signature. Missing survivors land after the entries
+    // the panel did send, but before pending additions.
+    for (let id = 0; id < model.params.length; id++) {
+      if (!seen.has(id) && !removed.has(id)) {
+        params.push({ id, name: model.params[id].name, type: model.params[id].type });
+      }
+    }
+  };
+  for (const entry of entries) {
+    if (entry.kind === 'add') {
+      addSurvivors();
+      params.push({
+        id: entry.id,
+        name: entry.name,
+        type: entry.type,
+        defaultValue: entry.defaultValue,
+        callArg: entry.callArg,
+      });
+    } else {
+      params.push({ id: entry.id, name: seen.get(entry.id).name, type: seen.get(entry.id).type });
     }
   }
+  addSurvivors();
   return {
     name: typeof payload?.name === 'string' ? payload.name : model.name,
     returnType: typeof payload?.returnType === 'string' ? payload.returnType : model.returnType.text,
     params,
+    removed: [...removed].sort((a, b) => a - b),
   };
 }
 
 /**
  * @param {ReturnType<typeof analyzeText> & {ok:true}} analysis
  * @param {{name:string,returnType:string,params:{id:number,name:string,type:string}[]}} edited
- * @param {{applyRecursivelyToCalls?:boolean}} [options]
+ * @param {{applyRecursivelyToCalls?:boolean, excludedCallSites?:number[]}} [options]
  */
 export function computePlan(analysis, edited, options = {}) {
   return buildPlan({
@@ -138,12 +187,17 @@ export function initialPreviews(analysis, maxItems) {
     const mapped = mapCallArguments(analysis.model, site, identity);
     const before = site.callText.replace(/\s+/g, ' ').trim();
     rows.push({
+      id: site.index,
       line: analysis.lineOf(site.nameStart),
       status: mapped.kind === 'skip' ? 'skipped' : 'unchanged',
       before,
       after: before,
       detail: mapped.kind === 'skip' ? mapped.detail : '',
       code: mapped.kind === 'skip' ? mapped.reason : 'none',
+      // The baseline signature is unchanged, so every row is informational;
+      // the plan flips `selectable` on as soon as reordering/renaming applies.
+      selected: true,
+      selectable: false,
     });
     if (rows.length >= maxItems * 4) break;
   }

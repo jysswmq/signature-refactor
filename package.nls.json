@@ -8,6 +8,7 @@
   "config.longPressMs.description": "How long (ms) to hold a parameter group before it can be dragged. Defaults to 200 ms.",
   "config.maxImpactItems.description": "Maximum number of affected call sites listed in the panel preview.",
   "config.applyRecursivelyToCalls.description": "Also reorder the arguments of every call site in the current file when applying. Disable to change only the declaration.",
+  "config.crossFileCallSites.description": "Scan the workspace for calls to the same function and include the reviewed ones in the same edit. Files are matched by name and argument count, capped at 120 files / 300 calls, and never written without being shown in the panel.",
   "config.typedefExtractPrompt.description": "Whether extracting a nested parameter into a typedef asks for the alias name. Set to never to apply the suggested name immediately.",
   "config.typedefExtractPrompt.always": "Show the alias name input box every time.",
   "config.typedefExtractPrompt.never": "Use the suggested alias name without prompting.",

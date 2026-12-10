@@ -63,7 +63,18 @@ const state = {
   maxImpactItems: 20,
   fileLine: 'src/demo.cpp:1',
   subtitle: 'src/demo.cpp:1 · int combine(Callback a, int b)',
-  previews: [{ line: 5, status: 'unchanged', before: 'combine(1, 2)', after: '', detail: '' }],
+  previews: [
+    {
+      id: 0,
+      line: 5,
+      status: 'unchanged',
+      before: 'combine(1, 2)',
+      after: '',
+      detail: '',
+      selected: true,
+      selectable: false,
+    },
+  ],
   warnings: [],
   structure: nestedHierarchy,
   structureEnabled: true,
@@ -103,13 +114,39 @@ window.acquireVsCodeApi = function () {
       if (msg.type === 'preview') {
         // Reply like the extension host does, so the buttons become enabled.
         setTimeout(function () {
+          const excluded = Array.isArray(msg.excluded) ? msg.excluded : [];
+          const isExcluded = excluded.indexOf(0) !== -1;
           window.postMessage({
             type: 'validation',
             payload: {
               errors: [],
               warnings: [],
-              previews: (msg.edited.params || []).length ? [{ line: 5, status: 'reordered', before: 'combine(1, 2)', after: 'combine(2, 1)', detail: '' }] : [],
-              stats: { changed: true, totalCalls: 1, reorderedCalls: 1, skippedCalls: 0, nameChanged: true, returnTypeChanged: false, renamedParams: 0, retypedParams: 0, paramOrderChanged: true, editCount: 3 },
+              previews: (msg.edited.params || []).length ? [{
+                id: 0,
+                line: 5,
+                status: isExcluded ? 'excluded' : 'reordered',
+                before: 'combine(1, 2)',
+                after: isExcluded ? 'combine(1, 2)' : 'combine(2, 1)',
+                detail: isExcluded ? '未勾选 — 此处调用保持原样' : '',
+                code: isExcluded ? 'excluded' : 'reorder',
+                selected: !isExcluded,
+                selectable: true,
+              }] : [],
+              stats: {
+                changed: true,
+                totalCalls: 1,
+                reorderedCalls: isExcluded ? 0 : 1,
+                renamedCalls: 0,
+                skippedCalls: 0,
+                excludedCalls: isExcluded ? 1 : 0,
+                nameChanged: true,
+                returnTypeChanged: false,
+                renamedParams: 0,
+                retypedParams: 0,
+                paramOrderChanged: true,
+                editCount: 3,
+              },
+              excluded: excluded,
               signature: '',
             },
           }, '*');
@@ -142,6 +179,27 @@ window.addEventListener('load', async function () {
   );
   impactHead.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
   check('Space expands it again', impactHead.getAttribute('aria-expanded') === 'true');
+
+  // 0b2. host confidence decorates the call site without changing selection
+  window.postMessage(
+    { type: 'confidence', payload: { items: [{ id: 0, level: 'semantic' }] } },
+    '*',
+  );
+  await wait(20);
+  const confidenceBadge = $('#impact-body .row-confidence');
+  check(
+    'semantic confidence is shown as a localized badge',
+    confidenceBadge &&
+      confidenceBadge.textContent === '语义' &&
+      confidenceBadge.classList.contains('is-semantic') &&
+      confidenceBadge.getAttribute('title').length > 0,
+    confidenceBadge && confidenceBadge.textContent,
+  );
+  check(
+    'confidence alone does not create a selection checkbox',
+    $('#impact-body .row-check') === null,
+    'boot rows are not selectable',
+  );
 
   // 0c. the multi-level structure tree renders, folds and keeps focus
   const tree = $('#structure');
@@ -291,9 +349,10 @@ window.addEventListener('load', async function () {
     reordered && JSON.stringify(reordered.edited.params.map(function (p) { return p.id; })),
   );
 
-  // 5. the host reply enabled the apply button
+  // 5. the host reply enabled the apply and diff buttons
   await wait(100);
   check('apply button enabled after validation', $('#apply').disabled === false);
+  check('diff button enabled after validation', $('#diff').disabled === false);
 
   // 6. applying sends the edited payload
   $('#apply').click();
@@ -318,6 +377,51 @@ window.addEventListener('load', async function () {
     $('#panel-card').getAttribute('aria-busy') === 'false' && $('#apply').disabled === false,
   );
 
+  // 6c. unchecking a call site excludes it from preview/apply and keeps focus
+  const callCheckbox = $('#impact-body .row-check');
+  check('selectable call sites expose a checkbox', !!callCheckbox);
+  callCheckbox.focus();
+  callCheckbox.click();
+  await wait(50);
+  const toggledPreview = sent.filter(function (m) { return m.type === 'preview'; }).pop();
+  check(
+    'unchecking sends the excluded call-site id',
+    toggledPreview &&
+      Array.isArray(toggledPreview.excluded) &&
+      toggledPreview.excluded.length === 1 &&
+      toggledPreview.excluded[0] === 0,
+    toggledPreview && JSON.stringify(toggledPreview.excluded),
+  );
+  const excludedRow = $('#impact-body .row.is-excluded');
+  check(
+    'the unchecked row is marked and left unchecked',
+    !!excludedRow && excludedRow.querySelector('.row-check').checked === false,
+  );
+  check(
+    'the header reports the unchecked call site',
+    $('#impact-count').textContent.indexOf('1 处未勾选') !== -1,
+    $('#impact-count').textContent,
+  );
+  check(
+    'focus returns to the checkbox after host validation',
+    document.activeElement &&
+      document.activeElement.classList.contains('row-check') &&
+      document.activeElement.dataset.callId === '0',
+    document.activeElement && document.activeElement.className,
+  );
+
+  // 6d. the full-file diff carries the same selection and never applies
+  $('#diff').click();
+  await wait(10);
+  const diffMessage = sent.filter(function (m) { return m.type === 'diff'; }).pop();
+  check(
+    'diff sends the edit and the current exclusions',
+    diffMessage &&
+      diffMessage.edited.params.map(function (p) { return p.id; }).join(',') === '1,0' &&
+      JSON.stringify(diffMessage.excluded) === '[0]',
+    diffMessage && JSON.stringify(diffMessage.excluded),
+  );
+
   // 7. Esc outside an editor cancels
   document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
   await wait(10);
@@ -325,6 +429,10 @@ window.addEventListener('load', async function () {
 
   // 8. long-press drag (the pointer path) reorders the groups
   await wait(200);
+  // The checkbox focus above may have scrolled the page; bring the prototype
+  // back into view before taking its screen coordinates.
+  window.scrollTo(0, 0);
+  await wait(20);
   const dragFrom = document.querySelectorAll('#proto .group')[0];
   const fromRect = dragFrom.getBoundingClientRect();
   dragFrom.dispatchEvent(new PointerEvent('pointerdown', {
@@ -371,6 +479,12 @@ window.addEventListener('load', async function () {
 
   const heading = document.querySelector('.title [data-i18n="panel.heading"]');
   check('settings message switches the static text language', heading.textContent === 'Refactor function signature', heading.textContent);
+  check(
+    'diff button follows the language switch',
+    $('#diff').textContent === 'Preview diff' &&
+      $('#diff').getAttribute('title') === 'Compare the full file before and after applying',
+    $('#diff').textContent,
+  );
   check(
     'hierarchy title follows the language switch',
     $('#structure-head .tree-title').textContent === 'Function structure',

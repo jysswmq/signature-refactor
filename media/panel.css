@@ -382,6 +382,74 @@ body[data-sr-theme="highContrast"] {
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--sr-accent) 30%, transparent);
 }
 
+/* Per-parameter deletion, kept compact so it does not disturb drag reorder. */
+.delete-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
+  min-width: 20px;
+  min-height: 22px;
+  margin: 0 1px;
+  padding: 0 4px;
+  border: 1px solid transparent;
+  border-radius: var(--sr-radius-sm);
+  background: transparent;
+  color: var(--vscode-descriptionForeground, currentColor);
+  font: inherit;
+  font-size: 1.05em;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+}
+
+.delete-btn:hover {
+  color: var(--vscode-errorForeground, #f48771);
+  border-color: color-mix(in srgb, var(--vscode-errorForeground, #f48771) 55%, transparent);
+  background: color-mix(in srgb, var(--vscode-errorForeground, #f48771) 14%, transparent);
+}
+
+.delete-btn:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder, var(--sr-accent));
+  outline-offset: 2px;
+  border-color: var(--vscode-errorForeground, #f48771);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--vscode-errorForeground, #f48771) 28%, transparent);
+}
+
+/* Add-parameter affordance next to the closing parenthesis. */
+.add-param-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
+  min-width: 22px;
+  min-height: 22px;
+  margin-left: 4px;
+  padding: 0 6px;
+  border: 1px dashed color-mix(in srgb, var(--sr-accent) 60%, transparent);
+  border-radius: var(--sr-radius-sm);
+  background: transparent;
+  color: var(--sr-accent);
+  font: inherit;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+}
+
+.add-param-btn:hover {
+  color: var(--vscode-button-foreground, #ffffff);
+  background: var(--sr-accent);
+  border-color: var(--sr-accent);
+}
+
+.add-param-btn:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder, var(--sr-accent));
+  outline-offset: 2px;
+  border-color: var(--sr-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--sr-accent) 30%, transparent);
+}
+
 .placeholder {
   font-style: italic;
   color: var(--vscode-descriptionForeground, currentColor);
@@ -491,6 +559,32 @@ body[data-sr-theme="highContrast"] {
   border: 1px dashed var(--sr-accent);
   background: color-mix(in srgb, var(--sr-accent) 6%, transparent);
   opacity: 0.55;
+}
+
+/* Pending additions reuse the group layout without drag affordances. */
+.group.is-new {
+  cursor: default;
+  border-color: color-mix(in srgb, var(--sr-accent) 65%, transparent);
+  background: color-mix(in srgb, var(--sr-accent) 7%, transparent);
+  touch-action: auto;
+}
+
+.group.is-new:hover {
+  border-style: dashed;
+  border-color: var(--sr-accent);
+}
+
+.group.is-new .grip {
+  display: none;
+}
+
+.chip-default {
+  border-style: dashed;
+}
+
+.chip-call {
+  border-color: color-mix(in srgb, var(--sr-accent) 45%, transparent);
+  background: color-mix(in srgb, var(--sr-accent) 6%, transparent);
 }
 
 body.is-dragging {
@@ -880,8 +974,56 @@ body.is-dragging {
 }
 
 .row-line {
+  display: flex;
+  align-items: center;
+  gap: var(--sr-space-1);
   color: var(--vscode-descriptionForeground, currentColor);
   white-space: nowrap;
+}
+
+.row-check {
+  flex: none;
+  inline-size: 14px;
+  block-size: 14px;
+  margin: 0;
+  accent-color: var(--sr-accent, var(--vscode-focusBorder, #0a84ff));
+  cursor: pointer;
+}
+
+.row-check:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder, var(--sr-accent));
+  outline-offset: 2px;
+}
+
+.row-line-label {
+  line-height: 1.5;
+}
+
+.row-confidence {
+  display: inline-block;
+  margin-right: var(--sr-space-2);
+  padding: 0 6px;
+  border: 1px solid color-mix(in srgb, currentColor 28%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, currentColor 9%, transparent);
+  font-family: var(--sr-font-family, var(--vscode-font-family, sans-serif));
+  font-size: var(--sr-font-caption);
+  line-height: 1.7;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  vertical-align: 0.1em;
+}
+
+.row-confidence.is-semantic {
+  color: var(--vscode-testing-iconPassed, var(--vscode-charts-green, #2e9e5b));
+}
+
+.row-confidence.is-unverified {
+  color: var(--vscode-descriptionForeground, currentColor);
+}
+
+.row-confidence.is-mismatch {
+  color: var(--vscode-editorWarning-foreground, var(--vscode-charts-orange, #c77c02));
 }
 
 .row-body {
@@ -919,9 +1061,82 @@ body.is-dragging {
   opacity: 0.85;
 }
 
+.row.is-excluded {
+  background: color-mix(in srgb, var(--vscode-editorWarning-foreground, currentColor) 5%, transparent);
+}
+
+.row.is-excluded .row-before {
+  color: var(--vscode-descriptionForeground, currentColor);
+  opacity: 0.65;
+}
+
+.row.is-renamed .row-after {
+  color: var(--sr-accent, var(--vscode-textLink-foreground, currentColor));
+}
+
 .empty {
   padding: var(--sr-space-3);
   font-size: var(--sr-font-meta);
+  color: var(--vscode-descriptionForeground, currentColor);
+}
+
+.impact.is-scanning .empty {
+  display: flex;
+  align-items: center;
+  gap: var(--sr-space-2);
+}
+
+/* ---------------- project layer: other files ---------------- */
+
+.impact-banner {
+  border-top: 1px solid var(--sr-line);
+  padding: var(--sr-space-2) var(--sr-space-3);
+  background: color-mix(in srgb, var(--vscode-editorWarning-foreground, currentColor) 6%, transparent);
+  color: var(--vscode-descriptionForeground, currentColor);
+  font-size: var(--sr-font-caption);
+  line-height: 1.5;
+}
+
+.impact-note {
+  padding: var(--sr-space-2) var(--sr-space-3);
+  border-top: 1px solid var(--sr-line);
+  color: var(--vscode-editorWarning-foreground, currentColor);
+  font-size: var(--sr-font-caption);
+  line-height: 1.5;
+}
+
+.remote-file-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sr-space-2);
+  min-width: 0;
+  padding: var(--sr-space-2) var(--sr-space-3);
+  border-top: 1px solid var(--sr-line);
+  background: var(--sr-surface);
+  font-size: var(--sr-font-meta);
+  font-weight: 600;
+}
+
+.remote-file:first-child .remote-file-head {
+  border-top: 0;
+}
+
+.remote-file-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: ltr;
+  font-family: var(--sr-code-font-family, var(--vscode-editor-font-family, monospace));
+  font-size: var(--sr-code-font-size, var(--sr-font-meta));
+}
+
+.remote-file-count {
+  flex: none;
+  margin-left: auto;
+  font-weight: 400;
+  font-size: var(--sr-font-caption);
   color: var(--vscode-descriptionForeground, currentColor);
 }
 
@@ -1192,6 +1407,18 @@ kbd {
     min-height: 44px;
   }
 
+  .delete-btn {
+    min-width: 36px;
+    min-height: 44px;
+    font-size: 1.2em;
+  }
+
+  .add-param-btn {
+    min-width: 36px;
+    min-height: 44px;
+    font-size: 1.2em;
+  }
+
   .tree-row {
     min-height: 44px;
     align-items: center;
@@ -1201,6 +1428,11 @@ kbd {
     width: 32px;
     height: 32px;
     margin-top: 0;
+  }
+
+  .row-check {
+    inline-size: 20px;
+    block-size: 20px;
   }
 }
 

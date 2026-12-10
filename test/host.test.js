@@ -5,8 +5,9 @@ import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { FakeDocument, Uri, fireConfigurationChange, host, resetHost } from './fake-vscode.js';
+import { FakeDocument, Range, Uri, fireConfigurationChange, host, resetHost } from './fake-vscode.js';
 import { readFixture } from './fixtures.js';
+import { analyzeText, toEdited } from '../src/host/session.js';
 
 const root = resolve(import.meta.dirname, '..');
 const bundlePath = resolve(root, 'test/.tmp/host.mjs');
@@ -64,6 +65,56 @@ function bootState(fake) {
 function lastValidation() {
   const posted = (host.posted || []).filter((message) => message.type === 'validation');
   return posted[posted.length - 1];
+}
+
+/** Let fire-and-forget webview messages (confidence) settle. */
+function flush() {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+/** Open the active file inside a fake workspace containing `remoteSpecs`. */
+function openWorkspace(activeText, remoteSpecs, options = {}) {
+  resetHost();
+  const languageId = options.languageId || 'cpp';
+  const document = new FakeDocument({
+    text: activeText,
+    languageId,
+    fileName: options.fileName || '/ws/combine.cpp',
+  });
+  const remotes = remoteSpecs.map(
+    (spec) =>
+      new FakeDocument({
+        text: spec.text,
+        languageId: spec.languageId || languageId,
+        fileName: spec.fileName,
+      }),
+  );
+  host.documents = [document, ...remotes];
+  const needle = options.needle || 'int combine';
+  const index = document.text.indexOf(needle);
+  assert.ok(index >= 0, 'active fixture contains the function name');
+  const words = [...needle.matchAll(/[A-Za-z_$][A-Za-z0-9_$]*/g)];
+  const offset = index + words[words.length - 1].index;
+  host.activeTextEditor = { document, selection: { active: document.positionAt(offset) } };
+  host.workspaceFolders = [{ uri: Uri.file(options.root || '/ws'), name: 'ws', index: 0 }];
+  // findFiles normally includes the active file; the scanner must skip it.
+  host.findFilesResult = [document.uri, ...remotes.map((remote) => remote.uri)];
+  if (options.config) host.config = { ...options.config };
+  extension.activate(context);
+  return { document, remotes, host };
+}
+
+/** Wait until the last message of `type` satisfies `predicate`. */
+async function waitForPosted(fake, type, predicate, timeout = 1500) {
+  const started = Date.now();
+  while (Date.now() - started < timeout) {
+    const messages = (fake.posted || []).filter((message) => message.type === type);
+    if (messages.length > 0 && (!predicate || predicate(messages[messages.length - 1]))) {
+      return messages[messages.length - 1];
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error(`timed out waiting for a ${type} message`);
 }
 
 const CPP_SOURCE = [
@@ -142,6 +193,187 @@ test('preview message returns validation with call-site impact', async () => {
   assert.equal(validation.payload.stats.reorderedCalls, 2);
   assert.equal(validation.payload.previews.length, 2);
   assert.equal(validation.payload.previews[0].after, 'combine(2, 1)');
+});
+
+test('unchecked call sites stay untouched in the diff and in apply', async () => {
+  const { document, host: fake } = openOn(CPP_SOURCE, 'int combine');
+  await runCommand();
+
+  const edited = {
+    name: 'combine',
+    returnType: 'int',
+    params: [
+      { id: 1, name: 'b', type: 'int' },
+      { id: 0, name: 'a', type: 'int' },
+    ],
+  };
+  await fake.messageHandler({ type: 'preview', edited, excluded: [1, 99, -1, 'x'] });
+
+  const validation = lastValidation();
+  assert.deepEqual(validation.payload.excluded, [1], 'stale/invalid ids are dropped');
+  assert.equal(validation.payload.stats.reorderedCalls, 1);
+  assert.equal(validation.payload.stats.excludedCalls, 1);
+  const excludedRow = validation.payload.previews.find((row) => row.id === 1);
+  assert.equal(excludedRow.status, 'excluded');
+  assert.equal(excludedRow.selected, false);
+  assert.equal(excludedRow.selectable, true);
+  assert.ok(
+    validation.payload.warnings.some((warning) => /未勾选/.test(warning.message)),
+    'the user is warned that a call site is intentionally left alone',
+  );
+
+  await fake.messageHandler({ type: 'diff', edited, excluded: [1] });
+  assert.ok(fake.diffCalls && fake.diffCalls.length === 1, 'vscode.diff was opened');
+  assert.match(fake.diffCalls[0].title, /combine/);
+  const provider = fake.contentProviders.get('signature-refactor-preview');
+  assert.ok(provider, 'virtual document provider registered');
+  const before = provider.provideTextDocumentContent(fake.diffCalls[0].left);
+  const after = provider.provideTextDocumentContent(fake.diffCalls[0].right);
+  assert.equal(before, CPP_SOURCE, 'the left side is the untouched file');
+  assert.match(after, /combine\(2, 1\)/, 'selected call site reordered');
+  assert.match(after, /combine\(3, 4\)/, 'unchecked call site unchanged');
+  assert.equal(document.text, CPP_SOURCE, 'opening a diff never writes to the document');
+
+  await fake.messageHandler({ type: 'apply', edited, excluded: [1] });
+  assert.match(document.text, /combine\(2, 1\)/);
+  assert.match(document.text, /combine\(3, 4\)/);
+  assert.ok(
+    (fake.warningMessages || []).some((message) => /未勾选/.test(message)),
+    'the apply warning mentions the skipped selection',
+  );
+  assert.equal(fake.disposed, true);
+});
+
+test('labels call sites with language-server confidence', async () => {
+  const { document, host: fake } = openOn(CPP_SOURCE, 'int combine');
+  const declarationName = document.text.indexOf('int combine') + 'int '.length;
+  const firstCall = document.text.indexOf('combine(1, 2)');
+  const secondCall = document.text.indexOf('combine(3, 4)');
+  fake.definitionHandler = (uri, position) => {
+    const offset = document.offsetAt(position);
+    if (offset === firstCall) {
+      return [
+        {
+          uri: document.uri,
+          range: new Range(
+            document.positionAt(declarationName),
+            document.positionAt(declarationName + 'combine'.length),
+          ),
+        },
+      ];
+    }
+    if (offset === secondCall) {
+      return [
+        {
+          uri: document.uri,
+          range: new Range(document.positionAt(0), document.positionAt(0)),
+        },
+      ];
+    }
+    return [];
+  };
+
+  await runCommand();
+  await flush();
+
+  const confidence = (fake.posted || [])
+    .filter((message) => message.type === 'confidence')
+    .map((message) => message.payload.items);
+  const items = confidence.find((list) =>
+    list.some((item) => item.level === 'semantic'),
+  );
+  assert.ok(items, 'confidence message posted');
+  assert.deepEqual(
+    items.map((item) => [item.id, item.level]),
+    [
+      [0, 'semantic'],
+      [1, 'mismatch'],
+    ],
+  );
+  assert.ok(
+    (fake.definitionCalls || []).length >= 2,
+    'the definition provider was asked about each call site',
+  );
+});
+
+test('offers the signature refactor as a code action on the declaration', async () => {
+  const { document, host: fake } = openOn(CPP_SOURCE, 'int combine');
+  const registration = (fake.codeActionProviders || [])[0];
+  assert.ok(registration, 'code action provider registered');
+  assert.ok(
+    registration.selector.some((filter) => filter.language === 'cpp'),
+    'provider covers C++',
+  );
+  assert.equal(
+    registration.metadata.providedCodeActionKinds[0].value,
+    'refactor.rewrite',
+  );
+
+  const offset = document.text.indexOf('combine');
+  const actions = registration.provider.provideCodeActions(
+    document,
+    new Range(document.positionAt(offset), document.positionAt(offset)),
+    {},
+    { isCancellationRequested: false },
+  );
+
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].kind.value, 'refactor.rewrite');
+  assert.equal(actions[0].command.command, 'signatureRefactor.open');
+  assert.equal(actions[0].command.title, actions[0].title);
+  assert.match(actions[0].title, /编辑函数签名/);
+});
+
+test('no code action on call sites, whitespace, or unrelated identifiers', async () => {
+  const { document, host: fake } = openOn(CPP_SOURCE, 'int combine');
+  const registration = (fake.codeActionProviders || [])[0];
+  const codeActionsAt = (offset) =>
+    registration.provider.provideCodeActions(
+      document,
+      new Range(document.positionAt(offset), document.positionAt(offset)),
+      {},
+      { isCancellationRequested: false },
+    );
+
+  const callOffset = document.text.indexOf('combine(1, 2)');
+  assert.deepEqual(codeActionsAt(callOffset), [], 'call sites stay unadvertised');
+
+  const whitespace = document.text.indexOf('  int total');
+  assert.deepEqual(codeActionsAt(whitespace), [], 'whitespace has no word');
+
+  const local = document.text.indexOf('total = a - b');
+  assert.deepEqual(codeActionsAt(local), [], 'a local variable is not a signature');
+
+  const cancelled = registration.provider.provideCodeActions(
+    document,
+    new Range(document.positionAt(document.text.indexOf('combine')), document.positionAt(document.text.indexOf('combine'))),
+    {},
+    { isCancellationRequested: true },
+  );
+  assert.deepEqual(cancelled, []);
+});
+
+test('code action title follows the configured locale', async () => {
+  resetHost();
+  host.language = 'en';
+  const document = new FakeDocument({ text: CPP_SOURCE });
+  host.documents = [document];
+  const nameOffset = document.text.indexOf('combine');
+  host.activeTextEditor = {
+    document,
+    selection: { active: document.positionAt(nameOffset) },
+  };
+  extension.activate(context);
+
+  const registration = host.codeActionProviders[0];
+  const actions = registration.provider.provideCodeActions(
+    document,
+    new Range(document.positionAt(nameOffset), document.positionAt(nameOffset)),
+    {},
+    { isCancellationRequested: false },
+  );
+  assert.equal(actions.length, 1);
+  assert.match(actions[0].title, /Edit function signature/);
 });
 
 test('apply rewrites declaration, body and every call site', async () => {
@@ -712,4 +944,457 @@ test('showHierarchy=false hides the section but expandHierarchy still opens it',
   assert.equal(state.structureOpen, true);
   assert.equal(state.structureForced, false);
   assert.equal(state.structure.nestedCount, 2);
+});
+
+test('deleting an unused parameter needs no confirmation', async () => {
+  const text = [
+    'int combine(int a, int b) {',
+    '  return a;',
+    '}',
+    'void use() {',
+    '  combine(1, 2);',
+    '}',
+    '',
+  ].join('\n');
+  const { host: fake } = openOn(text, 'int combine');
+  await runCommand();
+
+  const boot = bootState(fake);
+  assert.ok(boot.params.every((param) => param.canDelete === true), 'both parameters expose deletion');
+
+  await fake.messageHandler({ type: 'deleteParam', paramId: 1 });
+  assert.equal(fake.warningCalls, undefined, 'an unused parameter is removed without a prompt');
+  const posted = (fake.posted || []).filter((message) => message.type === 'removeParam');
+  assert.equal(posted.length, 1);
+  assert.deepEqual(posted[0].payload, { paramId: 1 });
+});
+
+test('deleting a used parameter asks first and cancel is a no-op', async () => {
+  const { host: fake } = openOn(CPP_SOURCE, 'int combine');
+  await runCommand();
+
+  fake.warningHandler = () => undefined;
+  await fake.messageHandler({ type: 'deleteParam', paramId: 1 });
+
+  assert.equal(fake.warningCalls.length, 1);
+  const warning = fake.warningCalls[0];
+  assert.match(warning.message, /“b”/);
+  assert.match(warning.message, /1 次/);
+  assert.deepEqual(warning.items, ['删除形参']);
+  assert.equal(warning.options.modal, true);
+  assert.equal(
+    (fake.posted || []).some((message) => message.type === 'removeParam'),
+    false,
+    'cancel leaves the webview untouched',
+  );
+
+  fake.warningHandler = () => '删除形参';
+  await fake.messageHandler({ type: 'deleteParam', paramId: 1 });
+  const posted = (fake.posted || []).filter((message) => message.type === 'removeParam');
+  assert.equal(posted.length, 1);
+  assert.deepEqual(posted[0].payload, { paramId: 1 });
+});
+
+test('preview and apply delete a confirmed parameter everywhere', async () => {
+  const { document, host: fake } = openOn(CPP_SOURCE, 'int combine');
+  await runCommand();
+
+  const edited = {
+    name: 'combine',
+    returnType: 'int',
+    params: [{ id: 0, name: 'a', type: 'int' }],
+    removed: [1],
+  };
+
+  await fake.messageHandler({ type: 'preview', edited });
+  const validation = lastValidation();
+  assert.equal(validation.payload.stats.paramsRemoved, 1);
+  assert.equal(validation.payload.stats.paramOrderChanged, false);
+  assert.match(validation.payload.signature, /int combine\(int a\)/);
+  const rows = validation.payload.previews.filter((row) => row.selectable);
+  assert.equal(rows.length, 2);
+  assert.ok(rows.every((row) => row.after === 'combine(1)' || row.after === 'combine(3)'));
+
+  await fake.messageHandler({ type: 'apply', edited });
+  assert.match(document.text, /int combine\(int a\) \{/);
+  assert.match(document.text, /combine\(1\)/);
+  assert.match(document.text, /combine\(3\)/);
+  assert.equal(fake.applyEditCalls, 1, 'one atomic WorkspaceEdit');
+  assert.ok(
+    (fake.statusBarMessages || []).some((message) => /删除 1 个形参/.test(message)),
+    'the status bar reports the removal',
+  );
+  assert.equal(fake.disposed, true);
+});
+
+test('deleting an unused variadic parameter warns about extra arguments', async () => {
+  const text = 'void log(const char *fmt, ...) {}\nvoid use() { log("%d", 1, 2); }\n';
+  const { host: fake } = openOn(text, 'void log');
+  await runCommand();
+
+  fake.warningHandler = () => undefined;
+  await fake.messageHandler({ type: 'deleteParam', paramId: 1 });
+  assert.equal(fake.warningCalls.length, 1);
+  assert.match(fake.warningCalls[0].message, /可变参数/);
+  assert.deepEqual(fake.warningCalls[0].items, ['删除形参']);
+  assert.equal(
+    (fake.posted || []).some((message) => message.type === 'removeParam'),
+    false,
+  );
+});
+
+
+/* ------------------------------------------------------------------ */
+/* adding parameters                                                   */
+/* ------------------------------------------------------------------ */
+
+test('boot state exposes parameter addition and default support', async () => {
+  const cpp = openOn(CPP_SOURCE, 'int combine');
+  await runCommand();
+  const cppBoot = bootState(cpp.host);
+  assert.equal(cppBoot.canAddParam, true);
+  assert.equal(cppBoot.defaultsEnabled, true);
+
+  const javaSource = 'int combine(int a, int b) {\n  return a;\n}\n';
+  const java = openOn(javaSource, 'int combine', { languageId: 'java', fileName: '/ws/Demo.java' });
+  await runCommand();
+  const javaBoot = bootState(java.host);
+  assert.equal(javaBoot.canAddParam, true, 'Java uses the same list shape');
+  assert.equal(javaBoot.defaultsEnabled, false, 'Java has no default arguments');
+});
+
+test('previewing an added defaulted parameter leaves calls untouched', async () => {
+  const { host: fake } = openOn(CPP_SOURCE, 'int combine');
+  await runCommand();
+
+  await fake.messageHandler({
+    type: 'preview',
+    edited: {
+      name: 'combine',
+      returnType: 'int',
+      params: [
+        { id: 0, name: 'a', type: 'int' },
+        { id: 1, name: 'b', type: 'int' },
+        { id: -1, name: 'x', type: 'int', defaultValue: '0', callArg: '' },
+      ],
+    },
+  });
+  const validation = lastValidation();
+  assert.equal(validation.payload.stats.paramsAdded, 1);
+  assert.equal(validation.payload.stats.reorderedCalls, 0);
+  assert.equal(validation.payload.signature, 'int combine(int a, int b, int x = 0)');
+  assert.equal(
+    validation.payload.previews.filter((row) => row.selectable).length,
+    0,
+    'calls that only rely on the default are not rewritten',
+  );
+  assert.equal(validation.payload.errors.length, 0);
+});
+
+test('applying an added required parameter atomically updates declaration and calls', async () => {
+  const { document, host: fake } = openOn(CPP_SOURCE, 'int combine');
+  await runCommand();
+
+  const edited = {
+    name: 'combine',
+    returnType: 'int',
+    params: [
+      { id: 0, name: 'a', type: 'int' },
+      { id: 1, name: 'b', type: 'int' },
+      { id: -1, name: 'trace', type: 'const char *', callArg: '"demo"' },
+    ],
+  };
+
+  await fake.messageHandler({ type: 'apply', edited });
+  assert.match(document.text, /int combine\(int a, int b, const char \*trace\) \{/);
+  assert.match(document.text, /combine\(1, 2, "demo"\)/);
+  assert.match(document.text, /combine\(3, 4, "demo"\)/);
+  assert.equal(fake.applyEditCalls, 1, 'one atomic WorkspaceEdit');
+  assert.equal(fake.lastWorkspaceEdit.entries.length, 3, 'declaration plus both calls');
+  assert.ok(
+    (fake.statusBarMessages || []).some((message) => /新增 1 个形参/.test(message)),
+    'the status bar reports the addition',
+  );
+  assert.equal(fake.disposed, true);
+});
+
+test('an empty draft is rejected with a validation message', async () => {
+  const { host: fake } = openOn(CPP_SOURCE, 'int combine');
+  await runCommand();
+
+  await fake.messageHandler({
+    type: 'preview',
+    edited: {
+      name: 'combine',
+      returnType: 'int',
+      params: [
+        { id: 0, name: 'a', type: 'int' },
+        { id: 1, name: 'b', type: 'int' },
+        { id: -1, name: '', type: '', defaultValue: '', callArg: '' },
+      ],
+    },
+  });
+  const validation = lastValidation();
+  assert.ok(
+    validation.payload.errors.some((error) => error.message === '新形参必须有名字'),
+    JSON.stringify(validation.payload.errors),
+  );
+});
+
+test('toEdited keeps additions and inserts defensive survivors before them', () => {
+  const text = 'void f(int a, int b);\n';
+  const analysis = analyzeText(text, text.indexOf('f('), 'cpp');
+  assert.equal(analysis.ok, true);
+
+  const edited = toEdited(analysis.model, {
+    name: 'f',
+    returnType: 'void',
+    params: [
+      { id: 0, name: 'a', type: 'int' },
+      { id: -1, name: 'x', type: 'int', defaultValue: '0', callArg: '1' },
+    ],
+  });
+  assert.deepEqual(
+    edited.params.map((param) => param.id),
+    [0, 1, -1],
+    'the missing survivor lands before the addition',
+  );
+  assert.equal(edited.params[2].defaultValue, '0');
+  assert.equal(edited.params[2].callArg, '1');
+
+  const deduped = toEdited(analysis.model, {
+    name: 'f',
+    returnType: 'void',
+    params: [
+      { id: -1, name: 'x', type: 'int' },
+      { id: -1, name: 'y', type: 'int' },
+    ],
+  });
+  assert.deepEqual(
+    deduped.params.map((param) => param.id),
+    [0, 1, -1],
+    'duplicate draft ids are ignored once',
+  );
+
+  const removed = toEdited(analysis.model, {
+    name: 'f',
+    returnType: 'void',
+    params: [{ id: 0, name: 'a', type: 'int' }],
+    removed: [1],
+  });
+  assert.deepEqual(removed.params.map((param) => param.id), [0]);
+  assert.deepEqual(removed.removed, [1]);
+});
+
+/* ------------------------------------------------------------------ */
+/* project layer: cross-file call sites                                */
+/* ------------------------------------------------------------------ */
+
+const REMOTE_USE = [
+  'void run() {',
+  '  int x = combine(5, 6);',
+  '  int y = combine(7, 8);',
+  '}',
+  '',
+].join('\n');
+
+const REMOTE_USE_ONE = [
+  'void run() {',
+  '  int x = combine(5, 6);',
+  '}',
+  '',
+].join('\n');
+
+function reorderEdited() {
+  return {
+    name: 'combine',
+    returnType: 'int',
+    params: [
+      { id: 1, name: 'b', type: 'int' },
+      { id: 0, name: 'a', type: 'int' },
+    ],
+  };
+}
+
+test('scans other workspace files and updates them in one atomic edit', async () => {
+  const { document, remotes, host: fake } = openWorkspace(CPP_SOURCE, [
+    { text: REMOTE_USE, fileName: '/ws/use.cpp' },
+  ]);
+  await runCommand();
+
+  const ready = await waitForPosted(
+    fake,
+    'remote',
+    (message) => message.payload && message.payload.status === 'ready',
+  );
+  assert.equal(ready.payload.files.length, 1, 'one remote file');
+  assert.equal(ready.payload.files[0].file, '/ws/use.cpp');
+  assert.equal(ready.payload.files[0].rows.length, 2);
+  assert.equal(ready.payload.stats.sites, 2);
+  assert.equal(ready.payload.files[0].rows[0].selectable, false, 'baseline rows are informational');
+
+  await fake.messageHandler({ type: 'preview', edited: reorderEdited() });
+  const validation = lastValidation();
+  assert.equal(validation.payload.remoteFiles.length, 1);
+  assert.deepEqual(
+    validation.payload.remoteFiles[0].rows.map((row) => row.status),
+    ['reordered', 'reordered'],
+  );
+  assert.equal(validation.payload.remoteFiles[0].rows[0].after, 'combine(6, 5)');
+  assert.equal(validation.payload.remoteStats.reorderedCalls, 2);
+
+  await fake.messageHandler({ type: 'apply', edited: reorderEdited() });
+  assert.match(document.text, /combine\(2, 1\)/);
+  assert.match(remotes[0].text, /combine\(6, 5\)/);
+  assert.match(remotes[0].text, /combine\(8, 7\)/);
+  assert.equal(fake.applyEditCalls, 1, 'one WorkspaceEdit covers both files');
+
+  const paths = new Set(fake.lastWorkspaceEdit.entries.map((entry) => entry.uri.fsPath));
+  assert.deepEqual(
+    [...paths].sort(),
+    ['/ws/combine.cpp', '/ws/use.cpp'],
+    'both URIs are part of the same edit',
+  );
+  assert.ok(
+    (fake.statusBarMessages || []).some((message) => /跨文件 1 个文件/.test(message)),
+    'the summary mentions the remote file',
+  );
+  assert.equal(fake.disposed, true);
+});
+
+test('remote exclusions apply to the diff and to apply', async () => {
+  const { remotes, host: fake } = openWorkspace(CPP_SOURCE, [
+    { text: REMOTE_USE, fileName: '/ws/use.cpp' },
+  ]);
+  await runCommand();
+  await waitForPosted(fake, 'remote', (message) => message.payload.status === 'ready');
+
+  const remoteFile = remotes[0].uri.toString();
+  const excludedRemote = [{ file: remoteFile, id: 0 }];
+  await fake.messageHandler({
+    type: 'preview',
+    edited: reorderEdited(),
+    excludedRemote,
+  });
+  const validation = lastValidation();
+  const rows = validation.payload.remoteFiles[0].rows;
+  assert.equal(rows[0].status, 'excluded');
+  assert.equal(rows[0].selected, false);
+  assert.equal(rows[1].status, 'reordered');
+  assert.equal(validation.payload.remoteStats.excludedCalls, 1);
+
+  await fake.messageHandler({
+    type: 'diff',
+    edited: reorderEdited(),
+    excludedRemote,
+  });
+  const provider = fake.contentProviders.get('signature-refactor-preview');
+  const before = provider.provideTextDocumentContent(fake.diffCalls[0].left);
+  const after = provider.provideTextDocumentContent(fake.diffCalls[0].right);
+  assert.match(before, /=== \/ws\/combine\.cpp ===/);
+  assert.match(before, /=== \/ws\/use\.cpp ===/);
+  assert.match(after, /combine\(5, 6\)/, 'the unchecked remote call stays unchanged');
+  assert.match(after, /combine\(8, 7\)/, 'the checked remote call is reordered');
+
+  await fake.messageHandler({
+    type: 'apply',
+    edited: reorderEdited(),
+    excludedRemote,
+  });
+  assert.match(remotes[0].text, /combine\(5, 6\)/);
+  assert.match(remotes[0].text, /combine\(8, 7\)/);
+  assert.ok(
+    (fake.warningMessages || []).some((message) => /未勾选/.test(message)),
+    'the warning includes the unselected remote call',
+  );
+});
+
+test('refuses atomically when a remote file changed after the scan', async () => {
+  const { document, remotes, host: fake } = openWorkspace(CPP_SOURCE, [
+    { text: REMOTE_USE_ONE, fileName: '/ws/use.cpp' },
+  ]);
+  await runCommand();
+  await waitForPosted(fake, 'remote', (message) => message.payload.status === 'ready');
+
+  const remote = remotes[0];
+  remote.text = remote.text.replace('combine(5, 6)', 'combine(5, 99)');
+  remote.version += 1;
+  remote.isDirty = true;
+
+  await fake.messageHandler({ type: 'apply', edited: reorderEdited() });
+  assert.equal(document.text, CPP_SOURCE, 'the active file was not touched');
+  assert.equal(fake.applyEditCalls, undefined, 'no WorkspaceEdit was applied');
+  assert.ok(
+    (fake.warningMessages || []).some((message) => /发生了变化/.test(message)),
+    'the user is told a file changed',
+  );
+  assert.equal(fake.disposed, undefined, 'the panel stays open for a retry');
+});
+
+test('crossFileCallSites=false keeps the project layer out of the flow', async () => {
+  const { document, remotes, host: fake } = openWorkspace(
+    CPP_SOURCE,
+    [{ text: REMOTE_USE, fileName: '/ws/use.cpp' }],
+    { config: { crossFileCallSites: false } },
+  );
+  await runCommand();
+  const boot = bootState(fake);
+  assert.equal(boot.remote.status, 'off');
+  await flush();
+  assert.equal(fake.findFilesCalls, undefined, 'no workspace scan is started');
+
+  await fake.messageHandler({ type: 'preview', edited: reorderEdited() });
+  assert.deepEqual(lastValidation().payload.remoteFiles, []);
+
+  await fake.messageHandler({ type: 'apply', edited: reorderEdited() });
+  assert.match(document.text, /combine\(2, 1\)/);
+  assert.equal(remotes[0].text, REMOTE_USE, 'remote file untouched');
+});
+
+test('remote confidence compares the definition with the active declaration', async () => {
+  const { document, remotes, host: fake } = openWorkspace(CPP_SOURCE, [
+    { text: REMOTE_USE, fileName: '/ws/use.cpp' },
+  ]);
+  const activeName = document.text.indexOf('int combine') + 'int '.length;
+  const remote = remotes[0];
+  const firstCall = remote.text.indexOf('combine(5, 6)');
+  const secondCall = remote.text.indexOf('combine(7, 8)');
+  fake.definitionHandler = (uri, position) => {
+    if (uri.fsPath !== remote.uri.fsPath) return [];
+    const offset = remote.offsetAt(position);
+    if (offset === firstCall) {
+      return [
+        {
+          uri: document.uri,
+          range: new Range(
+            document.positionAt(activeName),
+            document.positionAt(activeName + 'combine'.length),
+          ),
+        },
+      ];
+    }
+    if (offset === secondCall) {
+      return [
+        {
+          uri: remote.uri,
+          range: new Range(remote.positionAt(0), remote.positionAt(0)),
+        },
+      ];
+    }
+    return [];
+  };
+
+  await runCommand();
+  const message = await waitForPosted(
+    fake,
+    'remoteConfidence',
+    (item) => item.payload && item.payload.items.length === 2,
+  );
+  assert.deepEqual(
+    message.payload.items.map((item) => [item.file, item.id, item.level]),
+    [
+      [remote.uri.toString(), 0, 'semantic'],
+      [remote.uri.toString(), 1, 'mismatch'],
+    ],
+  );
 });

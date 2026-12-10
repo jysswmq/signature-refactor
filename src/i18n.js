@@ -33,6 +33,8 @@ const STRINGS = {
     'host.summary.returnType': 'return type',
     'host.summary.paramsRenamed': '{count} parameter name(s)',
     'host.summary.paramsRetyped': '{count} parameter type(s)',
+    'host.summary.paramsRemoved': '{count} parameter(s) removed',
+    'host.summary.paramsAdded': '{count} parameter(s) added',
     'host.summary.paramOrder': 'parameter order',
     'host.summary.callsReordered': '{count} call site(s)',
     'host.summary.declaration': 'the function declaration',
@@ -40,6 +42,22 @@ const STRINGS = {
     'host.info.applied': 'Updated: {summary}.',
     'host.warn.appliedWithSkipped':
       'Updated: {summary}. {count} call site(s) could not be reordered automatically; please review them.',
+    'host.warn.appliedWithExcluded':
+      'Updated: {summary}. {count} call site(s) were left unchanged because they were not selected.',
+    'host.warn.appliedWithExcludedAndSkipped':
+      'Updated: {summary}. {excluded} call site(s) were left unchanged because they were not selected; {skipped} could not be reordered automatically.',
+    'host.diff.title': 'Review changes to {name}()',
+    'host.diff.titleMulti': 'Review changes to {name}() in {files} files',
+    'host.diff.failed': 'Could not open the diff preview.',
+    'host.diff.noChanges': 'Nothing to preview yet.',
+    'host.summary.remoteFiles': 'cross-file calls in {count} file(s)',
+    'host.warn.remoteChanged':
+      'A file changed after the workspace scan, so nothing was applied. The panel will rescan; review the rows and try again.',
+    'host.warn.remoteScanIncomplete':
+      'The workspace scan is still running, so nothing was applied. Wait a moment and try again.',
+    'host.warn.remotePlan':
+      'Call sites in {count} file(s) could not be planned and were left unchanged. Apply was cancelled.',
+    'codeAction.editSignature': 'Edit function signature (rename / reorder parameters)…',
     'host.notice.relocateFailed':
       'The document changed and the function can no longer be located. Close and reopen the panel.',
     'host.warn.multipleDeclarations':
@@ -66,6 +84,15 @@ const STRINGS = {
     'host.extract.quickTitle': 'Extract a parameter type into a typedef',
     'host.extract.quickPlaceholder': 'Select a nested parameter to extract',
     'host.extract.quickDescription': 'Parameter {index}',
+    'host.delete.notAvailable':
+      'That parameter can no longer be removed. Reopen the panel and try again.',
+    'host.delete.usedWarning':
+      'Parameter "{name}" is still used {count} time(s) inside this function ({lines}). Removing it will leave those references broken. Remove it anyway?',
+    'host.delete.uncertainWarning':
+      'The bindings of parameter "{name}" cannot be traced reliably. Removing it may break the function body. Remove it anyway?',
+    'host.delete.variadicWarning':
+      'Parameter "{name}" is variadic; removing it also drops the extra arguments of every updated call site. Remove it anyway?',
+    'host.delete.confirm': 'Remove Parameter',
 
     /* ---------------- static panel shell ---------------- */
     'panel.title': 'Refactor {name}()',
@@ -93,6 +120,8 @@ const STRINGS = {
     'panel.impact.toggleAria': 'Toggle the affected call sites list',
     'panel.cancel': 'Cancel',
     'panel.apply': 'Apply changes',
+    'panel.diff': 'Preview diff',
+    'panel.diffTitle': 'Compare the full file before and after applying',
     'panel.sr.editHelp': 'Press Enter to confirm the edit, or Escape to cancel it.',
     'panel.applying': 'Applying changes…',
     'panel.hint.structure': 'show structure',
@@ -151,16 +180,58 @@ const STRINGS = {
     'param.typedefButton': '[typedef]',
     'param.typedefButtonTitle': 'Extract {type} into a typedef',
     'param.typedefButtonAria': 'Extract the type of parameter {name} into a typedef',
+    'param.deleteTitle': 'Remove parameter {name}',
+    'param.deleteAria': 'Remove parameter {name}',
+    'param.addTitle': 'Add a parameter at the end',
+    'param.addAria': 'Add a parameter at the end',
+    'param.newGroupAria': 'New parameter {index}',
+    'param.defaultTitle': 'Default value — leave empty for a required parameter',
+    'param.defaultAria': 'Default value {value}',
+    'param.defaultPlaceholder': 'default value',
+    'param.callTitle': 'Argument inserted at call sites — required because this language has no default arguments',
+    'param.callAria': 'Call-site argument {value}',
+    'param.callPlaceholder': 'argument for call sites',
+    'param.draftDeleteTitle': 'Discard this new parameter',
+    'param.draftDeleteAria': 'Discard the new parameter {name}',
+    'group.reorderLockedTitle': 'Reorder is locked while new parameters are pending',
     'impact.noCalls': 'No calls in this file',
     'impact.countTotal': '{total} call site(s)',
     'impact.countChanged': ' · {changed} will be reordered',
+    'impact.countRenamed': ' · {renamed} will be renamed',
+    'impact.countExcluded': ' · {excluded} not selected',
     'impact.countSkipped': ' · {skipped} skipped',
     'impact.empty': 'No calls to this function were found in this file; only the declaration itself will change.',
     'impact.skippedFallback': 'skipped',
+    'impact.excludedFallback': 'not selected — this call site will stay unchanged',
+    'impact.selectCallAria': 'Include the call to {call} on line {line} when applying',
+    'impact.confidence.semantic': 'semantic',
+    'impact.confidence.semantic.title':
+      'The language server resolved this call to the function being refactored.',
+    'impact.confidence.unverified': 'unverified',
+    'impact.confidence.unverified.title':
+      'No usable definition was returned; this call is matched by name and argument count. Check it before applying.',
+    'impact.confidence.mismatch': 'mismatch',
+    'impact.confidence.mismatch.title':
+      'The language server resolved this call to a different declaration. Uncheck it if it is unrelated.',
     'impact.more': '{count} more not shown…',
+    'impact.remote.title': 'Calls in other files',
+    'impact.remote.count': '{files} file(s) · {sites} call(s)',
+    'impact.remote.scanning': 'Scanning the workspace…',
+    'impact.remote.empty': 'No calls to this function were found in other files.',
+    'impact.remote.unsupported': 'Open a folder or workspace to find calls in other files.',
+    'impact.remote.truncated': 'The scan reached its safety limit; some files were not checked.',
+    'impact.remote.banner':
+      'Cross-file calls are matched by name and argument count. Review the unchecked boxes and confidence badges before applying.',
+    'impact.remote.selectCallAria': 'Include the call in {file} on line {line} when applying',
+    'impact.remote.selectFileAria': 'Include all selectable calls in {file}',
+    'impact.remote.failed': 'This file could not be planned and will be left unchanged.',
+    'impact.remote.fileCount': '{count} call(s)',
+    'impact.remote.toggleAria': 'Toggle the calls in other files',
+    'impact.remote.error': 'The workspace scan failed. Reopen the panel to try again.',
     'summary.hint': 'Click a chip to rename it or change its type',
     'summary.none': 'No changes yet',
     'summary.prefix': 'Will change: {parts}',
+    'summary.remoteFiles': 'calls in {files} other file(s)',
     'apply.errors': 'Fix the errors first',
     'apply.ready': 'Apply changes (Ctrl+Enter)',
     'apply.none': 'Nothing to apply yet',
@@ -173,6 +244,12 @@ const STRINGS = {
     'core.type.bracketMismatch': 'Unbalanced bracket “{char}” in type',
     'core.type.comma': 'Type must not contain a comma',
     'core.type.unclosed': 'Unclosed bracket in type',
+    'core.expr.empty': 'Expression must not be empty',
+    'core.expr.semicolon': 'Expression must not contain a semicolon',
+    'core.expr.comment': 'Expression must not contain comments',
+    'core.expr.bracketMismatch': 'Unbalanced bracket “{char}” in expression',
+    'core.expr.comma': 'Expression must not contain a top-level comma',
+    'core.expr.unclosed': 'Unclosed bracket in expression',
     'core.cursor.placeOnName':
       'Place the cursor on the function name, e.g. the `function` in `void function(int a, int b)`.',
     'core.cursor.notFunction':
@@ -192,6 +269,8 @@ const STRINGS = {
       '{argCount} argument(s) passed, at least {fixedCount} required; cannot reorder safely',
     'core.call.partialArgs':
       'Only the first {provided} argument(s) are passed; the new parameter order cannot be expressed',
+    'core.call.addBlocked':
+      'This call relies on default arguments; appending an explicit argument would shift them, so the call is skipped',
     'core.plan.constructorRename':
       'A constructor cannot be renamed on its own (its name must match the class)',
     'core.plan.invalidName': '“{name}” is not a valid {lang} identifier{reserved}',
@@ -213,6 +292,23 @@ const STRINGS = {
       'The return type is a function pointer or nested declarator and cannot be rewritten safely here; it stays read-only.',
     'core.plan.paramUnsafe':
       'Parameter {param} cannot be mapped back to exact source tokens, so it cannot be edited here.',
+    'core.plan.addOrder':
+      'New parameters must follow all existing parameters (a trailing variadic parameter stays last)',
+    'core.plan.addNameEmpty': 'A new parameter needs a name',
+    'core.plan.addTypeEmpty': 'New parameter {param} needs a type',
+    'core.plan.addDefaultUnsupported':
+      '{lang} has no default parameter values; provide a call-site argument instead',
+    'core.plan.addDefaultError': 'Default value: {message}',
+    'core.plan.addDefaultOrder':
+      'Parameter {name} has no default value but follows a defaulted parameter; give it a default value or reorder',
+    'core.plan.defaultOrder':
+      'Parameter {name} has no default value, so it cannot follow a defaulted parameter. Keep defaulted parameters last.',
+    'core.plan.addCallArgRequired':
+      'Parameter {name} has no default value; provide the expression to pass at call sites',
+    'core.plan.addCallArgError': 'Call-site argument for {param}: {message}',
+    'core.plan.addUnsafe': 'The parameter list cannot be rebuilt safely, so nothing was added.',
+    'core.plan.addCommentUnsafe':
+      'Nothing was added: comments around the new parameter cannot be preserved safely.',
     'core.plan.verifyFailed':
       'The change was not applied because re-parsing the edited declaration failed ({reason}).',
     'core.plan.verify.context': 'the editor context is incomplete',
@@ -224,6 +320,7 @@ const STRINGS = {
     'core.plan.verify.return': 'the return type does not match the requested value',
     'core.plan.verify.structure': 'the declaration shape changed unexpectedly',
     'core.plan.verify.comments': 'comments in the parameter list were lost or altered',
+    'core.plan.verify.defaults': 'an added parameter did not keep its default value',
     'core.plan.verify.typedef': 'the extracted typedef could not be located',
     'core.plan.verify.typedefStart': 'the extracted typedef was inserted at an unexpected offset',
     'core.plan.verify.typedefType': 'the extracted typedef does not reproduce the original parameter type',
@@ -254,9 +351,16 @@ const STRINGS = {
       'The parameter list cannot be rebuilt safely, so no changes were applied.',
     'core.plan.reorderCommentUnsafe':
       'Parameter reordering was not applied: comments between parameters cannot be moved safely.',
+    'core.plan.deleteUnsafe':
+      'The parameter list cannot be rebuilt safely, so no parameter was removed.',
+    'core.plan.deleteCommentUnsafe':
+      'Deletion was not applied: comments around the deleted parameter cannot be kept safely.',
     'core.plan.callsDisabled': 'Call-site reordering is disabled in settings',
     'core.plan.skippedCalls':
       '{count} call site(s) could not be reordered automatically and were left unchanged (see the list)',
+    'core.plan.excludedCall': 'Not selected — this call site will stay unchanged',
+    'core.plan.excludedCalls':
+      '{count} call site(s) were not selected and will stay unchanged.',
     'core.plan.internalError': 'Internal error: could not produce non-overlapping edits ({message})',
   },
 
@@ -273,6 +377,8 @@ const STRINGS = {
     'host.summary.returnType': '返回类型',
     'host.summary.paramsRenamed': '{count} 个参数名',
     'host.summary.paramsRetyped': '{count} 个参数类型',
+    'host.summary.paramsRemoved': '删除 {count} 个形参',
+    'host.summary.paramsAdded': '新增 {count} 个形参',
     'host.summary.paramOrder': '参数顺序',
     'host.summary.callsReordered': '{count} 处调用实参',
     'host.summary.declaration': '函数声明',
@@ -280,6 +386,21 @@ const STRINGS = {
     'host.info.applied': '已修改：{summary}。',
     'host.warn.appliedWithSkipped':
       '已修改：{summary}。还有 {count} 处调用无法自动重排，请手动检查。',
+    'host.warn.appliedWithExcluded':
+      '已修改：{summary}。有 {count} 处调用未勾选，已保持原样。',
+    'host.warn.appliedWithExcludedAndSkipped':
+      '已修改：{summary}。有 {excluded} 处调用未勾选，另有 {skipped} 处无法自动重排，请手动检查。',
+    'host.diff.title': '查看 {name}() 的修改预览',
+    'host.diff.titleMulti': '查看 {name}() 在 {files} 个文件中的修改预览',
+    'host.diff.failed': '无法打开 diff 预览。',
+    'host.diff.noChanges': '还没有可预览的修改。',
+    'host.summary.remoteFiles': '跨文件 {count} 个文件中的调用',
+    'host.warn.remoteChanged':
+      '有文件在工作区扫描之后发生了变化，本次没有应用任何修改。面板会重新扫描，请核对后再试。',
+    'host.warn.remoteScanIncomplete': '工作区扫描尚未完成，本次没有应用修改。请稍候再试。',
+    'host.warn.remotePlan':
+      '{count} 个文件中的调用处无法生成修改，已保持原样；本次应用已取消。',
+    'codeAction.editSignature': '编辑函数签名（重命名 / 重排参数）…',
     'host.notice.relocateFailed': '文档已被修改，无法再定位到这个函数。请关闭面板后重新打开。',
     'host.warn.multipleDeclarations':
       '这个文件里有多个同名声明（可能是重载）。调用处按“名字 + 实参个数”匹配，请在预览列表里确认后再应用。',
@@ -301,6 +422,14 @@ const STRINGS = {
     'host.extract.quickTitle': '将形参类型提取为 typedef',
     'host.extract.quickPlaceholder': '选择要提取的嵌套形参',
     'host.extract.quickDescription': '第 {index} 个参数',
+    'host.delete.notAvailable': '该形参当前无法删除，请重新打开面板再试。',
+    'host.delete.usedWarning':
+      '形参 “{name}” 在函数内部仍被使用 {count} 次（{lines}）。删除后这些引用将失效。仍要删除吗？',
+    'host.delete.uncertainWarning':
+      '无法可靠追踪形参 “{name}” 的绑定，删除后可能破坏函数体。仍要删除吗？',
+    'host.delete.variadicWarning':
+      '形参 “{name}” 是可变参数；删除后，所有被更新的调用点都会同时丢弃额外实参。仍要删除吗？',
+    'host.delete.confirm': '删除形参',
 
     /* ---------------- static panel shell ---------------- */
     'panel.title': '重构 {name}()',
@@ -328,6 +457,8 @@ const STRINGS = {
     'panel.impact.toggleAria': '展开或收起调用处列表',
     'panel.cancel': '取消',
     'panel.apply': '应用修改',
+    'panel.diff': '预览 diff',
+    'panel.diffTitle': '在应用前查看整个文件的修改前后对比',
     'panel.sr.editHelp': '按 Enter 确认修改，按 Escape 取消。',
     'panel.applying': '正在应用修改…',
     'panel.hint.structure': '查看结构',
@@ -382,16 +513,57 @@ const STRINGS = {
     'param.typedefButton': '[typedef]',
     'param.typedefButtonTitle': '将 {type} 提取为 typedef',
     'param.typedefButtonAria': '将参数 {name} 的类型提取为 typedef',
+    'param.deleteTitle': '删除形参 {name}',
+    'param.deleteAria': '删除形参 {name}',
+    'param.addTitle': '在末尾添加形参',
+    'param.addAria': '在末尾添加形参',
+    'param.newGroupAria': '新形参 {index}',
+    'param.defaultTitle': '默认值 — 留空表示必填形参',
+    'param.defaultAria': '默认值 {value}',
+    'param.defaultPlaceholder': '默认值',
+    'param.callTitle': '应用到调用处的实参 — 该语言没有默认参数，必须填写',
+    'param.callAria': '调用处实参 {value}',
+    'param.callPlaceholder': '调用处实参',
+    'param.draftDeleteTitle': '放弃这个新形参',
+    'param.draftDeleteAria': '放弃新形参 {name}',
+    'group.reorderLockedTitle': '有新形参待添加时不能重排',
     'impact.noCalls': '当前文件内没有调用',
     'impact.countTotal': '{total} 处调用',
     'impact.countChanged': ' · {changed} 处将重排',
+    'impact.countRenamed': ' · {renamed} 处仅改名',
+    'impact.countExcluded': ' · {excluded} 处未勾选',
     'impact.countSkipped': ' · {skipped} 处跳过',
     'impact.empty': '当前文件内没有找到这个函数的调用处，只会修改函数声明本身。',
     'impact.skippedFallback': '已跳过',
+    'impact.excludedFallback': '未勾选 — 此处调用将保持原样',
+    'impact.selectCallAria': '应用时处理第 {line} 行的调用 {call}',
+    'impact.confidence.semantic': '语义',
+    'impact.confidence.semantic.title': '语言服务器确认此调用指向正在重构的函数。',
+    'impact.confidence.unverified': '未验证',
+    'impact.confidence.unverified.title':
+      '语言服务器没有返回可用定义；此调用仅按名字和实参个数匹配，应用前请核对。',
+    'impact.confidence.mismatch': '不匹配',
+    'impact.confidence.mismatch.title':
+      '语言服务器把此调用指向了其他声明；如果它并不相关，请取消勾选。',
     'impact.more': '还有 {count} 处未显示…',
+    'impact.remote.title': '其它文件中的调用处',
+    'impact.remote.count': '{files} 个文件 · {sites} 处调用',
+    'impact.remote.scanning': '正在扫描工作区…',
+    'impact.remote.empty': '其它文件中没有找到这个函数的调用处。',
+    'impact.remote.unsupported': '打开一个文件夹或工作区后才能扫描其它文件。',
+    'impact.remote.truncated': '扫描达到安全上限，部分文件未检查。',
+    'impact.remote.banner':
+      '跨文件调用按函数名和实参个数匹配。应用前请核对未勾选项和置信度标记。',
+    'impact.remote.selectCallAria': '应用时处理 {file} 第 {line} 行的调用',
+    'impact.remote.selectFileAria': '应用时处理 {file} 中所有可勾选的调用',
+    'impact.remote.failed': '此文件无法生成修改，将保持原样。',
+    'impact.remote.fileCount': '{count} 处',
+    'impact.remote.toggleAria': '展开或收起其它文件中的调用',
+    'impact.remote.error': '工作区扫描失败，请关闭面板后重新打开。',
     'summary.hint': '单击圆角框可以改名或改类型',
     'summary.none': '还没有任何修改',
     'summary.prefix': '将要修改：{parts}',
+    'summary.remoteFiles': '其它 {files} 个文件中的调用',
     'apply.errors': '请先修正错误',
     'apply.ready': '应用修改（Ctrl+Enter）',
     'apply.none': '还没有修改',
@@ -404,6 +576,12 @@ const STRINGS = {
     'core.type.bracketMismatch': '类型中的括号不匹配：“{char}”',
     'core.type.comma': '类型中不能包含逗号',
     'core.type.unclosed': '类型中的括号没有闭合',
+    'core.expr.empty': '表达式不能为空',
+    'core.expr.semicolon': '表达式不能包含分号',
+    'core.expr.comment': '表达式不能包含注释',
+    'core.expr.bracketMismatch': '表达式中的括号 “{char}” 不匹配',
+    'core.expr.comma': '表达式不能包含顶层逗号',
+    'core.expr.unclosed': '表达式中的括号没有闭合',
     'core.cursor.placeOnName': '请把光标放在函数名上（例如 void function(int a, int b) 中的 function）。',
     'core.cursor.notFunction':
       '没能把 “{word}” 解析成函数声明。请把光标放在函数声明或定义的函数名上。',
@@ -417,6 +595,7 @@ const STRINGS = {
     'core.call.tooManyArgs': '实参 {argCount} 个，多于声明的 {paramCount} 个参数，无法安全重排',
     'core.call.tooFewArgs': '实参 {argCount} 个，至少需要 {fixedCount} 个，无法安全重排',
     'core.call.partialArgs': '只传了前 {provided} 个实参，无法表达新的参数顺序',
+    'core.call.addBlocked': '该调用依赖默认实参，追加实参会改变原实参的位置，已跳过',
     'core.plan.constructorRename': '构造函数不能单独改名（它的名字必须与类名一致）',
     'core.plan.invalidName': '“{name}” 不是合法的{lang}标识符{reserved}',
     'core.plan.reservedSuffix': '（这是保留字）',
@@ -434,6 +613,18 @@ const STRINGS = {
     'core.plan.returnTypeUnsafe':
       '返回类型是函数指针或嵌套声明符，无法在这里安全改写，保持只读。',
     'core.plan.paramUnsafe': '参数 {param} 无法精确映射回源码 token，因此不能在这里修改。',
+    'core.plan.addOrder': '新形参必须加在已有形参之后（末尾的可变参数保持在最后）',
+    'core.plan.addNameEmpty': '新形参必须有名字',
+    'core.plan.addTypeEmpty': '新形参 {param} 必须有类型',
+    'core.plan.addDefaultUnsupported': '{lang} 没有默认参数，请改为提供调用处实参',
+    'core.plan.addDefaultError': '默认值：{message}',
+    'core.plan.addDefaultOrder': '形参 {name} 没有默认值，但位于有默认值的形参之后；请补默认值或调整顺序',
+    'core.plan.defaultOrder':
+      '形参 {name} 没有默认值，不能排在带默认值的形参之后。请把带默认值的形参保持在最后。',
+    'core.plan.addCallArgRequired': '形参 {name} 没有默认值，请填写应用到调用处的表达式',
+    'core.plan.addCallArgError': '形参 {param} 的调用处实参：{message}',
+    'core.plan.addUnsafe': '参数列表无法安全重建，未添加任何形参。',
+    'core.plan.addCommentUnsafe': '未添加形参：新形参周围的注释无法安全保留。',
     'core.plan.verifyFailed': '编辑后的声明重新解析校验失败（{reason}），未应用修改。',
     'core.plan.verify.context': '编辑器上下文不完整',
     'core.plan.verify.parse': '编辑后的声明无法解析',
@@ -444,6 +635,7 @@ const STRINGS = {
     'core.plan.verify.return': '返回类型与请求的值不一致',
     'core.plan.verify.structure': '声明结构意外改变',
     'core.plan.verify.comments': '参数列表中的注释丢失或发生了变化',
+    'core.plan.verify.defaults': '新增形参没有保留它的默认值',
     'core.plan.verify.typedef': '无法定位提取出的 typedef',
     'core.plan.verify.typedefStart': '提取出的 typedef 插入位置不正确',
     'core.plan.verify.typedefType': '提取出的 typedef 未能完整复现原参数类型',
@@ -469,8 +661,12 @@ const STRINGS = {
     'core.plan.variadicLast': '可变参数（...）必须保持在参数列表最后',
     'core.plan.reorderUnsafe': '参数列表无法安全重建，未应用任何修改。',
     'core.plan.reorderCommentUnsafe': '未应用参数重排：参数之间的注释无法安全随参数移动。',
+    'core.plan.deleteUnsafe': '参数列表无法安全重建，未删除任何形参。',
+    'core.plan.deleteCommentUnsafe': '未应用删除：被删除形参周围的注释无法安全保留。',
     'core.plan.callsDisabled': '配置已关闭“同步重排调用处”',
     'core.plan.skippedCalls': '{count} 处调用无法自动重排，已保留原样（详见列表）',
+    'core.plan.excludedCall': '未勾选 — 此处调用保持原样',
+    'core.plan.excludedCalls': '{count} 处调用未勾选，将保持原样。',
     'core.plan.internalError': '内部错误：无法生成互不冲突的编辑（{message}）',
   },
 };

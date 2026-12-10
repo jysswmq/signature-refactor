@@ -13,8 +13,17 @@ import {
 } from '../src/core/text.js';
 import { analyzeAt, findDeclarations, parseDeclaration } from '../src/core/signature.js';
 import { findCallSites } from '../src/core/callsites.js';
-import { buildPlan, describeEditable, previewSignature, verifyRendered } from '../src/core/plan.js';
+import {
+  buildCallSitePlan,
+  buildPlan,
+  canAddParameter,
+  canDeleteParameter,
+  describeEditable,
+  previewSignature,
+  verifyRendered,
+} from '../src/core/plan.js';
 import { buildHierarchy } from '../src/core/hierarchy.js';
+import { findParameterUsages } from '../src/core/usage.js';
 import { langInfo } from '../src/core/lang.js';
 
 /* ------------------------------------------------------------------ */
@@ -60,18 +69,38 @@ function planFor(text, needle, langId, edit, options = {}) {
   return { analysis, sites, plan };
 }
 
-/** Shorthand: rename/reorder helper producing the `edited` payload. */
-function edited(model, { name, returnType, names = {}, types = {}, order } = {}) {
-  const params = model.params.map((param, index) => ({
-    id: index,
-    name: names[index] !== undefined ? names[index] : param.name,
-    type: types[index] !== undefined ? types[index] : param.type,
-  }));
-  const ordered = order ? order.map((id) => params[id]) : params;
+/** Shorthand: rename/reorder/delete helper producing the `edited` payload. */
+function edited(model, { name, returnType, names = {}, types = {}, order, removed = [], add = [] } = {}) {
+  const removedIds = new Set(removed);
+  const params = model.params
+    .filter((param) => !removedIds.has(param.index))
+    .map((param) => ({
+      id: param.index,
+      name: names[param.index] !== undefined ? names[param.index] : param.name,
+      type: types[param.index] !== undefined ? types[param.index] : param.type,
+    }));
+  const byId = new Map(params.map((param) => [param.id, param]));
+  const ordered = order ? order.map((id) => byId.get(id)).filter(Boolean) : params;
+  if (add.length > 0) {
+    const additions = add.map((entry, position) => ({
+      id: -1 - position,
+      name: entry.name,
+      type: entry.type,
+      defaultValue: entry.defaultValue !== undefined ? entry.defaultValue : '',
+      callArg: entry.callArg !== undefined ? entry.callArg : '',
+    }));
+    const variadicIndex = ordered.findIndex((param) => {
+      const original = model.params[param.id];
+      return Boolean(original && (original.variadic || original.type === '...'));
+    });
+    const insertAt = variadicIndex >= 0 ? variadicIndex : ordered.length;
+    ordered.splice(insertAt, 0, ...additions);
+  }
   return {
     name: name !== undefined ? name : model.name,
     returnType: returnType !== undefined ? returnType : model.returnType.text,
     params: ordered,
+    removed: [...removedIds].sort((a, b) => a - b),
   };
 }
 
@@ -555,6 +584,7 @@ test('describeEditable reports per-field safety from original token spans', () =
     name: true,
     paramNames: [true, true],
     paramTypes: [true, true],
+    deletable: [true, true],
     reorder: true,
     returnType: true,
     structureOnly: false,
@@ -1162,6 +1192,7 @@ test('a function-pointer returning declaration gets a clean signature and editab
     name: true,
     paramNames: [true, true],
     paramTypes: [false, true],
+    deletable: [true, true],
     reorder: true,
     returnType: false,
     structureOnly: false,
@@ -1278,6 +1309,123 @@ test('call sites skip strings, comments and declarations', () => {
 });
 
 /* ------------------------------------------------------------------ */
+/* call-site-only plans (project layer)                                */
+/* ------------------------------------------------------------------ */
+
+/** Plan a remote file against a declaration analysed elsewhere. */
+function remotePlanFor(remoteText, declaration, edit) {
+  const mask = classifyCode(remoteText, declaration.info.family);
+  const declarations = findDeclarations(
+    remoteText,
+    mask,
+    declaration.info,
+    declaration.model.name,
+  );
+  const sites = findCallSites(
+    remoteText,
+    mask,
+    declaration.info,
+    declaration.model,
+    declarations,
+  );
+  return buildCallSitePlan({
+    text: remoteText,
+    mask,
+    info: declaration.info,
+    model: declaration.model,
+    edited: edit(declaration.model),
+    sites,
+  });
+}
+
+test('remote call-site plan reorders calls without a declaration', () => {
+  const declaration = mustAnalyze(
+    'int combine(int a, int b) { return a - b; }\n',
+    'combine',
+    'cpp',
+  );
+  const remoteText = [
+    'void use() {',
+    '  int x = combine(1, 2);',
+    '  int y = combine(3, 4);',
+    '}',
+    '',
+  ].join('\n');
+
+  const plan = remotePlanFor(remoteText, declaration, (model) =>
+    edited(model, { order: [1, 0] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.equal(plan.stats.totalCalls, 2);
+  assert.equal(plan.stats.reorderedCalls, 2);
+  assert.equal(plan.previews[0].after, 'combine(2, 1)');
+  assert.match(plan.renderedText, /int x = combine\(2, 1\);/);
+  assert.match(plan.renderedText, /int y = combine\(4, 3\);/);
+  assert.ok(!plan.renderedText.includes('int combine('), 'no declaration is invented');
+});
+
+test('remote call-site plan rewrites nested calls inside-out', () => {
+  const declaration = mustAnalyze(
+    'int combine(int a, int b) { return a - b; }\n',
+    'combine',
+    'cpp',
+  );
+  const remoteText = [
+    'void use() {',
+    '  int x = combine(combine(1, 2), 3);',
+    '}',
+    '',
+  ].join('\n');
+  const plan = remotePlanFor(remoteText, declaration, (model) =>
+    edited(model, { order: [1, 0] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.match(plan.renderedText, /combine\(3, combine\(2, 1\)\)/);
+  assert.equal(plan.stats.reorderedCalls, 2);
+});
+
+test('remote call-site plan honors exclusions and renames only call sites', () => {
+  const declaration = mustAnalyze(
+    'int combine(int a, int b) { return a - b; }\n',
+    'combine',
+    'cpp',
+  );
+  const remoteText = [
+    'void use() {',
+    '  auto fn = &combine;',
+    '  int x = combine(1, 2);',
+    '  int y = combine(3, 4);',
+    '}',
+    '',
+  ].join('\n');
+  const mask = classifyCode(remoteText, 'cpp');
+  const declarations = findDeclarations(remoteText, mask, declaration.info, 'combine');
+  const sites = findCallSites(remoteText, mask, declaration.info, declaration.model, declarations);
+  assert.equal(sites.length, 2, 'the address-of expression is not a call site');
+
+  const plan = buildCallSitePlan({
+    text: remoteText,
+    mask,
+    info: declaration.info,
+    model: declaration.model,
+    edited: edited(declaration.model, { name: 'merge', order: [1, 0] }),
+    sites,
+    options: { excludedCallSites: [1] },
+  });
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.equal(plan.stats.excludedCalls, 1);
+  assert.equal(plan.stats.reorderedCalls, 1);
+  assert.match(plan.renderedText, /int x = merge\(2, 1\);/);
+  assert.match(plan.renderedText, /int y = combine\(3, 4\);/);
+  assert.match(plan.renderedText, /auto fn = &combine;/, 'non-call references stay untouched');
+
+  const excluded = plan.previews.find((row) => row.id === 1);
+  assert.equal(excluded.status, 'excluded');
+  assert.equal(excluded.selected, false);
+  assert.equal(excluded.selectable, true);
+});
+
+/* ------------------------------------------------------------------ */
 /* plans                                                               */
 /* ------------------------------------------------------------------ */
 
@@ -1299,6 +1447,89 @@ test('reorders arguments at every call site and inside the declaration', () => {
   assert.match(result, /combine\(2, 1\)/);
   assert.match(result, /combine\(4, 3\)/);
   assert.equal(plan.stats.reorderedCalls, 2);
+});
+
+test('excludes a call site from argument reordering', () => {
+  const text = [
+    'int combine(int a, int b) {',
+    '  return a - b;',
+    '}',
+    'void use() {',
+    '  int x = combine(1, 2);',
+    '  int y = combine(3, 4);',
+    '}',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'combine', 'cpp', (model) => edited(model, { order: [1, 0] }), {
+    excludedCallSites: [1],
+  });
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const result = applyEdits(text, plan.edits);
+  assert.match(result, /int combine\(int b, int a\) \{/);
+  assert.match(result, /combine\(2, 1\)/);
+  assert.match(result, /combine\(3, 4\)/, 'the unchecked call site keeps its order');
+  assert.equal(plan.stats.reorderedCalls, 1);
+  assert.equal(plan.stats.excludedCalls, 1);
+  assert.equal(plan.stats.totalCalls, 2);
+
+  const excluded = plan.previews.find((row) => row.id === 1);
+  assert.equal(excluded.status, 'excluded');
+  assert.equal(excluded.selected, false);
+  assert.equal(excluded.selectable, true);
+  assert.equal(excluded.after, excluded.before);
+  const selected = plan.previews.find((row) => row.id === 0);
+  assert.equal(selected.status, 'reordered');
+  assert.equal(selected.selected, true);
+  assert.ok(plan.warnings.some((warning) => /not selected|未勾选/.test(warning.message)));
+});
+
+test('excludes a call site from a function rename, but keeps other references', () => {
+  const text = [
+    'int calc(int a) { return a; }',
+    'void run() {',
+    '  calc(1);',
+    '  auto fn = &calc;',
+    '  calc(2);',
+    '}',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'calc', 'cpp', (model) => edited(model, { name: 'compute' }), {
+    excludedCallSites: [1],
+  });
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const result = applyEdits(text, plan.edits);
+  assert.match(result, /int compute\(int a\)/);
+  assert.match(result, /compute\(1\);/);
+  assert.match(result, /&compute/);
+  assert.match(result, /calc\(2\);/, 'the unchecked call site keeps the old name');
+  assert.equal(plan.stats.renamedCalls, 1);
+  assert.equal(plan.stats.excludedCalls, 1);
+  const rows = plan.previews.map((row) => row.status);
+  assert.deepEqual(rows, ['renamed', 'excluded']);
+  assert.match(plan.previews[0].after, /^compute\(1\)$/);
+});
+
+test('a site excluded from both rename and reorder stays fully untouched', () => {
+  const text = [
+    'int combine(int a, int b) { return a - b; }',
+    'void use() {',
+    '  int x = combine(1, 2);',
+    '  int y = combine(3, 4);',
+    '}',
+    '',
+  ].join('\n');
+  const { plan } = planFor(
+    text,
+    'combine',
+    'cpp',
+    (model) => edited(model, { name: 'merge', order: [1, 0] }),
+    { excludedCallSites: [1] },
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const result = applyEdits(text, plan.edits);
+  assert.match(result, /int merge\(int b, int a\)/);
+  assert.match(result, /merge\(2, 1\)/);
+  assert.match(result, /combine\(3, 4\)/, 'neither name nor arguments change');
 });
 
 test('renames parameters in the body, in defaults and at the declaration', () => {
@@ -1569,3 +1800,522 @@ test('reordering still works when a call follows `else`', () => {
   assert.match(result, /square_of_distance\(3, 1, 2\)/);
   assert.match(result, /square_of_distance\(6, 4, 5\)/);
 });
+
+/* ------------------------------------------------------------------ */
+/* parameter deletion                                                  */
+/* ------------------------------------------------------------------ */
+
+test('deletes a middle parameter and trims every call site', () => {
+  const text = [
+    'int combine(int a, int b, int c) {',
+    '  return a + c;',
+    '}',
+    'int use() {',
+    '  return combine(1, 2, 3) + combine(4, 5, 6);',
+    '}',
+    '',
+  ].join('\n');
+
+  const { plan } = planFor(text, 'int combine', 'cpp', (model) =>
+    edited(model, { removed: [1] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const result = applyEdits(text, plan.edits);
+  assert.match(result, /int combine\(int a, int c\)/);
+  assert.match(result, /combine\(1, 3\)/);
+  assert.match(result, /combine\(4, 6\)/);
+  assert.equal(plan.stats.paramsRemoved, 1);
+  assert.equal(plan.stats.paramOrderChanged, false);
+  assert.equal(plan.stats.reorderedCalls, 2);
+  const row = plan.previews.find((preview) => preview.before === 'combine(1, 2, 3)');
+  assert.equal(row.status, 'reordered');
+  assert.equal(row.after, 'combine(1, 3)');
+});
+
+test('deletes the only parameter and collapses the argument lists', () => {
+  const text = [
+    'void reset(int token) {',
+    '}',
+    'void use() {',
+    '  reset(7);',
+    '}',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'void reset', 'cpp', (model) =>
+    edited(model, { removed: [0] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const result = applyEdits(text, plan.edits);
+  assert.match(result, /void reset\(\)/);
+  assert.match(result, /reset\(\);/);
+  assert.equal(plan.stats.paramsRemoved, 1);
+  assert.equal(plan.stats.reorderedCalls, 1);
+  assert.equal(plan.previews[0].after, 'reset()');
+});
+
+test('deletion keeps comments that belong to surviving parameters', () => {
+  const text = [
+    'void apply(',
+    '  int a, // keep a',
+    '  int b, // drop b',
+    '  int c // keep c',
+    ') {',
+    '}',
+    'void run() {',
+    '  apply(1, 2, 3);',
+    '}',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'void apply', 'cpp', (model) =>
+    edited(model, { removed: [1] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const result = applyEdits(text, plan.edits);
+  assert.match(result, /\/\/ keep a/);
+  assert.match(result, /\/\/ keep c/);
+  assert.doesNotMatch(result, /\/\/ drop b/);
+  assert.match(result, /apply\(1, 3\)/);
+});
+
+test('deletion can be combined with a reorder', () => {
+  const text = [
+    'int combine(int a, int b, int c) {',
+    '  return 0;',
+    '}',
+    'void use() {',
+    '  combine(1, 2, 3);',
+    '}',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'int combine', 'cpp', (model) =>
+    edited(model, { removed: [1], order: [2, 0] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const result = applyEdits(text, plan.edits);
+  assert.match(result, /int combine\(int c, int a\)/);
+  assert.match(result, /combine\(3, 1\)/);
+  assert.equal(plan.stats.paramsRemoved, 1);
+  assert.equal(plan.stats.paramOrderChanged, true);
+});
+
+test('deletion skips calls that cannot express the survivor order', () => {
+  const text = [
+    'int combine(int a, int b, int c) {',
+    '  return 0;',
+    '}',
+    'void use() {',
+    '  combine(1);',
+    '}',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'int combine', 'cpp', (model) =>
+    edited(model, { removed: [1], order: [2, 0] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.equal(plan.stats.skippedCalls, 1);
+  const result = applyEdits(text, plan.edits);
+  assert.match(result, /combine\(1\)/);
+  assert.match(result, /int combine\(int c, int a\)/);
+});
+
+test('deleting a variadic parameter also drops extra call arguments', () => {
+  const text = 'void log(const char *fmt, ...) {}\nvoid use() { log("%d", 1, 2); }\n';
+  const { plan } = planFor(text, 'void log', 'cpp', (model) =>
+    edited(model, { removed: [1] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const result = applyEdits(text, plan.edits);
+  assert.match(result, /void log\(const char \*fmt\)/);
+  assert.match(result, /log\("%d"\)/);
+});
+
+test('deletion is only offered when the parameter list maps back to source', () => {
+  const text = 'void consume(void (*handler)(int), int count) {}\n';
+  const analysis = mustAnalyze(text, 'void consume', 'c');
+  const editable = describeEditable(analysis.model, text, analysis.mask);
+  assert.equal(editable.reorder, true);
+  assert.deepEqual(editable.deletable, [true, true]);
+  assert.equal(canDeleteParameter(analysis.model, text, analysis.mask, editable, 0), true);
+  assert.equal(canDeleteParameter(analysis.model, text, analysis.mask, editable, 7), false);
+  assert.equal(
+    canDeleteParameter(analysis.model, text, analysis.mask, { ...editable, structureOnly: true }, 0),
+    false,
+  );
+
+  // An empty trailing chunk (trailing comma) is not mapped to a parameter, so
+  // the plan cannot rebuild the list; deletion must not be offered even though
+  // the filtered chunk count happens to match.
+  const trailing = 'void consume(int value,) { (void)value; }\n';
+  const trailingAnalysis = mustAnalyze(trailing, 'void consume', 'c');
+  const trailingEditable = describeEditable(trailingAnalysis.model, trailing, trailingAnalysis.mask);
+  assert.equal(trailingEditable.reorder, true);
+  assert.equal(
+    canDeleteParameter(trailingAnalysis.model, trailing, trailingAnalysis.mask, trailingEditable, 0),
+    false,
+  );
+});
+
+/* ------------------------------------------------------------------ */
+/* parameter addition                                                  */
+/* ------------------------------------------------------------------ */
+
+test('adding a parameter is offered when the list maps back to source', () => {
+  const text = 'void f(int a) {}\n';
+  const analysis = mustAnalyze(text, 'void f', 'cpp');
+  const editable = describeEditable(analysis.model, text, analysis.mask);
+  assert.equal(canAddParameter(analysis.model, text, analysis.mask, editable, analysis.info), true);
+
+  // Java / C# / Dart share the `Type name` spelling.
+  const java = 'void f(int a) {}\n';
+  const javaAnalysis = mustAnalyze(java, 'void f', 'java');
+  const javaEditable = describeEditable(javaAnalysis.model, java, javaAnalysis.mask);
+  assert.equal(
+    canAddParameter(javaAnalysis.model, java, javaAnalysis.mask, javaEditable, javaAnalysis.info),
+    true,
+  );
+
+  // Go / Rust / Kotlin spell parameters differently; appending through the
+  // C-family formatter would produce invalid code, so addition is not offered.
+  for (const [langId, source] of [
+    ['go', 'func f(a int) {}\n'],
+    ['rust', 'fn f(a: i32) {}\n'],
+    ['kotlin', 'fun f(a: Int) {}\n'],
+  ]) {
+    const analysis = mustAnalyze(source, 'f(', langId);
+    const edit = describeEditable(analysis.model, source, analysis.mask);
+    assert.equal(
+      canAddParameter(analysis.model, source, analysis.mask, edit, analysis.info),
+      false,
+      langId,
+    );
+  }
+
+  const empty = 'void f() {}\n';
+  const emptyAnalysis = mustAnalyze(empty, 'void f', 'cpp');
+  const emptyEditable = describeEditable(emptyAnalysis.model, empty, emptyAnalysis.mask);
+  assert.equal(
+    canAddParameter(emptyAnalysis.model, empty, emptyAnalysis.mask, emptyEditable, emptyAnalysis.info),
+    true,
+  );
+
+  // An empty trailing chunk (trailing comma) cannot be mapped by index.
+  const trailing = 'void consume(int value,) {}\n';
+  const trailingAnalysis = mustAnalyze(trailing, 'void consume', 'c');
+  const trailingEditable = describeEditable(trailingAnalysis.model, trailing, trailingAnalysis.mask);
+  assert.equal(
+    canAddParameter(
+      trailingAnalysis.model,
+      trailing,
+      trailingAnalysis.mask,
+      trailingEditable,
+      trailingAnalysis.info,
+    ),
+    false,
+  );
+});
+
+test('adds a defaulted parameter and leaves every call site untouched', () => {
+  const text = [
+    'void f(int a, int b);',
+    'void g() {',
+    '  f(1, 2);',
+    '}',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'void f', 'cpp', (model) =>
+    edited(model, { add: [{ name: 'x', type: 'int', defaultValue: '0' }] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const result = applyEdits(text, plan.edits);
+  assert.match(result, /void f\(int a, int b, int x = 0\);/);
+  assert.match(result, /f\(1, 2\);/);
+  assert.equal(plan.stats.paramsAdded, 1);
+  assert.equal(plan.stats.reorderedCalls, 0);
+  assert.equal(plan.signaturePreview, 'void f(int a, int b, int x = 0)');
+});
+
+test('adds a defaulted TypeScript parameter without touching calls', () => {
+  const text = 'function f(a: number): void {}\nf(1);\n';
+  const { plan } = planFor(text, 'function f', 'typescript', (model) =>
+    edited(model, { add: [{ name: 'x', type: 'string', defaultValue: '"z"' }] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const result = applyEdits(text, plan.edits);
+  assert.match(result, /function f\(a: number, x: string = "z"\): void/);
+  assert.match(result, /f\(1\);/);
+  assert.equal(plan.stats.paramsAdded, 1);
+  assert.equal(plan.stats.reorderedCalls, 0);
+});
+
+test('a required addition writes its call argument at every call site', () => {
+  const text = [
+    'void f(int a);',
+    'void g() {',
+    '  f(1);',
+    '  f(2);',
+    '}',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'void f', 'cpp', (model) =>
+    edited(model, { add: [{ name: 'x', type: 'int', callArg: '9' }] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const result = applyEdits(text, plan.edits);
+  assert.match(result, /void f\(int a, int x\);/);
+  assert.match(result, /f\(1, 9\);/);
+  assert.match(result, /f\(2, 9\);/);
+  assert.equal(plan.stats.reorderedCalls, 2);
+});
+
+test('an empty parameter list gains its first parameter and call argument', () => {
+  const text = 'void f();\nvoid g() { f(); }\n';
+  const { plan } = planFor(text, 'void f', 'cpp', (model) =>
+    edited(model, { add: [{ name: 'x', type: 'int', defaultValue: '0' }] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const result = applyEdits(text, plan.edits);
+  assert.match(result, /void f\(int x = 0\);/);
+  assert.match(result, /f\(\);/);
+
+  const required = 'void f(void);\nvoid g() { f(); }\n';
+  const requiredPlan = planFor(required, 'void f', 'cpp', (model) =>
+    edited(model, { add: [{ name: 'x', type: 'int', callArg: '1' }] }),
+  ).plan;
+  assert.equal(requiredPlan.ok, true, JSON.stringify(requiredPlan.errors));
+  const requiredResult = applyEdits(required, requiredPlan.edits);
+  assert.match(requiredResult, /void f\(int x\);/);
+  assert.match(requiredResult, /f\(1\);/);
+});
+
+test('a new parameter lands before a trailing variadic parameter', () => {
+  const text = [
+    'void log(const char *fmt, ...);',
+    'void run() {',
+    '  log("%d", 1, 2);',
+    '}',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'void log', 'cpp', (model) =>
+    edited(model, { add: [{ name: 'level', type: 'int', callArg: '3' }] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const result = applyEdits(text, plan.edits);
+  assert.match(result, /void log\(const char \*fmt, int level, \.\.\.\);/);
+  assert.match(result, /log\("%d", 3, 1, 2\);/);
+});
+
+test('a call that relies on defaults is skipped instead of shifted', () => {
+  const text = [
+    'void f(int a, int b = 0);',
+    'void run() {',
+    '  f(1);',
+    '}',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'void f', 'cpp', (model) =>
+    edited(model, { add: [{ name: 'x', type: 'int', defaultValue: '2', callArg: '5' }] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const result = applyEdits(text, plan.edits);
+  assert.match(result, /void f\(int a, int b = 0, int x = 2\);/);
+  assert.match(result, /f\(1\);/);
+  assert.equal(plan.stats.skippedCalls, 1);
+  assert.equal(plan.stats.reorderedCalls, 0);
+  assert.match(plan.previews[0].detail, /默认实参/);
+});
+
+test('a required addition cannot follow a defaulted parameter', () => {
+  const text = 'void f(int a, int b = 0);\n';
+  const { plan } = planFor(text, 'void f', 'cpp', (model) =>
+    edited(model, { add: [{ name: 'x', type: 'int', callArg: '5' }] }),
+  );
+  assert.equal(plan.ok, false);
+  assert.match(plan.errors.map((error) => error.message).join('\n'), /没有默认值/);
+});
+
+test('reordering a required parameter behind a defaulted one is rejected', () => {
+  const text = [
+    'void f(int a, int b = 0);',
+    'void run() { f(1, 2); }',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'void f', 'cpp', (model) =>
+    edited(model, { order: [1, 0] }),
+  );
+  assert.equal(plan.ok, false, 'invalid C++ order must not be applied');
+  assert.match(plan.errors.map((error) => error.message).join('\n'), /没有默认值/);
+
+  const tsText = 'function f(a: number, b?: number) { return a; }\n';
+  const tsPlan = planFor(tsText, 'function f', 'typescript', (model) =>
+    edited(model, { order: [1, 0] }),
+  ).plan;
+  assert.equal(tsPlan.ok, false, 'required cannot follow an optional parameter');
+  assert.match(tsPlan.errors.map((error) => error.message).join('\n'), /没有默认值/);
+
+  const stillFine = planFor(text, 'void f', 'cpp', (model) =>
+    edited(model, { order: [0, 1], add: [{ name: 'x', type: 'int', defaultValue: '3' }] }),
+  ).plan;
+  assert.equal(stillFine.ok, true, JSON.stringify(stillFine.errors));
+});
+
+test('a required addition needs a call argument and validates expressions', () => {
+  const text = 'void f(int a);\n';
+  const missing = planFor(text, 'void f', 'cpp', (model) =>
+    edited(model, { add: [{ name: 'x', type: 'int' }] }),
+  ).plan;
+  assert.equal(missing.ok, false);
+  assert.match(missing.errors.map((error) => error.message).join('\n'), /调用处的表达式/);
+
+  const badCallArg = planFor(text, 'void f', 'cpp', (model) =>
+    edited(model, { add: [{ name: 'x', type: 'int', callArg: '1; 2' }] }),
+  ).plan;
+  assert.equal(badCallArg.ok, false);
+  assert.match(badCallArg.errors.map((error) => error.message).join('\n'), /分号/);
+
+  const badDefault = planFor(text, 'void f', 'cpp', (model) =>
+    edited(model, { add: [{ name: 'x', type: 'int', defaultValue: '1, 2' }] }),
+  ).plan;
+  assert.equal(badDefault.ok, false);
+  assert.match(badDefault.errors.map((error) => error.message).join('\n'), /逗号/);
+});
+
+test('languages without default arguments require a call argument', () => {
+  const text = 'void f(int a) {}\n';
+  const withDefault = planFor(text, 'void f', 'java', (model) =>
+    edited(model, { add: [{ name: 'x', type: 'int', defaultValue: '0' }] }),
+  ).plan;
+  assert.equal(withDefault.ok, false);
+  assert.match(withDefault.errors.map((error) => error.message).join('\n'), /没有默认参数/);
+
+  const withCallArg = planFor(text, 'void f', 'java', (model) =>
+    edited(model, { add: [{ name: 'x', type: 'int', callArg: '1' }] }),
+  ).plan;
+  assert.equal(withCallArg.ok, true, JSON.stringify(withCallArg.errors));
+});
+
+test('deletion and addition can be combined in one plan', () => {
+  const text = [
+    'void f(int a, int b);',
+    'void g() {',
+    '  f(1, 2);',
+    '}',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'void f', 'cpp', (model) =>
+    edited(model, { removed: [1], add: [{ name: 'x', type: 'int', callArg: '7' }] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const result = applyEdits(text, plan.edits);
+  assert.match(result, /void f\(int a, int x\);/);
+  assert.match(result, /f\(1, 7\);/);
+  assert.equal(plan.stats.paramsRemoved, 1);
+  assert.equal(plan.stats.paramsAdded, 1);
+});
+
+test('adding to a multiline list keeps boundary comments', () => {
+  const text = [
+    'void apply(',
+    '  int a, // keep a',
+    '  int b',
+    ') {',
+    '}',
+    'void run() {',
+    '  apply(1, 2);',
+    '}',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'void apply', 'cpp', (model) =>
+    edited(model, { add: [{ name: 'x', type: 'int', callArg: '3' }] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const result = applyEdits(text, plan.edits);
+  assert.match(result, /\/\/ keep a/);
+  assert.match(result, /int b,/);
+  assert.match(result, /int x/);
+  assert.match(result, /apply\(1, 2, 3\)/);
+});
+
+test('renaming and adding are applied in the same plan', () => {
+  const text = [
+    'void f(int a) {',
+    '  use(a);',
+    '}',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'void f', 'cpp', (model) =>
+    edited(model, { names: { 0: 'value' }, add: [{ name: 'x', type: 'int', defaultValue: '1' }] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const result = applyEdits(text, plan.edits);
+  assert.match(result, /void f\(int value, int x = 1\)/);
+  assert.match(result, /use\(value\)/);
+});
+
+test('verifyRendered rejects an added parameter whose default was lost', () => {
+  const text = 'void f(int a) {}\n';
+  const analysis = mustAnalyze(text, 'void f', 'cpp');
+  const open = analysis.model.paramListOpen;
+  const close = analysis.model.paramListClose;
+  const newText = 'void f(int a, int x) {}\n';
+  const edits = [{ start: open + 1, end: close, newText: 'int a, int x' }];
+  const result = verifyRendered({
+    originalText: text,
+    newText,
+    edits,
+    model: analysis.model,
+    edited: {
+      name: 'f',
+      returnType: 'void',
+      params: [
+        { id: 0, name: 'a', type: 'int' },
+        { id: -1, name: 'x', type: 'int', defaultValue: '0' },
+      ],
+    },
+    info: analysis.info,
+    langId: 'cpp',
+    mask: analysis.mask,
+    paramReordered: true,
+  });
+  assert.deepEqual(result, { ok: false, reason: 'defaults' });
+});
+
+/* ------------------------------------------------------------------ */
+/* parameter usage                                                     */
+/* ------------------------------------------------------------------ */
+
+test('usage scan ignores comments, strings and member accesses', () => {
+  const text = [
+    'int combine(int a, int b) {',
+    '  // b is only mentioned here',
+    '  const char *s = "b";',
+    '  obj.b();',
+    '  p->b();',
+    '  int total = a;',
+    '  return total + help(b);',
+    '}',
+    '',
+  ].join('\n');
+  const analysis = mustAnalyze(text, 'int combine', 'cpp');
+  const a = findParameterUsages(text, analysis.mask, analysis.model, 0);
+  const b = findParameterUsages(text, analysis.mask, analysis.model, 1);
+  assert.equal(a.count, 1);
+  assert.deepEqual(a.lines, [6]);
+  assert.equal(b.count, 1);
+  assert.deepEqual(b.lines, [7]);
+});
+
+test('usage scan counts default-value references and flags patterns', () => {
+  const cpp = 'void f(int a, int b = a) {}\n';
+  const cppAnalysis = mustAnalyze(cpp, 'void f', 'cpp');
+  const a = findParameterUsages(cpp, cppAnalysis.mask, cppAnalysis.model, 0);
+  assert.equal(a.count, 1);
+  assert.equal(a.lines[0], 1);
+
+  const ts = 'function pick({ first, second }) {\n  return first;\n}\n';
+  const tsAnalysis = mustAnalyze(ts, 'function pick', 'ts');
+  const pattern = findParameterUsages(ts, tsAnalysis.mask, tsAnalysis.model, 0);
+  assert.equal(pattern.uncertain, true);
+  assert.equal(pattern.count, 1);
+  assert.deepEqual(pattern.lines, [2]);
+});
+
