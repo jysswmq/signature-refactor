@@ -9,9 +9,8 @@ import {
   matchClose,
   splitParamListChunks,
   splitTopLevel,
-  trimRange,
 } from '../src/core/text.js';
-import { analyzeAt, findDeclarations, parseDeclaration } from '../src/core/signature.js';
+import { analyzeAt, findDeclarations } from '../src/core/signature.js';
 import { findCallSites } from '../src/core/callsites.js';
 import {
   buildCallSitePlan,
@@ -909,7 +908,7 @@ test('moves nested function-pointer parameters and comments as one block', () =>
   assert.equal(plan.ok, true, JSON.stringify(plan.errors));
   assert.match(
     plan.newText,
-    /int \(\*make_runner\(\n    int flags \/\* bits \*\/,\n    int \(\*stage\)\(StageCallback, int\) \/\/ stage\n\)\)\(StageCallback, int\)/,
+    /int \(\*make_runner\(\n {4}int flags \/\* bits \*\/,\n {4}int \(\*stage\)\(StageCallback, int\) \/\/ stage\n\)\)\(StageCallback, int\)/,
   );
   assert.match(plan.newText, /make_runner\(2, primary_stage\)/);
 });

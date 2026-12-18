@@ -50,6 +50,10 @@ function pickEnum(value, allowed, fallback) {
  * @property {number} maxImpactItems
  * @property {boolean} applyRecursivelyToCalls
  * @property {boolean} crossFileCallSites scan the workspace for call sites
+ * @property {number} scanMaxFiles     workspace scan file cap (1..2000)
+ * @property {number} scanMaxSites     workspace scan call-site cap (1..10000)
+ * @property {number} scanMaxFileSizeKB skip files larger than this (64..65536)
+ * @property {number} scanTimeoutMs    how long apply waits for a running scan (500..60000)
  * @property {string} fontFamily      empty = VS Code UI font
  * @property {number} fontSize        px, 9..32
  * @property {string} codeFontFamily  empty = VS Code editor font
@@ -72,8 +76,16 @@ export function readConfig() {
   return {
     longPressMs: clampNumber(settings.get('longPressMs', 200), 120, 2000, 200),
     maxImpactItems: Math.round(clampNumber(settings.get('maxImpactItems', 20), 0, 200, 20)),
-    applyRecursivelyToCalls: settings.get('applyRecursivelyToCalls', true) !== false,
-    crossFileCallSites: settings.get('crossFileCallSites', true) !== false,
+    applyRecursivelyToCalls: /** @type {any} */ (settings.get('applyRecursivelyToCalls', true)) !== false,
+    crossFileCallSites: /** @type {any} */ (settings.get('crossFileCallSites', true)) !== false,
+    scanMaxFiles: Math.round(clampNumber(settings.get('scanMaxFiles', 120), 1, 2000, 120)),
+    scanMaxSites: Math.round(clampNumber(settings.get('scanMaxSites', 300), 1, 10000, 300)),
+    scanMaxFileSizeKB: Math.round(
+      clampNumber(settings.get('scanMaxFileSizeKB', 2048), 64, 65536, 2048),
+    ),
+    scanTimeoutMs: Math.round(
+      clampNumber(settings.get('scanTimeoutMs', 5000), 500, 60000, 5000),
+    ),
     fontFamily: cleanFamily(settings.get('fontFamily', '')),
     fontSize: clampNumber(settings.get('fontSize', 13), 9, 32, 13),
     codeFontFamily: cleanFamily(settings.get('codeFontFamily', '')),
@@ -82,8 +94,8 @@ export function readConfig() {
     colorTheme: pickEnum(settings.get('colorTheme', 'auto'), COLOR_THEMES, 'auto'),
     accentColor: cleanColor(settings.get('accentColor', '')),
     groupBorderColor: cleanColor(settings.get('groupBorderColor', '')),
-    showHierarchy: settings.get('showHierarchy', true) !== false,
-    expandHierarchy: settings.get('expandHierarchy', false) === true,
+    showHierarchy: /** @type {any} */ (settings.get('showHierarchy', true)) !== false,
+    expandHierarchy: /** @type {any} */ (settings.get('expandHierarchy', false)) === true,
     typedefExtractPrompt: pickEnum(
       settings.get('typedefExtractPrompt', 'always'),
       TYPEDEF_EXTRACT_PROMPTS,

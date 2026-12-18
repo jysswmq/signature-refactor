@@ -8,16 +8,62 @@ import { analyzeAt, findDeclarations } from '../core/signature.js';
 import { findCallSites } from '../core/callsites.js';
 import { buildPlan, describeEditable, mapCallArguments } from '../core/plan.js';
 import { classifyCode } from '../core/lex.js';
-import { langInfo } from '../core/lang.js';
+import { MaskCache, langInfo } from '../core/lang.js';
 import { lineAt, lineStarts } from '../core/text.js';
+
+/**
+ * Interpret preview/confidence limits. `maxImpactItems = 0` (and any
+ * non-positive or non-finite value) means "no limit"; positive values are
+ * capped to whole rows.
+ * @param {unknown} value
+ * @returns {number}
+ */
+export function limitOf(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number <= 0) return Infinity;
+  return Math.floor(number);
+}
+
+/** Shared token-mask cache; keyed by `${uri}@${version}`. */
+const maskCache = new MaskCache(16);
+
+/**
+ * Return a cached lexer mask for this document version, or `undefined` when
+ * the document has no stable uri/version (the caller then lexes normally).
+ * Documents are immutable per version in VS Code and in the test double, so a
+ * hit can never describe different text.
+ *
+ * @param {{uri?: any, version?: number, languageId?: string}} document
+ * @param {string} text
+ * @returns {Uint8Array|undefined}
+ */
+export function maskForDocument(document, text) {
+  if (!document || !document.uri || typeof document.uri.toString !== 'function') return undefined;
+  if (!Number.isFinite(document.version) || typeof document.languageId !== 'string') {
+    return undefined;
+  }
+  let key;
+  try {
+    key = `${document.uri.toString()}@${document.version}`;
+  } catch {
+    return undefined;
+  }
+  if (!key) return undefined;
+  try {
+    return maskCache.get(key, text, langInfo(document.languageId).family);
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * @param {string} text
  * @param {number} offset
  * @param {string} langId
+ * @param {Uint8Array} [cachedMask]
  */
-export function analyzeText(text, offset, langId) {
-  const analysis = analyzeAt(text, offset, langId);
+export function analyzeText(text, offset, langId, cachedMask) {
+  const analysis = analyzeAt(text, offset, langId, cachedMask);
   if (!analysis.ok) return analysis;
   const sites = findCallSites(
     text,
@@ -48,11 +94,12 @@ export function analyzeText(text, offset, langId) {
  * @param {string} text
  * @param {string} langId
  * @param {import('../core/signature.js').FunctionModel} previous
+ * @param {Uint8Array} [cachedMask]
  * @returns {import('../core/signature.js').FunctionModel|null}
  */
-export function relocateDeclaration(text, langId, previous) {
+export function relocateDeclaration(text, langId, previous, cachedMask) {
   const info = langInfo(langId);
-  const mask = classifyCode(text, info.family);
+  const mask = cachedMask || classifyCode(text, info.family);
   const candidates = findDeclarations(text, mask, info, previous.name).filter(
     (model) => model.params.length === previous.params.length || model.kind !== 'definition',
   );
@@ -161,7 +208,7 @@ export function toEdited(model, payload) {
 }
 
 /**
- * @param {ReturnType<typeof analyzeText> & {ok:true}} analysis
+ * @param {ReturnType<typeof analyzeText>} analysis
  * @param {{name:string,returnType:string,params:{id:number,name:string,type:string}[]}} edited
  * @param {{applyRecursivelyToCalls?:boolean, excludedCallSites?:number[]}} [options]
  */
@@ -179,8 +226,11 @@ export function computePlan(analysis, edited, options = {}) {
   });
 }
 
-/** Baseline rows shown before the user has changed anything. */
-export function initialPreviews(analysis, maxItems) {
+/**
+ * Baseline rows shown before the user has changed anything.
+ * `maxItems` is an already-resolved limit (may be Infinity for "all").
+ */
+export function initialPreviews(analysis, maxItems = Infinity) {
   const identity = analysis.model.params.map((param) => param.index);
   const rows = [];
   for (const site of analysis.sites) {
@@ -199,7 +249,7 @@ export function initialPreviews(analysis, maxItems) {
       selected: true,
       selectable: false,
     });
-    if (rows.length >= maxItems * 4) break;
+    if (rows.length >= maxItems) break;
   }
   return rows;
 }

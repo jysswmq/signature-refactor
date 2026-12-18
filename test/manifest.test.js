@@ -1,0 +1,63 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
+import { LANGUAGE_IDS } from '../src/core/lang.js';
+
+const root = resolve(import.meta.dirname, '..');
+const pkg = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'));
+const nlsEn = JSON.parse(readFileSync(resolve(root, 'package.nls.json'), 'utf8'));
+const nlsZh = JSON.parse(readFileSync(resolve(root, 'package.nls.zh-cn.json'), 'utf8'));
+const workflow = readFileSync(resolve(root, '.github/workflows/publish.yml'), 'utf8');
+
+test('manifest activation languages stay in sync with LANGUAGE_IDS', () => {
+  const events = pkg.activationEvents;
+  assert.ok(Array.isArray(events) && events.length > 0);
+  assert.ok(
+    events.every((event) => typeof event === 'string' && event.startsWith('onLanguage:')),
+    'activationEvents only lists onLanguage events',
+  );
+  assert.equal(new Set(events).size, events.length, 'activationEvents has no duplicates');
+  const ids = events.map((event) => event.slice('onLanguage:'.length));
+  assert.deepEqual(ids.slice().sort(), [...LANGUAGE_IDS].slice().sort());
+});
+
+test('capabilities explicitly disable untrusted and virtual workspaces with localized reasons', () => {
+  assert.ok(pkg.capabilities, 'manifest declares capabilities');
+  const untrusted = pkg.capabilities.untrustedWorkspaces;
+  const virtual = pkg.capabilities.virtualWorkspaces;
+  assert.equal(untrusted?.supported, false);
+  assert.equal(virtual?.supported, false);
+  for (const [name, capability] of [
+    ['untrustedWorkspaces', untrusted],
+    ['virtualWorkspaces', virtual],
+  ]) {
+    const placeholder = capability.description;
+    assert.match(placeholder, /^%.+%$/, `${name} description is an NLS placeholder`);
+    const key = placeholder.slice(1, -1);
+    for (const [locale, nls] of [['en', nlsEn], ['zh-cn', nlsZh]]) {
+      assert.equal(typeof nls[key], 'string', `${locale} has ${key}`);
+      assert.ok(nls[key].trim().length > 0, `${locale} ${key} is non-empty`);
+    }
+  }
+});
+
+test('manifest declares the Node.js requirement for build and packaging tooling', () => {
+  assert.equal(pkg.engines.vscode, '^1.85.0');
+  assert.equal(pkg.engines.node, '>=22');
+});
+
+test('packaging and release workflow share the pinned local vsce', () => {
+  const packageScript = readFileSync(resolve(root, 'scripts/package.mjs'), 'utf8');
+  assert.match(pkg.devDependencies['@vscode/vsce'], /^\d+\.\d+\.\d+$/);
+  assert.ok(packageScript.includes("require.resolve('@vscode/vsce/package.json')"));
+  assert.ok(packageScript.includes("'--no-dependencies'"));
+  assert.ok(workflow.includes('npm run vsix -- --out'));
+  assert.ok(workflow.includes('npm exec -- vsce publish --oidc'));
+  assert.ok(!workflow.includes('vsce@latest'));
+  assert.ok(workflow.includes('actions/checkout@v4'));
+  assert.ok(workflow.includes('actions/setup-node@v4'));
+  assert.ok(!workflow.includes('actions/checkout@v5'));
+  assert.ok(!workflow.includes('actions/setup-node@v5'));
+});

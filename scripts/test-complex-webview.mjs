@@ -5,11 +5,11 @@
  *
  *   node scripts/test-complex-webview.mjs
  *
- * Skips (exit 0) with a notice when Edge is not installed.
+ * Skips (exit 0) locally when no browser is found; fails on CI.
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { renderHtml } from '../src/webview/html.js';
@@ -17,23 +17,13 @@ import { getStrings } from '../src/i18n.js';
 import { analyzeAt } from '../src/core/signature.js';
 import { buildHierarchy } from '../src/core/hierarchy.js';
 import { describeEditable, previewSignature } from '../src/core/plan.js';
+import { createUiProfile, createUiWorkdir, requireUiBrowser } from './ui-browser.mjs';
 
 const root = resolve(import.meta.dirname, '..');
-const outDir = resolve(root, '.preview');
-mkdirSync(outDir, { recursive: true });
+const outDir = createUiWorkdir('complex-ui');
 
-const EDGE_CANDIDATES = [
-  'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-  'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
-  '/usr/bin/microsoft-edge',
-  '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-];
-
-const edge = EDGE_CANDIDATES.find((candidate) => existsSync(candidate));
-if (!edge) {
-  console.log('[complex-ui] Microsoft Edge not found — skipping (install Edge or run the preview manually).');
-  process.exit(0);
-}
+const browser = requireUiBrowser('complex-ui');
+const profile = createUiProfile('complex-ui');
 
 const nonce = 'complexuitest-nonce-0123456789ab';
 
@@ -348,13 +338,13 @@ const page = resolve(outDir, 'complex-ui-test.html');
 writeFileSync(page, patched, 'utf8');
 
 const result = spawnSync(
-  edge,
+  browser,
   [
     '--headless=new',
     '--disable-gpu',
     '--no-first-run',
     '--hide-scrollbars',
-    `--user-data-dir=${resolve(outDir, 'complex-ui-profile')}`,
+    `--user-data-dir=${profile}`,
     '--virtual-time-budget=8000',
     '--dump-dom',
     pathToFileURL(page).toString(),
@@ -365,7 +355,7 @@ const result = spawnSync(
 const dom = result.stdout || '';
 const match = dom.match(/<pre id="out">([\s\S]*?)<\/pre>/);
 if (!match) {
-  console.error('[complex-ui] no result block found; Edge output:');
+  console.error('[complex-ui] no result block found; browser output:');
   console.error((dom || result.stderr || '').slice(0, 2000));
   process.exit(1);
 }

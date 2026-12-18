@@ -14,7 +14,18 @@
     "url": "https://github.com/jysswmq/signature-refactor/issues"
   },
   "engines": {
-    "vscode": "^1.85.0"
+    "vscode": "^1.85.0",
+    "node": ">=22"
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "%capabilities.untrustedWorkspaces.description%"
+    },
+    "virtualWorkspaces": {
+      "supported": false,
+      "description": "%capabilities.virtualWorkspaces.description%"
+    }
   },
   "categories": [
     "Programming Languages",
@@ -134,6 +145,38 @@
           "default": true,
           "scope": "window",
           "description": "%config.crossFileCallSites.description%"
+        },
+        "signatureRefactor.scanMaxFiles": {
+          "type": "number",
+          "default": 120,
+          "minimum": 1,
+          "maximum": 2000,
+          "scope": "window",
+          "description": "%config.scanMaxFiles.description%"
+        },
+        "signatureRefactor.scanMaxSites": {
+          "type": "number",
+          "default": 300,
+          "minimum": 1,
+          "maximum": 10000,
+          "scope": "window",
+          "description": "%config.scanMaxSites.description%"
+        },
+        "signatureRefactor.scanMaxFileSizeKB": {
+          "type": "number",
+          "default": 2048,
+          "minimum": 64,
+          "maximum": 65536,
+          "scope": "window",
+          "description": "%config.scanMaxFileSizeKB.description%"
+        },
+        "signatureRefactor.scanTimeoutMs": {
+          "type": "number",
+          "default": 5000,
+          "minimum": 500,
+          "maximum": 60000,
+          "scope": "window",
+          "description": "%config.scanTimeoutMs.description%"
         },
         "signatureRefactor.typedefExtractPrompt": {
           "type": "string",
@@ -290,13 +333,24 @@
     "build": "node scripts/build.mjs",
     "watch": "node scripts/build.mjs --watch",
     "test": "node --test \"test/**/*.test.js\"",
-    "preview": "node scripts/preview-panel.mjs",
+    "preview": "node scripts/build.mjs && node scripts/preview-panel.mjs",
     "icon": "py -3 scripts/make-icon.py",
     "vsix": "node scripts/build.mjs && node scripts/package.mjs",
-    "test:ui": "node scripts/test-webview.mjs && node scripts/test-typedef-webview.mjs && node scripts/test-delete-webview.mjs && node scripts/test-remote-webview.mjs && node scripts/test-add-webview.mjs && node scripts/test-responsive.mjs && node scripts/test-complex-webview.mjs && node scripts/test-comment-webview.mjs",
-    "smoke": "node scripts/smoke.mjs"
+    "test:ui": "node scripts/build.mjs && node scripts/test-webview.mjs && node scripts/test-typedef-webview.mjs && node scripts/test-delete-webview.mjs && node scripts/test-remote-webview.mjs && node scripts/test-add-webview.mjs && node scripts/test-responsive.mjs && node scripts/test-complex-webview.mjs && node scripts/test-comment-webview.mjs",
+    "smoke": "node scripts/smoke.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint .",
+    "clean": "node scripts/clean.mjs"
   },
   "devDependencies": {
-    "esbuild": "0.21.5"
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^22.20.8",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "4.1.1",
+    "esbuild": "0.21.5",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.0",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.76.0"
   }
 }

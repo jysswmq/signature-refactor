@@ -74,9 +74,10 @@ export function findParameterUsages(text, mask, model, paramIndex) {
   const param = model.params[index];
   if (!param || !Number.isInteger(param.start) || !Number.isInteger(param.end)) return empty;
 
+  const trimmedText = String(param.text || '').trim();
   const destructured =
     param.mode === 'pattern' ||
-    (param.name === '' && /^[\[{]/.test(String(param.text || '').trim()));
+    (param.name === '' && (trimmedText.startsWith('[') || trimmedText.startsWith('{')));
   let names = [];
   if (destructured) {
     names = patternNames(text.slice(param.start, param.end));

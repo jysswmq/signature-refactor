@@ -55,6 +55,8 @@ const STRINGS = {
       'A file changed after the workspace scan, so nothing was applied. The panel will rescan; review the rows and try again.',
     'host.warn.remoteScanIncomplete':
       'The workspace scan is still running, so nothing was applied. Wait a moment and try again.',
+    'host.warn.remoteScanFailed':
+      'The workspace scan failed, so nothing was applied. Reopen the panel to scan other files again.',
     'host.warn.remotePlan':
       'Call sites in {count} file(s) could not be planned and were left unchanged. Apply was cancelled.',
     'codeAction.editSignature': 'Edit function signature (rename / reorder parameters)…',
@@ -398,6 +400,8 @@ const STRINGS = {
     'host.warn.remoteChanged':
       '有文件在工作区扫描之后发生了变化，本次没有应用任何修改。面板会重新扫描，请核对后再试。',
     'host.warn.remoteScanIncomplete': '工作区扫描尚未完成，本次没有应用修改。请稍候再试。',
+    'host.warn.remoteScanFailed':
+      '工作区扫描失败，本次没有应用任何修改。请关闭面板后重新打开再试。',
     'host.warn.remotePlan':
       '{count} 个文件中的调用处无法生成修改，已保持原样；本次应用已取消。',
     'codeAction.editSignature': '编辑函数签名（重命名 / 重排参数）…',

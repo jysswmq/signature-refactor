@@ -86,9 +86,11 @@ const NOT_A_TYPE_WORD =
  * @property {number} nameInsertPos where a name would be inserted when unnamed
  * @property {string} suffix      e.g. '[3]' or ': 3' (bitfield)
  * @property {string} defaultValue
- * @property {boolean} optional
- * @property {boolean} variadic
- * @property {'named'|'unnamed'|'pattern'} mode
+ * @property {boolean} [optional]
+ * @property {boolean} [variadic]
+ * @property {'named'|'unnamed'|'pattern'} [mode]
+ * @property {any} [typeNode] shallow declarator type node for this parameter
+ * @property {boolean} [typeSynthetic]
  */
 
 /**
@@ -99,9 +101,10 @@ const NOT_A_TYPE_WORD =
  * @property {string} qualifier      e.g. 'Foo::'
  * @property {number} headStart
  * @property {number} headEnd
- * @property {{text: string, start: number, end: number}} returnType
+ * @property {{text: string, start: number, end: number, synthetic?: boolean}} returnType
  * @property {'before'|'after'} returnTypePosition
  * @property {Param[]} params
+ * @property {{start:number,end:number}[]} [paramChunks]
  * @property {number} paramListOpen
  * @property {number} paramListClose
  * @property {'definition'|'declaration'|'arrow'} kind
@@ -109,18 +112,14 @@ const NOT_A_TYPE_WORD =
  * @property {number} bodyStart
  * @property {number} bodyEnd
  * @property {'cpp'|'ts'} style
+ * @property {any} [structured] parsed return/parameter declarator nodes (C++ style)
+ * @property {boolean} [structureOnly]
+ * @property {string} [signatureText]
  */
 
 /* ------------------------------------------------------------------ */
 /* small helpers                                                       */
 /* ------------------------------------------------------------------ */
-
-/** First index >= start with a code character, or `end`. */
-function nextCode(text, mask, start, end) {
-  let i = start;
-  while (i < end && mask[i] !== KIND.CODE) i++;
-  return i;
-}
 
 /** First code character at or after `start` (skipping ws/comments), or -1. */
 function nextSignificant(text, mask, start, limit = text.length) {
@@ -865,6 +864,7 @@ function declarationStartBefore(text, mask, nameStart) {
  * pointer) return type. The function name, parameter names and parameter order
  * stay editable; only the return type is read-only (`returnType.synthetic`).
  */
+/** @returns {FunctionModel|null} */
 function parseNestedDeclarator(text, mask, info, { name, nameStart, nameEnd }) {
   const groupOpen = findDeclaratorGroup(text, mask, nameStart);
   if (groupOpen < 0) return null;
@@ -892,6 +892,7 @@ function parseNestedDeclarator(text, mask, info, { name, nameStart, nameEnd }) {
   if (!head.specifierText || NOT_A_TYPE_WORD.test(specifierText)) return null;
   if (!head.params || !head.paramList) return null;
 
+  /** @type {'definition'|'declaration'|'arrow'} */
   let kind;
   let bodyStart = -1;
   let bodyEnd = -1;
@@ -948,6 +949,7 @@ function parseNestedDeclarator(text, mask, info, { name, nameStart, nameEnd }) {
   };
 }
 
+/** @returns {FunctionModel|null} */
 function parseParenDeclaration(text, mask, info, { name, nameStart, nameEnd, openParen, style }) {
   const close = matchClose(text, openParen, mask);
   if (close < 0) return null;
@@ -1035,7 +1037,7 @@ function parseParenDeclaration(text, mask, info, { name, nameStart, nameEnd, ope
     paramChunks: chunks,
     paramListOpen: openParen,
     paramListClose: close,
-    kind: after.kind === 'arrow' ? 'arrow' : after.kind,
+    kind: /** @type {any} */ (after.kind === 'arrow' ? 'arrow' : after.kind),
     syntax: !returnType.text && qualifier ? 'constructor' : syntax,
     bodyStart,
     bodyEnd,
@@ -1052,6 +1054,7 @@ function parseParenDeclaration(text, mask, info, { name, nameStart, nameEnd, ope
   };
 }
 
+/** @returns {FunctionModel|null} */
 function parseArrowDeclaration(text, mask, info, { name, nameStart, nameEnd, eqAt }) {
   let i = skipSpaceForward(text, eqAt + 1);
   if (text.startsWith('async', i) && !isWordChar(text[i + 5])) i = skipSpaceForward(text, i + 5);
@@ -1124,6 +1127,8 @@ function parseArrowDeclaration(text, mask, info, { name, nameStart, nameEnd, eqA
         type: '',
         typeStart: word.start,
         typeEnd: word.start,
+        declaratorStart: word.start,
+        declaratorEnd: word.end,
         nameInsertPos: word.start,
         suffix: '',
         defaultValue: '',
@@ -1204,10 +1209,17 @@ function dedupeModels(models) {
  * @property {string} [message] human readable failure message
  * @property {string} langId
  * @property {string} text analysed document, for token-based refactors
- * @property {import('./lang.js').MaskCache|Uint8Array} mask
+ * @property {Uint8Array|null} mask
  * @property {FunctionModel} [model]
  * @property {FunctionModel[]} [declarations]
  * @property {boolean} multipleDeclarations
+ * @property {boolean} [fromCallSite]
+ * @property {any} [info]
+ * @property {Map<string, any>} [typedefs]
+ * @property {any[]} [sites]
+ * @property {any} [editable]
+ * @property {(target:number)=>number} [lineOf]
+ * @property {number} [lineCount]
  */
 
 /**
@@ -1259,6 +1271,7 @@ export function analyzeAt(text, offset, langId, cachedMask) {
       code: 'internal-parse-error',
       message: m('core.cursor.internalParseError'),
       langId,
+      text,
       mask: cachedMask || null,
       declarations: [],
       multipleDeclarations: false,

@@ -144,11 +144,14 @@ Function_shift
 ## 跨文件调用处（项目层）
 
 - 打开面板后在后台调用 `workspace.findFiles` 扫描工作区，只读取与当前文件同语言族的源文件；
-  活动文件本身与 `node_modules` / `.git` / 构建输出目录直接跳过。
+  活动文件本身与 `node_modules` / `.git` / `.svn` / `dist` / `out` / `build` / `target` 等构建输出目录直接跳过。
+- 打开文件前先用 `text.includes(函数名)` 预过滤：不含函数名的文件不会进入词法与调用点解析。
+  文件读取走有界并发池（默认 4、上限 8），结果仍按路径排序，保证输出确定。
 - 每个候选文件用 `workspace.openTextDocument` 读取（拿到正确的编码与换行），复用同一套
   `classifyCode` + `findCallSites`，再交给**只改调用处**的编辑计划器，不会重建远程文件的声明。
-- 上限：120 个文件、300 处调用、2 MB 文本；达到上限会在面板里提示“部分文件未检查”，
-  不会悄悄截断。
+- 默认上限：120 个文件、300 处调用、2 MB 文本，可用 `signatureRefactor.scanMaxFiles` /
+  `scanMaxSites` / `scanMaxFileSizeKB` 调整；达到上限会停在完整文件边界并在面板里提示
+  “部分文件未检查”，不会悄悄截断。应用前等待运行中扫描的最长时间由 `scanTimeoutMs` 控制。
 - 文件按相对路径分组；每个可勾选的调用处对应一个复选框，文件头有全选/半选状态。
   语言服务器的“语义 / 未验证 / 不匹配”标签同样会出现在远程行上，只做提示。
 - 应用前重新打开每个受影响文件，比较扫描时的版本、全文与 mtime/size；任一不一致就整体取消，
@@ -207,7 +210,7 @@ Function_shift
   配对与更强的语义信息，后续再做。
 - 调用处按「函数名 + 实参个数」匹配；同名重载或另一个类的同名方法可能被一起改写（包括其它文件），
   应用前请核对预览与置信度。
-- 工作区扫描上限 120 个文件 / 300 处调用 / 2 MB；超出时提示“部分文件未检查”，避免打开面板就扫全仓库。
+- 工作区扫描默认上限 120 个文件 / 300 处调用 / 2 MB（可用 `signatureRefactor.scanMaxFiles` / `scanMaxSites` / `scanMaxFileSizeKB` 调整）；超出时提示“部分文件未检查”，避免打开面板就扫全仓库。
 - 跨文件重命名只重写 `name(...)` 形式的调用 token，不改 `&name`、函数指针赋值等其它出现处。
 - 文本级实现不会改注释和字符串里的文字，也无法区分 `Other::name(...)` 这类同名但不同类的成员函数。
 - 返回函数指针/函数指针数组、或带 `(*name(...))` 嵌套声明符的函数**不是整面板只读**：函数名、参数名、
@@ -232,6 +235,10 @@ Function_shift
 | `signatureRefactor.maxImpactItems` | `20` | 最多列出多少条调用处预览（`0` = 全部） |
 | `signatureRefactor.applyRecursivelyToCalls` | `true` | 关闭后只改函数声明本身，不动调用处 |
 | `signatureRefactor.crossFileCallSites` | `true` | 打开面板后扫描工作区，把其它文件中的调用处也纳入预览/应用；关闭后只改当前文件 |
+| `signatureRefactor.scanMaxFiles` | `120` | 工作区扫描最多打开多少个候选文件（1–2000） |
+| `signatureRefactor.scanMaxSites` | `300` | 最多收集多少处跨文件调用（1–10000）；达到上限时停在完整文件边界 |
+| `signatureRefactor.scanMaxFileSizeKB` | `2048` | 跳过大于该大小的源文件（KB，64–65536） |
+| `signatureRefactor.scanTimeoutMs` | `5000` | 应用前等待进行中工作区扫描的最长时间（毫秒，500–60000） |
 | `signatureRefactor.typedefExtractPrompt` | `"always"` | 提取嵌套参数为 typedef 时是否弹出别名输入框；`never` 直接采用建议名称 |
 | `signatureRefactor.typedefPlacement` | `"declaration"` | `declaration` = 插在当前函数声明上方；`top` = 插在文件顶部 `#include` 与前置 typedef 之后 |
 | `signatureRefactor.showHierarchy` | `true` | 为返回函数指针、函数指针形参等声明显示「函数层级结构」区域；关闭后普通面板不显示，但仍可用「查看函数层级结构」命令打开 |
@@ -294,6 +301,9 @@ VS Code 的**全局**字体、界面语言和全局颜色主题由 VS Code 自�
   同语言源文件来查找调用处；不写入、不上传，关闭面板即释放。只有点击「应用修改」后，才会通过
   VS Code 的 `WorkspaceEdit` 写入受影响的文件。关闭该设置后只读取当前编辑器。
 - 配置项由 VS Code 的 settings 机制保存在本地，扩展不额外持久化用户数据。
+- **工作区信任**：manifest 显式声明 `capabilities.untrustedWorkspaces.supported = false` 与
+  `capabilities.virtualWorkspaces.supported = false`（附中英文说明），在不受信任的工作区或虚拟工作区中
+  VS Code 不会启用改写本地源文件的命令。
 
 ## 安装
 
@@ -309,37 +319,50 @@ code --install-extension jysswmq.signature-refactor
 
 ```bash
 npm install
-npm run vsix          # 生成 signature-refactor-0.4.0.vsix
-code --install-extension signature-refactor-0.4.0.vsix
+VERSION=$(node -p "require('./package.json').version")
+npm run vsix                           # 生成 signature-refactor-${VERSION}.vsix
+code --install-extension "signature-refactor-${VERSION}.vsix"
 ```
 
 也可以在 VS Code 里 `Ctrl+Shift+P` → `Extensions: Install from VSIX…` 选择该文件。
-官方 `vsce` 同样可用：
-
-```bash
-npx @vscode/vsce package
-```
+本地构建与打包需要 **Node.js 22 或更高版本**（`package.json` 的 `engines.node` 为 `>=22`，与固定的
+`@vscode/vsce 4.1.1` 一致；用户安装已打好的 VSIX 或 Marketplace 版本不需要安装 Node.js）。
+`npm run vsix` 与 CI/release 共用同一个本地固定版本 `@vscode/vsce`（`--no-dependencies`），不再使用
+`npx @vscode/vsce@latest`；可用 `npm run vsix -- --out <path>` 指定输出路径。
 
 **开发模式**
 
 ```bash
 npm install
-npm run build         # esbuild → dist/extension.js
+npm run build         # esbuild → dist/extension.js 与小窗 media/panel.js
 ```
 
 用 VS Code 打开本目录，按 `F5`（Run Extension）启动加载了本扩展的扩展开发宿主窗口。
 
 ## 开发
 
+本地开发、构建与打包需要 Node.js 22 或更高版本（`engines.node >= 22`；CI 使用 Node 22）。扩展运行在
+VS Code 自带的扩展宿主进程中，用户不需要安装 Node.js。
+
 ```bash
-npm test              # 182 个 node:test 用例：解析器、嵌套声明符、typedef 展开、按字段编辑安全、注释归属与渲染后校验、删除/新增参数、跨文件调用计划、i18n、宿主端到端
-npm run test:ui       # 260 项无头浏览器检查：59 项交互 + 15 项 typedef + 24 项删除 + 40 项跨文件 + 31 项新增参数（C++/Java）+ 42 项 320/400/640px 响应式 + 29 项复杂声明 + 20 项带注释的嵌套参数重排（需要 Edge/Chrome）
-npm run watch         # esbuild watch
-npm run preview       # 生成 .preview/panel-*.html，可用浏览器查看小窗 UI
+npm test              # 204 个 node:test 用例：解析器、嵌套声明符、typedef 展开与提取、按字段编辑安全、注释归属与渲染后校验、删除/新增参数、信任层与置信度、跨文件调用计划、并发池/扫描上限/diff 缓存/配置清洗/VSIX 一致性、manifest 语言/能力/Node 版本/打包路径一致性、i18n、宿主端到端
+npm run test:ui       # 先构建小窗，再跑 260 项无头浏览器检查：59 项交互 + 15 项 typedef + 24 项删除 + 40 项跨文件 + 31 项新增参数（C++/Java）+ 42 项 320/400/640px 响应式 + 29 项复杂声明 + 20 项带注释的嵌套参数重排（需要 Edge/Chrome/Chromium 或 UI_BROWSER_PATH）
+npm run typecheck     # tsc --noEmit + checkJs（tsconfig.json）
+npm run lint          # ESLint（eslint.config.mjs，核心/宿主含 @typescript-eslint/no-floating-promises）
+npm run build         # esbuild：dist/extension.js + media/panel.js
+npm run watch         # esbuild watch（扩展 + 小窗）
+npm run preview       # 构建小窗并生成 .preview/panel-*.html，可用浏览器查看小窗 UI
+npm run clean         # 清理 dist/.preview/test/.tmp/.tmp/coverage 与根目录 *.vsix（保留由源码重新生成的 media/panel.js）
 ```
 
 响应式检查把真实小窗放进固定 320 / 400 / 640px 宽的 iframe，逐项验证无横向滚动、
-卡片不溢出、页脚按钮不重叠；无头浏览器找不到时会跳过而不是误报通过。
+卡片不溢出、页脚按钮不重叠。无头 UI 脚本共用 `scripts/ui-browser.mjs` 查找浏览器：
+可用 `UI_BROWSER_PATH` 指定 Chromium 可执行文件；找不到浏览器时**本地**打印提示并以 0 跳过，
+**CI（`CI=true`）或 `UI_BROWSER_PATH` 指向不存在的文件时直接失败**，避免把没跑当成通过。
+每次运行在系统临时目录（`os.tmpdir()`）创建独立的浏览器 profile 与生成的 HTML 页面，进程退出时自动删除；
+`npm test` 的临时 bundle、UI 测试页面与 VSIX 验证产物也全部写入系统临时目录并在退出时清理，测试不向仓库写文件；
+仓库里的 `.preview/` 仅由 `npm run preview` 生成。CI 的 `test` job 使用 Node 22，依次执行 `npm run typecheck` →
+`npm run lint` → `npm test` → `npm run build` → 固定版本 Chrome 运行 `npm run test:ui`。
 
 ### 代码结构
 
@@ -355,34 +378,63 @@ src/
     hierarchy.js       由类型节点构建可序列化的函数层级树（alias 元数据）
     callsites.js       调用点扫描 + 嵌套关系
     usage.js           参数使用分析（删除确认、typedef 提取）
-    plan.js            编辑计划：重命名 + 重排 → 互不重叠的编辑集；跨文件只改调用处的计划器
+    plan.js            编辑计划对外入口（barrel，保持原导出）
+    plan/
+      editable.js      可编辑性：可变参数、删除/新增参数能力
+      render.js        编辑树渲染：列表区域、缩进、注释归属
+      callsites.js     调用处实参重排计划（含嵌套调用）
+      planner.js       单文件 / 跨文件编辑计划总装
+      verify.js        渲染后校验、预览与统计
   host/
-    config.js          读取并清洗 signatureRefactor.* 配置
-    session.js         文档 ↔ 计划的会话层（含重新定位函数）
-    workspace-calls.js 工作区扫描（语言族过滤、数量/大小上限、mtime 快照）
-    confidence.js      调用点置信度（单文件 + 跨文件定义比对，纯提示）
-    diff.js            虚拟文档整文件 diff（支持多文件拼接）
+    config.js          读取并清洗 signatureRefactor.* 配置（扫描上限、颜色、字体、枚举）
+    session.js         文档 ↔ 计划的会话层（含重新定位函数、按内容指纹缓存 mask）
+    task-pool.js       有界并发池（默认 4 / 上限 8，保序 + 协作取消）
+    workspace-calls.js 工作区扫描（函数名预过滤、语言族过滤、可配置上限、mtime 快照）
+    confidence.js      调用点置信度（单文件 + 跨文件定义比对，有界并发，纯提示）
+    diff.js            虚拟文档整文件 diff（支持多文件拼接，40 条内容缓存淘汰）
+    remote.js          跨文件扫描控制器（扫描、应用前复核、置信度、取消令牌）
     code-actions.js    「编辑函数签名」Code Action
     panel.js           webview 面板、消息处理、应用编辑（本地 + 跨文件原子提交）
-  webview/html.js      HTML 外壳（CSP nonce + 内嵌 bootstrap JSON + data-i18n）
+  webview/
+    html.js            HTML 外壳（CSP nonce + 内嵌 bootstrap JSON + data-i18n）
+    client/            小窗交互源码（ES modules，共享 context/dom）
+      context.js       共享状态、vscode API、常量（state / ctx / boot）
+      dom.js           DOM 与本地化辅助（h / $ / L / CSS 变量 / 静态文案）
+      editor.js        就地编辑、原型 chip 渲染与焦点
+      structure.js     函数层级树渲染与键盘导航
+      params.js        参数组、删除/新增草稿、长按拖动、键盘移动
+      impact.js        当前文件调用处预览、复选框与置信度标签
+      remote.js        跨文件分组、勾选、排除项与摘要
+      shell.js         状态栏、按钮、整面板渲染
+      preview.js       预览计时、diff 与立即应用消息
+      main.js          入口：事件绑定与初始化
   i18n.js              运行时中英文字典（en / zh-cn）与 t() 翻译
   extension.js         注册命令、监听配置变更
 media/
   panel.css            主题化样式（设计令牌、焦点环、响应式断点）
-  panel.js             小窗交互：就地编辑、长按拖动、实时预览、跨文件分组勾选、热更新
+  panel.js             esbuild 从 src/webview/client/ 生成的 IIFE 包（勿手改；npm run build 刷新）
 test/
   core.test.js         解析与编辑计划单测
   host.test.js         用假 vscode 模块跑完整「命令 → 面板 → 应用 / 配置热更新」链路
+  p3-units.test.js     并发池、工作区扫描上限/截断/取消、置信度并发、diff 虚拟文档与缓存、配置清洗、VSIX 与 .vscodeignore 一致性
+  manifest.test.js     manifest 语言集合与 LANGUAGE_IDS 一致性、capabilities 显式声明与本地化、engines.node、固定版本 vsce 打包/发布路径
+  temp.js              测试用系统临时目录创建与退出清理（bundle / 打包产物）
   i18n.test.js         语言解析、字典完整性、核心层消息随语言切换
   fixtures.js          fixture 读取助手
   fixtures/c/          C 复杂声明 / typedef / 注释回归样本（fn-pointer-return、nested-comments、typedef-*）
   fake-vscode.js       vscode API 的替身（带真实 offset/position 换算）
 scripts/
-  build.mjs            esbuild 打包
-  package.mjs          手写 zip 生成 .vsix（离线可用，不需要 vsce）
+  build.mjs            esbuild 打包扩展与 webview（dist/extension.js + media/panel.js）
+  package.mjs          封装本地固定版本的 @vscode/vsce 生成 .vsix（支持 --out）
+  clean.mjs            清理构建/预览/测试临时目录与根目录 .vsix
   preview-panel.mjs    渲染 UI 预览页（多种场景 + 明暗主题 + 层级视图）
+  ui-browser.mjs       无头 UI 脚本共用的浏览器查找（UI_BROWSER_PATH / CI 失败）与临时 profile / HTML 页面清理
   test-webview.mjs     无头浏览器里的 UI 交互测试
   test-responsive.mjs  320/400/640px 布局与溢出检查
+  test-typedef-webview.mjs   提取 typedef 按钮：可见性、可聚焦、只发送 extractTypedef
+  test-delete-webview.mjs    删除形参按钮与 removeParam 往返
+  test-remote-webview.mjs    跨文件调用处：分组勾选、置信度、diff/apply 载荷
+  test-add-webview.mjs       新增形参草稿与调用处实参 chip（C++/Java）
   test-complex-webview.mjs  复杂声明面板：只读返回类型 + 可编辑名称/参数
   test-comment-webview.mjs  带注释的嵌套形参重排：面板交互 + 宿主渲染代码逐项核对
   make-icon.py         用 Pillow 生成 256px 图标
@@ -392,6 +444,8 @@ docs/
   publish.yml          PR 跑测试；打 tag 生成 GitHub Release 并用 OIDC 发布 Marketplace
 package.nls.json       命令标题 / 设置描述等 manifest 文案（英文）
 package.nls.zh-cn.json 同上（简体中文）
+tsconfig.json          tsc checkJs 配置（src/core、src/host、src/extension.js）
+eslint.config.mjs      ESLint flat config（核心/宿主类型感知校验 + 浏览器客户端 globals）
 ```
 
 ### 编辑计划是怎么保证不出错的
@@ -412,8 +466,11 @@ package.nls.zh-cn.json 同上（简体中文）
 
 1. 在 [Marketplace 发布者管理页](https://marketplace.visualstudio.com/manage) 创建发布者（ID 需与 `package.json` 的 `publisher` 一致）。
 2. 在该发布者的 **Trusted Publishing** 页面创建策略：Repository owner = `jysswmq`，Repository = `signature-refactor`，Workflow = `publish.yml`。
-3. 推送 tag，例如 `git tag v0.4.0 && git push origin v0.4.0`。
-4. `.github/workflows/publish.yml` 会运行 `npm ci` / `npm test` / `npm run build`，生成 `.vsix` 附加到 GitHub Release，然后执行 `vsce publish --oidc` 发布到 Marketplace。
+3. 推送 tag，例如 `git tag v0.5.1 && git push origin v0.5.1`（版本号与 `package.json` 一致）。
+4. `.github/workflows/publish.yml` 的 test job（Node 22）会运行 `npm ci` / `npm run typecheck` / `npm run lint` /
+   `npm test` / `npm run build` / `npm run test:ui`；release job 用 `npm run vsix`（与本地共用固定版本的
+   `@vscode/vsce`）构建并生成 `.vsix` 附加到 GitHub Release，然后用同一个本地 vsce 执行
+   `npm exec -- vsce publish --oidc --packagePath …` 发布到 Marketplace。
 
 注意：Azure DevOps 的全局 PAT 已于 **2026-12-01** 退役，官方建议使用上面的 Trusted Publishing。
 如果暂时不配置策略，tag 流程仍会产出 GitHub Release 中的 `.vsix`，可手动上传到 Marketplace 管理页。

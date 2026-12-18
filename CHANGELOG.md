@@ -1,5 +1,70 @@
 # Changelog
 
+## 0.5.1
+
+参数增删、信任层（Code Action、完整 diff、调用点勾选与置信度）与跨文件调用处，以及提取 typedef 的两个快捷设置。
+
+- **参数增删**：每个可删除的参数组带删除按钮，每个可添加的位置带添加按钮。
+  - 删除前分析函数体与默认值里的参数使用（忽略注释、字符串与 `obj.a` / `p->a` 成员访问）：正在使用的形参弹窗确认，
+    未使用的直接删除；删除可变参数时提示调用处多余实参。删除形参与重排、改名可在同一次应用里完成，声明与调用处的
+    实参同步裁剪，存活参数的边界注释原样保留。
+  - 添加参数先在本地生成草稿参数组（负 id），实时校验类型/名字/默认值与默认参数顺序；草稿未提交前锁定拖动排序，
+    可单独丢弃。支持默认值的语言（C/C++/TypeScript 等）填写默认值时调用处保持不变；必填参数把新实参写入调用处，
+    校验实参表达式并跳过依赖默认值的调用。
+- **信任层**：
+  - 在函数名上直接提供「编辑函数签名」Code Action（灯泡入口），与快捷键打开同一个面板。
+  - 「预览 diff」展示整文件前后对比（跨文件时拼接多文件），未勾选的调用处保持原样，关闭 diff 不会修改文档。
+  - 每个能安全改写的调用处（含跨文件）都有独立复选框；排除项同时作用于预览、diff 与应用。
+  - 调用点置信度用语言服务器语义信息标注「语义 / 未验证 / 不匹配」（单文件 + 跨文件定义比对），只作提示，
+    绝不自动改变用户的勾选。
+- **跨文件调用处**：面板打开后在后台扫描工作区中同语言族的源文件（`signatureRefactor.crossFileCallSites`，可关闭），
+  复用同一套调用点与编辑计划逻辑，预览、diff 与应用共用一份勾选结果；所有文件合成**一次** `WorkspaceEdit`。
+  应用前逐个重开文件核对 version / 全文 / mtime / size，扫描后任何变化都会原子取消并重扫；扫描失败时拒绝应用，
+  不会悄悄只改当前文件。默认上限 120 个文件 / 300 处调用 / 2 MB（可由 `signatureRefactor.scanMaxFiles` /
+  `scanMaxSites` / `scanMaxFileSizeKB` 调整），达到上限会停在完整文件边界并在面板中提示“部分文件未检查”。
+- **提取 typedef 快捷设置**：新增 `signatureRefactor.typedefExtractPrompt`（`always` / `never`，默认 `always`）
+  与 `signatureRefactor.typedefPlacement`（`top` / `declaration`，默认 `declaration`）；`top` 把生成的 typedef
+  放在 `#include` 与文件顶部已有 typedef 之后，且仍不会插在其依赖之前。
+- **其它改进**：`signatureRefactor.maxImpactItems` 设为 `0` 表示全部列出（预览与置信度检查不再被截断）；
+  跨文件扫描尚未完成或失败时阻止应用并提示；应用进行中忽略重复请求，失败/被拒后释放锁可重试。
+- **性能**：工作区扫描先用 `text.includes(函数名)` 预过滤，命中后才进入词法与调用点解析；
+  文件读取与置信度请求共用有界并发池（默认 4 / 上限 8，结果保序、协作取消）；
+  `MaskCache` 按文本内容指纹缓存词法屏蔽层。新增 `signatureRefactor.scanMaxFiles` /
+  `scanMaxSites` / `scanMaxFileSizeKB` / `scanTimeoutMs` 配置扫描上限与应用等待时间。
+- **可维护性**：`core/plan.js` 拆分为 `plan/{editable,render,callsites,planner,verify}.js`（保留原导出）；
+  宿主跨文件逻辑拆到 `host/remote.js`；小窗源码拆为 `src/webview/client/` ES modules 并用 esbuild
+  打包为 `media/panel.js`；新增 `npm run typecheck`（tsc checkJs）与 `npm run lint`（ESLint）并接入 CI；
+  新增 `npm run clean`。
+- **打包与工程结构**：打包统一为固定在 `devDependencies` 的 `@vscode/vsce 4.1.1`（`scripts/package.mjs` 移除手写 zip，
+  支持 `--out <path>`；CI 与 release job 统一用 `npm run vsix` 和本地 pinned `vsce publish --oidc`，不再调用
+  `npx @vscode/vsce@latest`，workflow 的 checkout/setup-node 统一为 v4）。测试临时 bundle、VSIX 验证产物、
+  无头 UI 的浏览器 profile 与 HTML 页面全部改写到系统临时目录（`os.tmpdir()`）并在退出时清理，移除仓库内
+  `.preview/`/`test/.tmp/` 测试产物与遗留 `.exe` 文件（`.preview/` 仅保留给 `npm run preview`）。
+  manifest 新增 `engines.node >= 22` 与显式的 `capabilities.untrustedWorkspaces` / `virtualWorkspaces`（不支持，
+  附中英文原因），新增 `test/manifest.test.js` 校验语言集合、能力声明、Node 版本与打包/发布路径一致性。
+- **测试**：新增无头 UI 检查 `test-add-webview.mjs`、`test-delete-webview.mjs`、`test-remote-webview.mjs`
+  与对应的参数增删、信任层、跨文件调用计划、宿主端到端用例；新增 `test/p3-units.test.js`
+  覆盖并发池、工作区扫描上限/截断/语言族/排除/取消、置信度并发、diff 虚拟文档与 40 条缓存淘汰、
+  配置清洗边界、VSIX 产物结构与 `.vscodeignore` 一致性。共 204 个 `node:test` 用例（含 `test/manifest.test.js`）、260 项无头 UI 检查。
+
+## 0.5.0
+
+把嵌套的形参类型一键提取为当前文件的 typedef，应用前重新解析校验，一次撤销即可回退。
+
+- **提取形参类型为 typedef**：新增命令 `signatureRefactor.extractTypedef`（命令面板中对当前函数的嵌套形参
+  quick-pick）与小窗里每个可提取参数组上的提取按钮；为函数指针形参、函数指针数组等嵌套声明生成别名
+  （如 `typedef void (*HandlerType)(int);`），并用别名替换原形参类型。
+- **命名**：根据参数名与类型自动建议别名（已存在时追加数字后缀），输入框可改成自定义名称；非法标识符、
+  与已有 typedef 或文件内标识符冲突、空名称都有校验和可读提示。
+- **安全插入位置**：默认插在当前函数声明上方、且在它引用的 typedef 依赖之后；不会越过 `#include` 等预处理指令
+  或插进前置函数内部，保留 CRLF 与空行；无法满足依赖顺序时拒绝提取并说明原因。
+- **保留声明细节**：声明符内部的注释、多行缩进与形参边界注释随提取原样保留；普通参数、匿名参数、可变参数、
+  模板参数、嵌套作用域与不支持的语言不提供提取。
+- **写后校验与原子编辑**：应用前用新文本重新解析，确认别名引用、placement（位于依赖之后且不在函数之后）、
+  注释集合与类型树完全一致；任何不一致都拒绝写入。插入 typedef 与替换形参类型合并为一次 `WorkspaceEdit`。
+- **测试与样本**：新增 `test/typedef-extract.test.js` 与无头 UI 检查 `scripts/test-typedef-webview.mjs`；
+  新增 `samples/human-test.c` 与 `test/fixtures/c/commented-prototype.c`。
+
 ## 0.4.2
 
 嵌套形参类型的位置重排：函数指针形参作为一个完整块移动，注释严格跟随，校验器能识别假阳性。

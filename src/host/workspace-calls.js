@@ -11,11 +11,17 @@
  *   - it never resolves overloads on its own; the confidence badges and the
  *     per-site checkboxes keep the user in control.
  *
- * Safety limits: at most 120 files / 300 call sites are considered. Files in
- * generated or dependency directories are excluded, as are files larger than
- * 2 MB, the current file, and files whose VS Code language does not match the
- * active language family. Once a limit is reached the scan stops at a *file*
- * boundary, so a file is never included with only some of its sites.
+ * Performance and safety:
+ *   - files that do not even contain the function name are skipped before the
+ *     lexer runs (`String.prototype.includes` prefilter),
+ *   - candidate files are opened with a small bounded concurrency pool; the
+ *     returned list is still sorted and deterministic,
+ *   - caps are configurable through `signatureRefactor.scan*` settings
+ *     (default 120 files / 300 call sites / 2 MB per file), and files in
+ *     generated or dependency directories are always excluded.
+ *
+ * Once a cap is reached the scan stops at a *file* boundary, so a file is
+ * never included with only some of its sites.
  */
 
 import * as vscode from 'vscode';
@@ -23,10 +29,12 @@ import { classifyCode } from '../core/lex.js';
 import { findDeclarations } from '../core/signature.js';
 import { findCallSites } from '../core/callsites.js';
 import { langInfo } from '../core/lang.js';
+import { mapLimit } from './task-pool.js';
 
 export const MAX_SCAN_FILES = 120;
 export const MAX_SCAN_SITES = 300;
 export const MAX_SCAN_CHARS = 2 * 1024 * 1024;
+export const SCAN_CONCURRENCY = 4;
 
 /** Directories that never contain hand-written call sites worth editing. */
 export const SCAN_EXCLUDE =
@@ -66,7 +74,9 @@ const GENERIC_EXTENSIONS = {
 
 function normalizePath(value) {
   let path = String(value || '').replace(/\\/g, '/');
-  if (process.platform === 'win32') path = path.toLowerCase();
+  // Both Windows and macOS default to case-insensitive file systems; comparing
+  // paths case-sensitively there would miss the active file or duplicate it.
+  if (process.platform === 'win32' || process.platform === 'darwin') path = path.toLowerCase();
   return path.replace(/\/+$/, '');
 }
 
@@ -144,6 +154,12 @@ async function readStat(uri) {
   return null;
 }
 
+function positiveInt(value, fallback) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number < 1) return fallback;
+  return Math.floor(number);
+}
+
 function emptyResult(extra = {}) {
   return {
     files: [],
@@ -158,7 +174,15 @@ function emptyResult(extra = {}) {
 }
 
 /**
- * @param {{document: any, analysis: any, isCancelled?: () => boolean}} input
+ * @param {{
+ *   document: any,
+ *   analysis: any,
+ *   isCancelled?: () => boolean,
+ *   maxFiles?: number,
+ *   maxSites?: number,
+ *   maxChars?: number,
+ *   concurrency?: number
+ * }} input
  * @returns {Promise<{
  *   files: any[],
  *   scannedFiles: number,
@@ -169,7 +193,15 @@ function emptyResult(extra = {}) {
  *   error: string
  * }>}
  */
-export async function scanWorkspaceCallSites({ document, analysis, isCancelled }) {
+export async function scanWorkspaceCallSites({
+  document,
+  analysis,
+  isCancelled,
+  maxFiles,
+  maxSites,
+  maxChars,
+  concurrency,
+}) {
   const info = analysis && analysis.info;
   const model = analysis && analysis.model;
   if (!info || !model) return emptyResult({ error: 'analysis' });
@@ -177,42 +209,47 @@ export async function scanWorkspaceCallSites({ document, analysis, isCancelled }
   const extensions = extensionsFor(info);
   if (extensions.length === 0) return emptyResult();
 
+  const fileLimit = positiveInt(maxFiles, MAX_SCAN_FILES);
+  const siteLimit = positiveInt(maxSites, MAX_SCAN_SITES);
+  const charLimit = positiveInt(maxChars, MAX_SCAN_CHARS);
+
   const cancelled = typeof isCancelled === 'function' ? isCancelled : () => false;
   const pattern = `**/*.{${extensions.join(',')}}`;
 
   let uris;
   try {
-    uris = await vscode.workspace.findFiles(pattern, SCAN_EXCLUDE, MAX_SCAN_FILES + 1);
+    uris = await vscode.workspace.findFiles(pattern, SCAN_EXCLUDE, fileLimit + 1);
   } catch {
     return emptyResult({ error: 'search' });
   }
   if (!Array.isArray(uris)) return emptyResult({ error: 'search' });
 
   const candidates = uris.length;
-  const truncatedCandidates = candidates > MAX_SCAN_FILES;
-  if (truncatedCandidates) uris = uris.slice(0, MAX_SCAN_FILES);
+  const truncatedCandidates = candidates > fileLimit;
+  if (truncatedCandidates) uris = uris.slice(0, fileLimit);
 
-  const files = [];
-  let scannedFiles = 0;
-  let totalSites = 0;
-  let stoppedAtSiteLimit = false;
-
-  for (const uri of uris) {
-    if (cancelled()) return emptyResult({ cancelled: true });
-    if (!uri) continue;
-    if (sameFile(uri, document.uri)) continue;
+  /**
+   * Inspect one candidate file. Returns `null` when the file is not eligible,
+   * or `{ scanned: true, entry? }` so the caller can keep deterministic order.
+   */
+  const scanOne = async (uri) => {
+    if (!uri) return null;
+    if (sameFile(uri, document.uri)) return null;
 
     let remoteDocument;
     try {
       remoteDocument = await vscode.workspace.openTextDocument(uri);
     } catch {
-      continue;
+      return null;
     }
-    if (!remoteDocument || !languageMatches(remoteDocument, info)) continue;
+    if (!remoteDocument || !languageMatches(remoteDocument, info)) return null;
 
     const text = remoteDocument.getText();
-    if (text.length === 0 || text.length > MAX_SCAN_CHARS) continue;
-    scannedFiles++;
+    if (text.length === 0 || text.length > charLimit) return null;
+
+    // Cheap prefilter: most files in a workspace never mention this function.
+    // Skipping the lexer here is the single biggest scan win.
+    if (!text.includes(model.name)) return { scanned: true };
 
     let mask;
     let declarations;
@@ -220,25 +257,53 @@ export async function scanWorkspaceCallSites({ document, analysis, isCancelled }
     try {
       mask = classifyCode(text, info.family);
       declarations = findDeclarations(text, mask, info, model.name);
-      sites = findCallSites(text, mask, info, model, declarations);
+      // The active declaration offsets are meaningless in a remote file; if a
+      // remote call happened to sit at the same offset it would be skipped as
+      // "the declaration itself". Remote declarations are excluded by name
+      // above, so neutralise the span for call-site collection.
+      const remoteModel = { ...model, nameStart: -1, nameEnd: -1 };
+      sites = findCallSites(text, mask, info, remoteModel, declarations);
     } catch {
-      continue;
+      return { scanned: true };
     }
-    if (sites.length === 0) continue;
+    if (sites.length === 0) return { scanned: true };
 
-    files.push({
-      uid: uri.toString(),
-      file: fileLabel(uri),
-      uri,
-      document: remoteDocument,
-      version: remoteDocument.version,
-      stat: await readStat(uri),
-      text,
-      mask,
-      sites,
-    });
-    totalSites += sites.length;
-    if (totalSites >= MAX_SCAN_SITES) {
+    return {
+      scanned: true,
+      entry: {
+        uid: uri.toString(),
+        file: fileLabel(uri),
+        uri,
+        document: remoteDocument,
+        version: remoteDocument.version,
+        stat: await readStat(uri),
+        text,
+        mask,
+        sites,
+      },
+    };
+  };
+
+  const { results, cancelled: poolCancelled } = await mapLimit(
+    uris,
+    concurrency === undefined ? SCAN_CONCURRENCY : concurrency,
+    scanOne,
+    cancelled,
+  );
+  if (poolCancelled || cancelled()) return emptyResult({ cancelled: true });
+
+  const files = [];
+  let scannedFiles = 0;
+  let totalSites = 0;
+  let stoppedAtSiteLimit = false;
+
+  for (const result of results) {
+    if (!result) continue;
+    if (result.scanned) scannedFiles++;
+    if (!result.entry) continue;
+    files.push(result.entry);
+    totalSites += result.entry.sites.length;
+    if (totalSites >= siteLimit) {
       stoppedAtSiteLimit = true;
       break;
     }

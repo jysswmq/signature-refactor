@@ -67,7 +67,7 @@ function combinedText(entries) {
  * written exactly as before (no header), so line numbers stay meaningful.
  *
  * @param {vscode.TextDocument} document
- * @param {{newText:string}} plan
+ * @param {{newText?:string}} plan
  * @param {string} title
  * @param {{extras?:{label:string,before:string,after:string}[], activeLabel?:string}} [options]
  * @returns {Promise<boolean>} false when the command is unavailable or fails

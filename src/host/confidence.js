@@ -16,6 +16,7 @@
  */
 
 import * as vscode from 'vscode';
+import { DEFAULT_CONCURRENCY, mapLimit } from './task-pool.js';
 
 function normalizeLocation(item) {
   if (!item || typeof item !== 'object') return null;
@@ -69,19 +70,24 @@ function rangeOverlapsName(range, document, analysis) {
 }
 
 /**
+ * Resolve call-site confidence with a small bounded pool, so a slow language
+ * server never sees hundreds of simultaneous definition requests.
+ *
  * @param {import('vscode').TextDocument} document
- * @param {ReturnType<typeof import('./session.js').analyzeText> & {ok:true}} analysis
- * @param {{limit?:number}} [options] only inspect the first `limit` sites
+ * @param {ReturnType<typeof import('./session.js').analyzeText>} analysis
+ * @param {{limit?:number, concurrency?:number, isCancelled?:() => boolean}} [options]
+ *   only inspect the first `limit` sites; optional worker cap and cancellation
  * @returns {Promise<{id:number, level:'semantic'|'mismatch'|'unverified'}[]>}
  */
 export async function resolveCallSiteConfidence(document, analysis, options = {}) {
   const sites = Array.isArray(analysis?.sites) ? analysis.sites : [];
   if (sites.length === 0) return [];
 
+  // `limit` of 0 / Infinity / non-numeric means "all sites" (limitOf semantics).
   const requestedLimit = Number(options.limit);
   const limit =
-    Number.isInteger(requestedLimit) && requestedLimit >= 0
-      ? Math.min(requestedLimit, sites.length)
+    Number.isFinite(requestedLimit) && requestedLimit > 0
+      ? Math.min(Math.floor(requestedLimit), sites.length)
       : sites.length;
   const targets = sites.slice(0, limit);
   if (targets.length === 0) return [];
@@ -91,8 +97,10 @@ export async function resolveCallSiteConfidence(document, analysis, options = {}
     return targets.map((site) => ({ id: site.index, level: 'unverified' }));
   }
 
-  return Promise.all(
-    targets.map(async (site) => {
+  const { results } = await mapLimit(
+    targets,
+    options.concurrency === undefined ? DEFAULT_CONCURRENCY : options.concurrency,
+    async (site) => {
       try {
         const found = await execute(
           'vscode.executeDefinitionProvider',
@@ -116,8 +124,10 @@ export async function resolveCallSiteConfidence(document, analysis, options = {}
       } catch {
         return { id: site.index, level: 'unverified' };
       }
-    }),
+    },
+    options.isCancelled,
   );
+  return /** @type {any} */ (targets.map((site, index) => results[index] || { id: site.index, level: 'unverified' }));
 }
 
 /**
@@ -136,7 +146,7 @@ export async function resolveCallSiteConfidence(document, analysis, options = {}
  * @param {{uid:string, uri:any, document:any, sites:any[]}[]} files
  * @param {any} activeDocument
  * @param {any} activeAnalysis
- * @param {{limit?:number}} [options]
+ * @param {{limit?:number, concurrency?:number, isCancelled?:() => boolean}} [options]
  * @returns {Promise<{file:string, id:number, level:'semantic'|'mismatch'|'unverified'}[]>}
  */
 export async function resolveRemoteCallSiteConfidence(
@@ -154,8 +164,8 @@ export async function resolveRemoteCallSiteConfidence(
   );
   const requestedLimit = Number(options.limit);
   const limit =
-    Number.isInteger(requestedLimit) && requestedLimit >= 0
-      ? Math.min(requestedLimit, total)
+    Number.isFinite(requestedLimit) && requestedLimit > 0
+      ? Math.min(Math.floor(requestedLimit), total)
       : total;
   if (limit === 0) return [];
 
@@ -174,12 +184,14 @@ export async function resolveRemoteCallSiteConfidence(
     return targets.map(({ file, site }) => ({
       file: file.uid,
       id: site.index,
-      level: 'unverified',
+      level: /** @type {'unverified'} */ ('unverified'),
     }));
   }
 
-  return Promise.all(
-    targets.map(async ({ file, site }) => {
+  const { results } = await mapLimit(
+    targets,
+    options.concurrency === undefined ? DEFAULT_CONCURRENCY : options.concurrency,
+    async ({ file, site }) => {
       const base = { file: file.uid, id: site.index };
       try {
         const document = file.document;
@@ -206,6 +218,15 @@ export async function resolveRemoteCallSiteConfidence(
       } catch {
         return { ...base, level: 'unverified' };
       }
-    }),
+    },
+    options.isCancelled,
   );
+  return /** @type {any} */ (targets.map(
+    ({ file, site }, index) =>
+      results[index] || {
+        file: file.uid,
+        id: site.index,
+        level: /** @type {'unverified'} */ ('unverified'),
+      },
+  ));
 }

@@ -184,25 +184,43 @@ export function validateTypeText(text) {
   return null;
 }
 
+/** Cheap content fingerprint so a reused uri/version can never return a stale mask. */
+function fingerprint(text) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `${text.length}:${hash >>> 0}`;
+}
+
 /** Cache so repeated opens of the panel do not re-lex an unchanged document. */
 export class MaskCache {
   constructor(limit = 4) {
     this.limit = limit;
-    /** @type {{key: string, mask: Uint8Array}[]} */
+    /** @type {{key: string, fingerprint: string, mask: Uint8Array}[]} */
     this.entries = [];
   }
 
   /**
+   * Entries match on both `key` (usually `${uri}@${version}`) and a content
+   * fingerprint, so reopening a file whose version restarted at 1 (or the same
+   * path in two workspaces) never returns a mask for different text.
+   *
    * @param {string} key usually `${uri}@${version}`
    * @param {string} text
    * @param {Family} family
    * @returns {Uint8Array}
    */
   get(key, text, family) {
-    const hit = this.entries.find((entry) => entry.key === key);
+    const print = fingerprint(text);
+    const hit = this.entries.find(
+      (entry) => entry.key === key && entry.fingerprint === print,
+    );
     if (hit) return hit.mask;
     const mask = classifyCode(text, family);
-    this.entries.unshift({ key, mask });
+    this.entries = this.entries.filter((entry) => entry.key !== key);
+    this.entries.unshift({ key, fingerprint: print, mask });
     if (this.entries.length > this.limit) this.entries.pop();
     return mask;
   }

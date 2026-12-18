@@ -104,6 +104,7 @@ export function buildHierarchy(model, { typedefs = new Map() } = {}) {
     return children;
   };
 
+  /** @type {HierarchyNode} */
   const returnRow = {
     key: 'root/return',
     kind: 'return',

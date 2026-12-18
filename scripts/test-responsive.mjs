@@ -5,35 +5,25 @@
  *
  * Headless Chromium enforces a ~500px minimum window, so the real panel is
  * loaded inside fixed-width iframes (320 / 400 / 640 CSS px). The panel posts
- * its own measurements back to the wrapper page. Skips (exit 0) when Edge is
- * not installed.
+ * its own measurements back to the wrapper page. Skips (exit 0) locally when no
+ * browser is found; fails on CI.
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { renderHtml } from '../src/webview/html.js';
 import { getStrings } from '../src/i18n.js';
 import { analyzeAt } from '../src/core/signature.js';
 import { buildHierarchy } from '../src/core/hierarchy.js';
+import { createUiProfile, createUiWorkdir, requireUiBrowser } from './ui-browser.mjs';
 
 const root = resolve(import.meta.dirname, '..');
-const outDir = resolve(root, '.preview');
-mkdirSync(outDir, { recursive: true });
+const outDir = createUiWorkdir('responsive-test');
 
-const EDGE_CANDIDATES = [
-  'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-  'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
-  '/usr/bin/microsoft-edge',
-  '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-];
-
-const edge = EDGE_CANDIDATES.find((candidate) => existsSync(candidate));
-if (!edge) {
-  console.log('[responsive-test] Microsoft Edge not found — skipping.');
-  process.exit(0);
-}
+const browser = requireUiBrowser('responsive-test');
+const profile = createUiProfile('responsive-test');
 
 const nonce = 'responsive-nonce-0123456789ab';
 const WIDTHS = [320, 400, 640];
@@ -257,14 +247,14 @@ const wrapperFile = resolve(outDir, 'responsive-wrapper.html');
 writeFileSync(wrapperFile, wrapper, 'utf8');
 
 const result = spawnSync(
-  edge,
+  browser,
   [
     '--headless=new',
     '--disable-gpu',
     '--no-first-run',
     '--hide-scrollbars',
     '--allow-file-access-from-files',
-    `--user-data-dir=${resolve(outDir, 'responsive-profile')}`,
+    `--user-data-dir=${profile}`,
     '--window-size=1600,1200',
     '--virtual-time-budget=8000',
     '--dump-dom',
@@ -276,7 +266,7 @@ const result = spawnSync(
 const dom = result.stdout || '';
 const match = dom.match(/<pre id="metrics">([\s\S]*?)<\/pre>/);
 if (!match) {
-  console.error('[responsive-test] no metrics block found; Edge output:');
+  console.error('[responsive-test] no metrics block found; browser output:');
   console.error((dom || result.stderr || '').slice(0, 2000));
   process.exit(1);
 }

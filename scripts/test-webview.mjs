@@ -1,38 +1,28 @@
 /**
- * Headless UI test for the webview: boots `media/panel.js` in real Chromium
- * (headless Edge), scripts a rename / a keyboard reorder / apply / cancel, and
+ * Headless UI test for the webview: boots `media/panel.js` in a headless
+ * Chromium browser, scripts a rename / a keyboard reorder / apply / cancel, and
  * asserts the messages the panel sends to the extension host.
  *
  *   node scripts/test-webview.mjs
  *
- * Skips (exit 0) with a notice when Edge is not installed.
+ * Skips (exit 0) locally when no browser is found; fails on CI.
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { renderHtml } from '../src/webview/html.js';
 import { getStrings } from '../src/i18n.js';
 import { analyzeAt } from '../src/core/signature.js';
 import { buildHierarchy } from '../src/core/hierarchy.js';
+import { createUiProfile, createUiWorkdir, requireUiBrowser } from './ui-browser.mjs';
 
 const root = resolve(import.meta.dirname, '..');
-const outDir = resolve(root, '.preview');
-mkdirSync(outDir, { recursive: true });
+const outDir = createUiWorkdir('ui-test');
 
-const EDGE_CANDIDATES = [
-  'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-  'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
-  '/usr/bin/microsoft-edge',
-  '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-];
-
-const edge = EDGE_CANDIDATES.find((candidate) => existsSync(candidate));
-if (!edge) {
-  console.log('[ui-test] Microsoft Edge not found — skipping (install Edge or run the preview manually).');
-  process.exit(0);
-}
+const browser = requireUiBrowser('ui-test');
+const profile = createUiProfile('ui-test');
 
 const nonce = 'uitest-nonce-0123456789abcdef';
 
@@ -564,13 +554,13 @@ const page = resolve(outDir, 'ui-test.html');
 writeFileSync(page, patched, 'utf8');
 
 const result = spawnSync(
-  edge,
+  browser,
   [
     '--headless=new',
     '--disable-gpu',
     '--no-first-run',
     '--hide-scrollbars',
-    `--user-data-dir=${resolve(outDir, 'ui-profile')}`,
+    `--user-data-dir=${profile}`,
     '--virtual-time-budget=8000',
     '--dump-dom',
     pathToFileURL(page).toString(),
@@ -581,7 +571,7 @@ const result = spawnSync(
 const dom = result.stdout || '';
 const match = dom.match(/<pre id="out">([\s\S]*?)<\/pre>/);
 if (!match) {
-  console.error('[ui-test] no result block found; Edge output:');
+  console.error('[ui-test] no result block found; browser output:');
   console.error((dom || result.stderr || '').slice(0, 2000));
   process.exit(1);
 }

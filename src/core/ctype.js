@@ -53,10 +53,6 @@ const UNSUPPORTED_TYPE_WORDS = new Set(['decltype', '__typeof__', '__typeof', 't
 
 export const MAX_DECLARATOR_DEPTH = 24;
 
-function isCode(mask, index) {
-  return mask[index] === KIND.CODE;
-}
-
 function skipTrivia(text, mask, index, limit) {
   let i = index;
   while (i < limit) {
@@ -110,7 +106,7 @@ function consumeQualified(text, mask, word, limit) {
 
 /**
  * @typedef {Object} TypeNode
- * @property {'base'|'pointer'|'array'|'function'|'alias'} kind
+ * @property {'base'|'named'|'pointer'|'array'|'function'|'alias'} kind
  * @property {string} [text]       base spelling / alias name
  * @property {'*'|'&'|'&&'} [ptr]
  * @property {string} [quals]
@@ -118,7 +114,7 @@ function consumeQualified(text, mask, word, limit) {
  * @property {TypeNode} [of]       array element
  * @property {string} [size]
  * @property {TypeNode} [returns]  function return type
- * @property {Param[]} [params]
+ * @property {any[]} [params]
  * @property {{open:number,close:number}} [origin]
  * @property {boolean} [variadic]
  * @property {boolean} [typedef]   alias created from a current-file typedef
@@ -126,6 +122,10 @@ function consumeQualified(text, mask, word, limit) {
  * @property {boolean} [cycle]     alias expansion formed a cycle
  */
 
+/**
+ * @param {string} text
+ * @returns {TypeNode}
+ */
 function baseNode(text) {
   return { kind: 'base', text };
 }
@@ -259,7 +259,7 @@ export function countFunctionTypes(type) {
  * Parameters of the first function type reached through pointer/array
  * wrappers, or `null` when the type does not contain a function.
  * @param {TypeNode} type
- * @returns {Param[]|null}
+ * @returns {RawParam[]|null}
  */
 export function functionParamsOf(type) {
   let current = type;
@@ -315,10 +315,6 @@ export function typeShape(type) {
   return 'type';
 }
 
-function containsFunction(type) {
-  return countFunctionTypes(type) > 0;
-}
-
 /**
  * @typedef {Object} RawParam
  * @property {number} index
@@ -339,6 +335,9 @@ function containsFunction(type) {
  * @property {string} suffix
  * @property {string} defaultValue
  * @property {boolean} variadic
+ * @property {boolean} [optional]
+ * @property {boolean} [usable]
+ * @property {'named'|'unnamed'|'pattern'} [mode]
  */
 
 /**
@@ -474,8 +473,8 @@ function parseParameterChunk(text, mask, start, end, index, depth) {
   const typeSynthetic = !isPrefixSpellable(parsed.type);
   const typeText = spellType(parsed.type);
 
-  let typeStart = parsed.typeStart;
-  let typeEnd = parsed.typeEnd;
+  let typeStart;
+  let typeEnd;
   if (typeSynthetic) {
     typeStart = content.start;
     typeEnd = content.start;
@@ -611,6 +610,7 @@ function parseDeclarator(text, mask, pos, limit, depth) {
   const direct = parseDirect(text, mask, i, limit, depth);
   if (!direct) return null;
 
+  /** @type {any} */
   let node = direct.node;
   for (let k = prefixes.length - 1; k >= 0; k -= 1) {
     node = {
@@ -886,6 +886,7 @@ function peelTrailingArrays(node) {
  * @property {boolean} typeSynthetic
  * @property {RawParam[]|null} params
  * @property {{open:number,close:number}|null} paramList
+ * @property {string} [bitfield]
  */
 
 /**

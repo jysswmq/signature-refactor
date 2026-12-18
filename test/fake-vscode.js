@@ -192,6 +192,7 @@ export const workspace = {
   async findFiles(include, exclude, maxResults) {
     host.findFilesCalls = host.findFilesCalls || [];
     host.findFilesCalls.push({ include, exclude, maxResults });
+    if (host.findFilesError) throw new Error(String(host.findFilesError));
     const result = Array.isArray(host.findFilesResult) ? host.findFilesResult : [];
     return typeof maxResults === 'number' ? result.slice(0, maxResults) : result.slice();
   },
@@ -231,6 +232,7 @@ export const workspace = {
   },
   async applyEdit(edit) {
     host.applyEditCalls = (host.applyEditCalls || 0) + 1;
+    if (typeof host.beforeApplyEdit === 'function') await host.beforeApplyEdit(edit);
     const entries = [];
     for (const item of edit.entries) {
       const document = findDocument(item.uri);

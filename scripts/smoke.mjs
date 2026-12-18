@@ -1,6 +1,6 @@
 /** Ad-hoc end-to-end smoke test on the bundled samples (not part of `npm test`). */
 import { readFileSync } from 'node:fs';
-import { analyzeText, toEdited } from '../src/host/session.js';
+import { analyzeText } from '../src/host/session.js';
 import { buildPlan } from '../src/core/plan.js';
 import { applyEdits } from '../src/core/text.js';
 

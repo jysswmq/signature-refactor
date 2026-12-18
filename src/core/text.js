@@ -21,8 +21,8 @@ export function isWordChar(ch) {
  */
 export function findWordAt(text, offset) {
   if (offset < 0 || offset > text.length) return null;
-  let start = -1;
-  let end = -1;
+  let start;
+  let end;
   if (offset < text.length && isWordChar(text[offset])) {
     start = offset;
     end = offset + 1;

@@ -98,9 +98,7 @@ export function suggestTypedefName(analysis, paramIndex) {
   if (!inspected.ok) return '';
   const { info, typedefs, param } = inspected;
   const aliases = referencedAliases(param.typeNode, typedefs);
-  let base = '';
-  if (aliases.length === 1) base = `${aliases[0]}Type`;
-  else base = `${pascalCase(param.name)}Type`;
+  let base = aliases.length === 1 ? `${aliases[0]}Type` : `${pascalCase(param.name)}Type`;
   if (!isValidIdentifier(base, info)) base = 'ExtractedType';
 
   let candidate = base;
@@ -123,7 +121,7 @@ export function extractTypedef(analysis, paramIndex, newName, options = {}) {
   const inspected = inspect(analysis, paramIndex, options);
   if (!inspected.ok) return inspected.error;
 
-  const { text, mask, model, info, typedefs, param, insertion } = inspected;
+  const { text, mask, model, info, param, insertion } = inspected;
   let name = typeof newName === 'string' ? newName.trim() : '';
   if (name === '') name = suggestTypedefName(analysis, paramIndex);
   if (!name || !isValidIdentifier(name, info)) {

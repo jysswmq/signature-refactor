@@ -3,16 +3,17 @@
  *
  *   node scripts/test-add-webview.mjs
  *
- * Boots `media/panel.js` in headless Edge and asserts that the add button is
+ * Boots `media/panel.js` in a headless Chromium browser and asserts that the add button is
  * visible/focusable, creates a local draft group before a trailing variadic,
  * locks drag reorder while the draft exists, commits draft chip values into the
  * outgoing preview payload with a negative id, and discards the draft locally.
  * A second page covers a language without default arguments (Java): only the
- * call-site argument chip is offered. Skips (exit 0) when Edge is not installed.
+ * call-site argument chip is offered. Skips (exit 0) locally when no browser is
+ * found; fails on CI.
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { renderHtml } from '../src/webview/html.js';
@@ -20,23 +21,13 @@ import { getStrings } from '../src/i18n.js';
 import { analyzeAt } from '../src/core/signature.js';
 import { canAddParameter, describeEditable } from '../src/core/plan.js';
 import { supportsParameterDefaults } from '../src/core/lang.js';
+import { createUiProfile, createUiWorkdir, requireUiBrowser } from './ui-browser.mjs';
 
 const root = resolve(import.meta.dirname, '..');
-const outDir = resolve(root, '.preview');
-mkdirSync(outDir, { recursive: true });
+const outDir = createUiWorkdir('add-ui');
 
-const EDGE_CANDIDATES = [
-  'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-  'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
-  '/usr/bin/microsoft-edge',
-  '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-];
-
-const edge = EDGE_CANDIDATES.find((candidate) => existsSync(candidate));
-if (!edge) {
-  console.log('[add-ui] Microsoft Edge not found — skipping (install Edge or run the preview manually).');
-  process.exit(0);
-}
+const browser = requireUiBrowser('add-ui');
+const profile = createUiProfile('add-ui');
 
 let failures = 0;
 
@@ -144,13 +135,13 @@ ${script}
 
 function runPage(page, label) {
   const result = spawnSync(
-    edge,
+    browser,
     [
       '--headless=new',
       '--disable-gpu',
       '--no-first-run',
       '--hide-scrollbars',
-      `--user-data-dir=${resolve(outDir, 'ui-add-profile')}`,
+      `--user-data-dir=${profile}`,
       '--virtual-time-budget=8000',
       '--dump-dom',
       pathToFileURL(page).toString(),
@@ -160,7 +151,7 @@ function runPage(page, label) {
   const dom = result.stdout || '';
   const match = dom.match(/<pre id="out">([\s\S]*?)<\/pre>/);
   if (!match) {
-    console.error(`[add-ui] ${label}: no result block found; Edge output:`);
+    console.error(`[add-ui] ${label}: no result block found; browser output:`);
     console.error((dom || result.stderr || '').slice(0, 2000));
     failures++;
     return;

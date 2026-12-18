@@ -1,18 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
-import { mkdirSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { FakeDocument, Range, Uri, fireConfigurationChange, host, resetHost } from './fake-vscode.js';
 import { readFixture } from './fixtures.js';
 import { analyzeText, toEdited } from '../src/host/session.js';
+import { createTempDir } from './temp.js';
 
 const root = resolve(import.meta.dirname, '..');
-const bundlePath = resolve(root, 'test/.tmp/host.mjs');
-
-mkdirSync(dirname(bundlePath), { recursive: true });
+const bundlePath = resolve(createTempDir('host-test'), 'host.mjs');
 
 // Build the real extension entry point with `vscode` replaced by the fake host,
 // so the command → panel → apply pipeline runs end to end in Node.
@@ -141,6 +139,22 @@ test('opens a panel for a C++ function and boots the webview', async () => {
   assert.ok(fake.panel.webview.html.includes('panel.css'));
   assert.ok(fake.panel.webview.html.includes('nonce-'), 'CSP nonce present');
   assert.equal(fake.disposed, undefined, 'panel stays open');
+});
+
+test('webview CSP allows only extension styles and uses a random nonce', async () => {
+  const { host: fake } = openOn(CPP_SOURCE, 'int combine');
+  await runCommand();
+  const html = fake.panel.webview.html;
+  const csp = html.match(/<meta http-equiv="Content-Security-Policy" content="([^"]+)"/)[1];
+
+  assert.ok(!csp.includes("'unsafe-inline'"), 'CSP has no unsafe-inline');
+  assert.match(csp, /style-src [^;]+;/, 'style-src lists the extension source');
+  assert.ok(!/\sstyle="/.test(html), 'no inline style attribute in the shell');
+
+  const cspNonce = csp.match(/script-src 'nonce-([^']+)'/)[1];
+  const scriptNonce = html.match(/<script nonce="([^"]+)" src=/)[1];
+  assert.equal(cspNonce, scriptNonce, 'script tag carries the CSP nonce');
+  assert.match(cspNonce, /^[A-Za-z0-9+/]{22}==$/, 'nonce is 16 random bytes, base64 encoded');
 });
 
 test('opening on a call resolves the declaration, not the preceding comment', async () => {
@@ -1397,4 +1411,170 @@ test('remote confidence compares the definition with the active declaration', as
       [remote.uri.toString(), 1, 'mismatch'],
     ],
   );
+});
+
+/* ------------------------------------------------------------------ */
+/* optimization batch 1: limits, scan errors, apply reentrancy         */
+/* ------------------------------------------------------------------ */
+
+const LARGE_CALLS = Array.from(
+  { length: 25 },
+  (_, i) => `  int v${i} = combine(${i}, ${i + 1});`,
+).join('\n');
+
+const MANY_CALLS_SOURCE = [
+  'int combine(int a, int b) {',
+  '  return a - b;',
+  '}',
+  '',
+  'void use() {',
+  LARGE_CALLS,
+  '}',
+  '',
+].join('\n');
+
+test('maxImpactItems=0 means "all": previews and confidence include every call site', async () => {
+  const { host: fake } = openWorkspace(MANY_CALLS_SOURCE, [], {
+    config: { maxImpactItems: 0 },
+  });
+  await runCommand();
+
+  const boot = bootState(fake);
+  assert.equal(boot.maxImpactItems, 0);
+  assert.equal(boot.previews.length, 25, 'baseline previews are not truncated to zero rows');
+
+  const confidence = await waitForPosted(
+    fake,
+    'confidence',
+    (message) => message.payload && message.payload.items.length > 0,
+  );
+  assert.equal(confidence.payload.items.length, 25, 'confidence covers every call site');
+  assert.equal((fake.definitionCalls || []).length, 25);
+
+  await fake.messageHandler({ type: 'preview', edited: reorderEdited() });
+  const validation = lastValidation();
+  assert.equal(validation.payload.previews.length, 25, 'validation does not slice to zero');
+  assert.equal(validation.payload.stats.reorderedCalls, 25);
+});
+
+test('a positive maxImpactItems still caps previews and confidence requests', async () => {
+  const { host: fake } = openWorkspace(MANY_CALLS_SOURCE, [], {
+    config: { maxImpactItems: 3 },
+  });
+  await runCommand();
+
+  const boot = bootState(fake);
+  assert.equal(boot.previews.length, 3);
+  const confidence = await waitForPosted(
+    fake,
+    'confidence',
+    (message) => message.payload && message.payload.items.length > 0,
+  );
+  assert.equal(confidence.payload.items.length, 3);
+
+  await fake.messageHandler({ type: 'preview', edited: reorderEdited() });
+  assert.equal(lastValidation().payload.previews.length, 3);
+});
+
+test('changing maxImpactItems to 0 while the panel is open checks every call site', async () => {
+  const { host: fake } = openWorkspace(MANY_CALLS_SOURCE, []);
+  await runCommand();
+  const initial = await waitForPosted(
+    fake,
+    'confidence',
+    (message) => message.payload && message.payload.items.length > 0,
+  );
+  assert.equal(initial.payload.items.length, 20, 'default cap applies first');
+
+  fireConfigurationChange({ maxImpactItems: 0 });
+  const expanded = await waitForPosted(
+    fake,
+    'confidence',
+    (message) => message.payload && message.payload.items.length === 25,
+  );
+  assert.equal(expanded.payload.items.length, 25);
+});
+
+test('refuses apply when the workspace scan failed instead of skipping other files', async () => {
+  const { document, remotes, host: fake } = openWorkspace(CPP_SOURCE, [
+    { text: REMOTE_USE_ONE, fileName: '/ws/use.cpp' },
+  ]);
+  fake.findFilesError = 'permission denied';
+  await runCommand();
+  // A stale panel from an earlier test may have been disposed while opening
+  // this one; only track disposal from here on.
+  fake.disposed = undefined;
+
+  const failed = await waitForPosted(
+    fake,
+    'remote',
+    (message) => message.payload && message.payload.status === 'error',
+  );
+  assert.equal(failed.payload.error, 'search');
+
+  await fake.messageHandler({ type: 'apply', edited: reorderEdited() });
+  assert.equal(document.text, CPP_SOURCE, 'the active file is left untouched');
+  assert.equal(remotes[0].text, REMOTE_USE_ONE, 'the remote file is left untouched');
+  assert.equal(fake.applyEditCalls, undefined, 'no WorkspaceEdit was applied');
+  assert.ok(
+    (fake.warningMessages || []).some((message) => /扫描失败/.test(message)),
+    'the user is told the scan failed',
+  );
+  assert.equal(fake.disposed, undefined, 'the panel stays open');
+});
+
+test('ignores a duplicate apply while the first apply is still running', async () => {
+  const { document, host: fake } = openOn(CPP_SOURCE, 'int combine');
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  let entered;
+  const reached = new Promise((resolve) => {
+    entered = resolve;
+  });
+  fake.beforeApplyEdit = async () => {
+    entered();
+    await gate;
+  };
+  await runCommand();
+
+  const first = fake.messageHandler({ type: 'apply', edited: reorderEdited() });
+  await reached;
+  assert.equal(fake.applyEditCalls, 1);
+
+  const second = fake.messageHandler({ type: 'apply', edited: reorderEdited() });
+  await flush();
+  assert.equal(fake.applyEditCalls, 1, 'the concurrent apply never reaches WorkspaceEdit');
+
+  release();
+  await Promise.all([first, second]);
+  assert.equal(fake.applyEditCalls, 1);
+  assert.match(document.text, /combine\(2, 1\)/);
+  assert.equal(fake.disposed, true);
+});
+
+test('releases the apply lock after a rejected request so a retry can proceed', async () => {
+  const { document, host: fake } = openOn(CPP_SOURCE, 'int combine');
+  await runCommand();
+
+  await fake.messageHandler({
+    type: 'apply',
+    edited: {
+      name: '2bad',
+      returnType: 'int',
+      params: [
+        { id: 0, name: 'a', type: 'int' },
+        { id: 1, name: 'b', type: 'int' },
+      ],
+    },
+  });
+  assert.equal(fake.applyEditCalls, undefined, 'the invalid request was rejected');
+  assert.ok((fake.errorMessages || []).length > 0);
+  assert.notEqual(fake.disposed, true, 'the panel stays open');
+
+  await fake.messageHandler({ type: 'apply', edited: reorderEdited() });
+  assert.equal(fake.applyEditCalls, 1, 'the retry is not blocked by a stuck lock');
+  assert.match(document.text, /combine\(2, 1\)/);
+  assert.equal(fake.disposed, true);
 });

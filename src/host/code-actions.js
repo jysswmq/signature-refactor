@@ -12,7 +12,7 @@
  */
 
 import * as vscode from 'vscode';
-import { analyzeText } from './session.js';
+import { analyzeText, maskForDocument } from './session.js';
 import { LANGUAGE_IDS } from '../core/lang.js';
 import { t } from '../i18n.js';
 
@@ -31,7 +31,8 @@ export function signatureCodeActionsAt(document, range) {
   let analysis;
   try {
     const offset = document.offsetAt(range.start);
-    analysis = analyzeText(document.getText(), offset, document.languageId);
+    const text = document.getText();
+    analysis = analyzeText(text, offset, document.languageId, maskForDocument(document, text));
   } catch {
     return [];
   }

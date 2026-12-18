@@ -46,7 +46,7 @@ export function renderHtml({ cspSource, nonce, cssUri, jsUri, state, title }) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${cspSource} data:; style-src ${cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; font-src ${cspSource};">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${cspSource} data:; style-src ${cspSource}; script-src 'nonce-${nonce}'; font-src ${cspSource};">
 <title>${escapeHtml(title || tr('panel.htmlTitle'))}</title>
 <link rel="stylesheet" href="${cssUri}">
 </head>

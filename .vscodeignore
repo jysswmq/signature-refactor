@@ -9,5 +9,8 @@ samples/**
 node_modules/**
 dist/**/*.map
 .gitignore
+self_report.txt
+tsconfig.json
+eslint.config.mjs
 *.vsix
 package-lock.json
