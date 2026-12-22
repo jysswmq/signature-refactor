@@ -234,6 +234,7 @@ export function initialPreviews(analysis, maxItems = Infinity) {
   const identity = analysis.model.params.map((param) => param.index);
   const rows = [];
   for (const site of analysis.sites) {
+    if (rows.length >= maxItems) break;
     const mapped = mapCallArguments(analysis.model, site, identity);
     const before = site.callText.replace(/\s+/g, ' ').trim();
     rows.push({
@@ -249,7 +250,6 @@ export function initialPreviews(analysis, maxItems = Infinity) {
       selected: true,
       selectable: false,
     });
-    if (rows.length >= maxItems) break;
   }
   return rows;
 }

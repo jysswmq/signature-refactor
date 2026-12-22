@@ -21,7 +21,7 @@ await build({
       export * as confidence from './src/host/confidence.js';
       export * as diff from './src/host/diff.js';
       export * as config from './src/host/config.js';
-      export { analyzeText } from './src/host/session.js';
+      export { analyzeText, initialPreviews, limitOf } from './src/host/session.js';
     `,
     resolveDir: root,
     loader: 'js',
@@ -197,6 +197,15 @@ test('workspace scanner defaults, prefilter, language family and exclusion filte
   assert.equal(call.maxResults, 121);
   assert.ok(!host.openDocumentCalls.some((uri) => uri.fsPath === active.uri.fsPath));
   assert.equal(host.openDocumentCalls.length, 6);
+});
+
+test('workspace path normalization folds case on Windows and macOS only', () => {
+  const { normalizePath } = units.workspaceCalls;
+  assert.equal(normalizePath('C:\\Work\\Project\\File.ts', 'win32'), 'c:/work/project/file.ts');
+  assert.equal(normalizePath('/Users/Jin/Project/File.ts', 'darwin'), '/users/jin/project/file.ts');
+  assert.equal(normalizePath('/Users/Jin/Project/', 'darwin'), '/users/jin/project');
+  assert.equal(normalizePath('/Users/Jin/Project/File.ts', 'linux'), '/Users/Jin/Project/File.ts');
+  assert.equal(normalizePath('', 'darwin'), '');
 });
 
 test('workspace scanner filters TypeScript and generic families by language id', async () => {
@@ -563,6 +572,24 @@ test('diff virtual document cache evicts entries beyond 40', async () => {
 });
 
 /* ------------------------------------------------------------------ */
+/* session preview limits                                              */
+/* ------------------------------------------------------------------ */
+
+test('initialPreviews treats maxItems as a hard row cap, including zero', () => {
+  const activeText = [
+    'int combine(int a, int b) { return a + b; }',
+    'void use() { combine(1, 2); combine(3, 4); combine(5, 6); }',
+    '',
+  ].join('\n');
+  const { analysis } = setupWorkspace([], { activeText });
+  assert.equal(units.initialPreviews(analysis, 0).length, 0);
+  assert.equal(units.initialPreviews(analysis, 2).length, 2);
+  assert.equal(units.initialPreviews(analysis, 10).length, 3);
+  assert.equal(units.initialPreviews(analysis).length, 3);
+  assert.equal(units.limitOf(0), Infinity);
+});
+
+/* ------------------------------------------------------------------ */
 /* config sanitisation                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -895,13 +922,14 @@ test('packaging produces the expected VSIX entries and agrees with .vscodeignore
       'samples/demo.cpp',
       '.vscode/settings.json',
       '.github/workflows/publish.yml',
+      '.qoder/repowiki/wiki_plan.yaml',
       '.preview/panel.html',
       'dist/extension.js.map',
       '.gitignore',
       'self_report.txt',
       'tsconfig.json',
       'eslint.config.mjs',
-      'signature-refactor-0.5.1.vsix',
+      `signature-refactor-${pkg.version}.vsix`,
       'package-lock.json',
     ]) {
       assert.ok(isIgnored(ignored), `${ignored} is ignored`);

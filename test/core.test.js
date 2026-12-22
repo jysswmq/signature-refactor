@@ -1307,6 +1307,67 @@ test('call sites skip strings, comments and declarations', () => {
   assert.equal(sites.length, 1);
 });
 
+test('finds TypeScript explicit generic calls and rewrites them in place', () => {
+  const text = [
+    'function pick(first: number, second: number): number {',
+    '  return first;',
+    '}',
+    'const a = pick<string>(1, 2);',
+    'const b = pick<Map<string, number>>(3, 4);',
+    'const c = pick<(value: number) => string>(5, 6);',
+    'const d = pick<A | B>(7, 8);',
+    'const e = pick<T extends U ? X : Y>(9, 10);',
+    'const f = pick<{ id: string }, [number, string]>(11, 12);',
+    'const g = pick<keyof (A | B)>(13, 14);',
+    '',
+  ].join('\n');
+  const analysis = mustAnalyze(text, 'pick', 'typescript');
+  const sites = findCallSites(text, analysis.mask, analysis.info, analysis.model, analysis.declarations);
+  assert.equal(sites.length, 7);
+  assert.deepEqual(sites.map((site) => site.args.length), [2, 2, 2, 2, 2, 2, 2]);
+  assert.equal(sites[2].callText, 'pick<(value: number) => string>(5, 6)');
+
+  const plan = buildPlan({
+    text,
+    mask: analysis.mask,
+    info: analysis.info,
+    model: analysis.model,
+    edited: edited(analysis.model, { name: 'choose', order: [1, 0] }),
+    sites,
+  });
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const rendered = applyEdits(text, plan.edits);
+  assert.match(rendered, /function choose\(second: number, first: number\): number/);
+  assert.match(rendered, /choose<string>\(2, 1\)/);
+  assert.match(rendered, /choose<Map<string, number>>\(4, 3\)/);
+  assert.match(rendered, /choose<\(value: number\) => string>\(6, 5\)/);
+  assert.match(rendered, /choose<A \| B>\(8, 7\)/);
+  assert.match(rendered, /choose<T extends U \? X : Y>\(10, 9\)/);
+  assert.match(rendered, /choose<\{ id: string \}, \[number, string\]>\(12, 11\)/);
+  assert.match(rendered, /choose<keyof \(A \| B\)>\(14, 13\)/);
+});
+
+test('comparison expressions are not mistaken for TypeScript generic calls', () => {
+  const text = [
+    'function pick(first: number, second: number): number {',
+    '  return first;',
+    '}',
+    'const spaced = pick < flag > (1);',
+    'const and = pick<flag && other>(2, 3);',
+    'const or = pick<flag || other>(4, 5);',
+    'const plus = pick<flag + other>(6, 7);',
+    'const eq = pick<flag === other>(8, 9);',
+    'const ternary = pick<flag ? left : right>(10, 11);',
+    'const callType = pick<flag()>(12, 13);',
+    'const call = pick(14, 15);',
+    '',
+  ].join('\n');
+  const analysis = mustAnalyze(text, 'pick', 'typescript');
+  const sites = findCallSites(text, analysis.mask, analysis.info, analysis.model, analysis.declarations);
+  assert.equal(sites.length, 1);
+  assert.equal(sites[0].callText, 'pick(14, 15)');
+});
+
 /* ------------------------------------------------------------------ */
 /* call-site-only plans (project layer)                                */
 /* ------------------------------------------------------------------ */

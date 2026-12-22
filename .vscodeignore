@@ -1,5 +1,6 @@
 .vscode/**
 .github/**
+.qoder/**
 src/**
 test/**
 scripts/**

@@ -72,11 +72,17 @@ const GENERIC_EXTENSIONS = {
   dart: ['dart'],
 };
 
-function normalizePath(value) {
+/**
+ * Normalize a filesystem path for comparisons. Windows and macOS default to
+ * case-insensitive file systems, so their paths are folded to lower case.
+ * @param {string} value
+ * @param {string} [platform]
+ */
+export function normalizePath(value, platform = process.platform) {
   let path = String(value || '').replace(/\\/g, '/');
   // Both Windows and macOS default to case-insensitive file systems; comparing
   // paths case-sensitively there would miss the active file or duplicate it.
-  if (process.platform === 'win32' || process.platform === 'darwin') path = path.toLowerCase();
+  if (platform === 'win32' || platform === 'darwin') path = path.toLowerCase();
   return path.replace(/\/+$/, '');
 }
 

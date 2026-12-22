@@ -9,6 +9,8 @@ const root = resolve(import.meta.dirname, '..');
 const pkg = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'));
 const nlsEn = JSON.parse(readFileSync(resolve(root, 'package.nls.json'), 'utf8'));
 const nlsZh = JSON.parse(readFileSync(resolve(root, 'package.nls.zh-cn.json'), 'utf8'));
+const lock = JSON.parse(readFileSync(resolve(root, 'package-lock.json'), 'utf8'));
+const changelog = readFileSync(resolve(root, 'CHANGELOG.md'), 'utf8');
 const workflow = readFileSync(resolve(root, '.github/workflows/publish.yml'), 'utf8');
 
 test('manifest activation languages stay in sync with LANGUAGE_IDS', () => {
@@ -60,4 +62,12 @@ test('packaging and release workflow share the pinned local vsce', () => {
   assert.ok(workflow.includes('actions/setup-node@v4'));
   assert.ok(!workflow.includes('actions/checkout@v5'));
   assert.ok(!workflow.includes('actions/setup-node@v5'));
+});
+
+test('release metadata matches the current package version', () => {
+  assert.match(pkg.version, /^\d+\.\d+\.\d+$/);
+  assert.equal(lock.version, pkg.version, 'package-lock root version matches package.json');
+  assert.equal(lock.packages[''].version, pkg.version, 'package-lock workspace version matches package.json');
+  const heading = new RegExp(`^## ${pkg.version.replace(/\./g, '\\.')}$`, 'm');
+  assert.match(changelog, heading, `CHANGELOG has a ${pkg.version} section`);
 });

@@ -345,7 +345,7 @@ npm run build         # esbuild → dist/extension.js 与小窗 media/panel.js
 VS Code 自带的扩展宿主进程中，用户不需要安装 Node.js。
 
 ```bash
-npm test              # 204 个 node:test 用例：解析器、嵌套声明符、typedef 展开与提取、按字段编辑安全、注释归属与渲染后校验、删除/新增参数、信任层与置信度、跨文件调用计划、并发池/扫描上限/diff 缓存/配置清洗/VSIX 一致性、manifest 语言/能力/Node 版本/打包路径一致性、i18n、宿主端到端
+npm test              # 209 个 node:test 用例：解析器、嵌套声明符、typedef 展开与提取、按字段编辑安全、注释归属与渲染后校验、删除/新增参数、信任层与置信度、跨文件调用计划、并发池/扫描上限/diff 缓存/配置清洗/VSIX 一致性、manifest 语言/能力/Node 版本/打包路径与发布元数据一致性、i18n、宿主端到端
 npm run test:ui       # 先构建小窗，再跑 260 项无头浏览器检查：59 项交互 + 15 项 typedef + 24 项删除 + 40 项跨文件 + 31 项新增参数（C++/Java）+ 42 项 320/400/640px 响应式 + 29 项复杂声明 + 20 项带注释的嵌套参数重排（需要 Edge/Chrome/Chromium 或 UI_BROWSER_PATH）
 npm run typecheck     # tsc --noEmit + checkJs（tsconfig.json）
 npm run lint          # ESLint（eslint.config.mjs，核心/宿主含 @typescript-eslint/no-floating-promises）
@@ -466,7 +466,7 @@ eslint.config.mjs      ESLint flat config（核心/宿主类型感知校验 + �
 
 1. 在 [Marketplace 发布者管理页](https://marketplace.visualstudio.com/manage) 创建发布者（ID 需与 `package.json` 的 `publisher` 一致）。
 2. 在该发布者的 **Trusted Publishing** 页面创建策略：Repository owner = `jysswmq`，Repository = `signature-refactor`，Workflow = `publish.yml`。
-3. 推送 tag，例如 `git tag v0.5.1 && git push origin v0.5.1`（版本号与 `package.json` 一致）。
+3. 推送 tag，例如 `git tag v0.6.0 && git push origin v0.6.0`（版本号与 `package.json` 一致）。
 4. `.github/workflows/publish.yml` 的 test job（Node 22）会运行 `npm ci` / `npm run typecheck` / `npm run lint` /
    `npm test` / `npm run build` / `npm run test:ui`；release job 用 `npm run vsix`（与本地共用固定版本的
    `@vscode/vsce`）构建并生成 `.vsix` 附加到 GitHub Release，然后用同一个本地 vsce 执行

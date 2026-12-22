@@ -55,7 +55,7 @@ import {
  * @param {import('../callsites.js').CallSite[]} input.sites
  * @param {string} [input.langId] language id used to re-parse the rendered text
  * @param {ReturnType<typeof describeEditable>} [input.editable]
- * @param {{applyRecursivelyToCalls?:boolean, maxImpactItems?:number, excludedCallSites?:number[]}} [input.options]
+ * @param {{applyRecursivelyToCalls?:boolean, excludedCallSites?:number[]}} [input.options]
  */
 export function buildPlan(input) {
   const { text, mask, info, model, edited, sites } = input;

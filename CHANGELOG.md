@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.5.1
+## 0.6.0
 
-参数增删、信任层（Code Action、完整 diff、调用点勾选与置信度）与跨文件调用处，以及提取 typedef 的两个快捷设置。
+参数增删、信任层（Code Action、完整 diff、调用点勾选与置信度）、跨文件调用处，以及扫描性能与工程结构升级。
 
 - **参数增删**：每个可删除的参数组带删除按钮，每个可添加的位置带添加按钮。
   - 删除前分析函数体与默认值里的参数使用（忽略注释、字符串与 `obj.a` / `p->a` 成员访问）：正在使用的形参弹窗确认，
@@ -22,11 +22,10 @@
   应用前逐个重开文件核对 version / 全文 / mtime / size，扫描后任何变化都会原子取消并重扫；扫描失败时拒绝应用，
   不会悄悄只改当前文件。默认上限 120 个文件 / 300 处调用 / 2 MB（可由 `signatureRefactor.scanMaxFiles` /
   `scanMaxSites` / `scanMaxFileSizeKB` 调整），达到上限会停在完整文件边界并在面板中提示“部分文件未检查”。
-- **提取 typedef 快捷设置**：新增 `signatureRefactor.typedefExtractPrompt`（`always` / `never`，默认 `always`）
-  与 `signatureRefactor.typedefPlacement`（`top` / `declaration`，默认 `declaration`）；`top` 把生成的 typedef
-  放在 `#include` 与文件顶部已有 typedef 之后，且仍不会插在其依赖之前。
 - **其它改进**：`signatureRefactor.maxImpactItems` 设为 `0` 表示全部列出（预览与置信度检查不再被截断）；
   跨文件扫描尚未完成或失败时阻止应用并提示；应用进行中忽略重复请求，失败/被拒后释放锁可重试。
+  TypeScript 显式泛型调用（如 `pick<Map<string, number>>(1, 2)`）会被识别、改名并重排参数（比较表达式保持跳过）；
+  `initialPreviews` 严格遵守预览上限（含 0）；macOS 默认大小写不敏感路径比较；`docs/release-audit.md` 标注为历史归档。
 - **性能**：工作区扫描先用 `text.includes(函数名)` 预过滤，命中后才进入词法与调用点解析；
   文件读取与置信度请求共用有界并发池（默认 4 / 上限 8，结果保序、协作取消）；
   `MaskCache` 按文本内容指纹缓存词法屏蔽层。新增 `signatureRefactor.scanMaxFiles` /
@@ -45,7 +44,15 @@
 - **测试**：新增无头 UI 检查 `test-add-webview.mjs`、`test-delete-webview.mjs`、`test-remote-webview.mjs`
   与对应的参数增删、信任层、跨文件调用计划、宿主端到端用例；新增 `test/p3-units.test.js`
   覆盖并发池、工作区扫描上限/截断/语言族/排除/取消、置信度并发、diff 虚拟文档与 40 条缓存淘汰、
-  配置清洗边界、VSIX 产物结构与 `.vscodeignore` 一致性。共 204 个 `node:test` 用例（含 `test/manifest.test.js`）、260 项无头 UI 检查。
+  配置清洗边界、VSIX 产物结构与 `.vscodeignore` 一致性。共 209 个 `node:test` 用例（含 `test/manifest.test.js` 的发布元数据校验）、260 项无头 UI 检查。
+
+## 0.5.1
+
+提取 typedef 的两个快捷设置。
+
+- **提取 typedef 快捷设置**：新增 `signatureRefactor.typedefExtractPrompt`（`always` / `never`，默认 `always`）
+  与 `signatureRefactor.typedefPlacement`（`top` / `declaration`，默认 `declaration`）；`top` 把生成的 typedef
+  放在 `#include` 与文件顶部已有 typedef 之后，且仍不会插在其依赖之前。
 
 ## 0.5.0
 

@@ -2,6 +2,7 @@ node_modules/
 dist/
 *.vsix
 .DS_Store
+.qoder/
 npm-debug.log*
 .preview/
 test/.tmp/
