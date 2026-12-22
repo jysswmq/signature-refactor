@@ -18,7 +18,7 @@ import { renderHtml } from '../src/webview/html.js';
 import { getStrings } from '../src/i18n.js';
 import { analyzeAt } from '../src/core/signature.js';
 import { canDeleteParameter, describeEditable } from '../src/core/plan.js';
-import { createUiProfile, createUiWorkdir, requireUiBrowser } from './ui-browser.mjs';
+import { createUiProfile, createUiWorkdir, headlessBrowserArgs, requireUiBrowser } from './ui-browser.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const outDir = createUiWorkdir('delete-ui');
@@ -228,16 +228,7 @@ writeFileSync(page, patched, 'utf8');
 
 const result = spawnSync(
   browser,
-  [
-    '--headless=new',
-    '--disable-gpu',
-    '--no-first-run',
-    '--hide-scrollbars',
-    `--user-data-dir=${profile}`,
-    '--virtual-time-budget=8000',
-    '--dump-dom',
-    pathToFileURL(page).toString(),
-  ],
+  [...headlessBrowserArgs(profile), pathToFileURL(page).toString()],
   { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, timeout: 120000 },
 );
 

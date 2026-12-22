@@ -46,11 +46,15 @@ jobs:
 
       # Pin Chrome so the headless UI checks run against a known browser
       # version; `UI_BROWSER_PATH` makes a missing browser fail the job.
+      # `install-dependencies` installs the shared libraries Chrome needs on a
+      # bare Ubuntu runner; the UI scripts add `--no-sandbox` on Linux because
+      # Chrome for Testing has no AppArmor profile on Ubuntu 23.10+.
       - name: Set up Chrome
         id: setup-chrome
         uses: browser-actions/setup-chrome@v2
         with:
           chrome-version: 131
+          install-dependencies: true
 
       - name: Headless UI tests
         run: npm run test:ui

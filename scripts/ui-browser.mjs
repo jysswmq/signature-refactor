@@ -39,6 +39,26 @@ function isCi() {
 }
 
 /**
+ * Headless flags shared by every UI script. On Linux the downloaded Chrome for
+ * Testing has neither a setuid sandbox helper nor an AppArmor profile, so
+ * Ubuntu 23.10+ rejects its user-namespace sandbox at startup; `--no-sandbox`
+ * keeps CI headless runs alive (the pages are local, throwaway test files).
+ */
+export function headlessBrowserArgs(profile, extraFlags = [], platform = process.platform) {
+  return [
+    '--headless=new',
+    '--disable-gpu',
+    '--no-first-run',
+    '--hide-scrollbars',
+    ...(platform === 'linux' ? ['--no-sandbox', '--disable-dev-shm-usage'] : []),
+    ...extraFlags,
+    `--user-data-dir=${profile}`,
+    '--virtual-time-budget=8000',
+    '--dump-dom',
+  ];
+}
+
+/**
  * Resolve the Chromium binary for a UI script, or exit: 0 with a notice when
  * running locally without a browser, 1 on CI or when `UI_BROWSER_PATH` is bad.
  */

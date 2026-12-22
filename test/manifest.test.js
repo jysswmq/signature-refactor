@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 import { LANGUAGE_IDS } from '../src/core/lang.js';
+import { headlessBrowserArgs } from '../scripts/ui-browser.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const pkg = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'));
@@ -48,6 +49,23 @@ test('capabilities explicitly disable untrusted and virtual workspaces with loca
 test('manifest declares the Node.js requirement for build and packaging tooling', () => {
   assert.equal(pkg.engines.vscode, '^1.85.0');
   assert.equal(pkg.engines.node, '>=22');
+});
+
+test('headless UI browser args disable the sandbox only on Linux', () => {
+  const windows = headlessBrowserArgs('/tmp/profile', [], 'win32');
+  assert.ok(windows.includes('--headless=new'));
+  assert.ok(windows.includes('--dump-dom'));
+  assert.ok(windows.includes('--user-data-dir=/tmp/profile'));
+  assert.ok(!windows.includes('--no-sandbox'));
+  assert.ok(!windows.includes('--disable-dev-shm-usage'));
+
+  const linux = headlessBrowserArgs('/tmp/profile', ['--allow-file-access-from-files'], 'linux');
+  assert.ok(linux.includes('--no-sandbox'));
+  assert.ok(linux.includes('--disable-dev-shm-usage'));
+  assert.ok(linux.includes('--allow-file-access-from-files'));
+
+  const mac = headlessBrowserArgs('/tmp/profile', [], 'darwin');
+  assert.ok(!mac.includes('--no-sandbox'));
 });
 
 test('packaging and release workflow share the pinned local vsce', () => {

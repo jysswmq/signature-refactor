@@ -17,7 +17,7 @@ import { renderHtml } from '../src/webview/html.js';
 import { getStrings } from '../src/i18n.js';
 import { analyzeAt } from '../src/core/signature.js';
 import { buildHierarchy } from '../src/core/hierarchy.js';
-import { createUiProfile, createUiWorkdir, requireUiBrowser } from './ui-browser.mjs';
+import { createUiProfile, createUiWorkdir, headlessBrowserArgs, requireUiBrowser } from './ui-browser.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const outDir = createUiWorkdir('responsive-test');
@@ -249,15 +249,7 @@ writeFileSync(wrapperFile, wrapper, 'utf8');
 const result = spawnSync(
   browser,
   [
-    '--headless=new',
-    '--disable-gpu',
-    '--no-first-run',
-    '--hide-scrollbars',
-    '--allow-file-access-from-files',
-    `--user-data-dir=${profile}`,
-    '--window-size=1600,1200',
-    '--virtual-time-budget=8000',
-    '--dump-dom',
+    ...headlessBrowserArgs(profile, ['--allow-file-access-from-files', '--window-size=1600,1200']),
     pathToFileURL(wrapperFile).toString(),
   ],
   { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, timeout: 120000 },

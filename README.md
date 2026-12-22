@@ -345,7 +345,7 @@ npm run build         # esbuild → dist/extension.js 与小窗 media/panel.js
 VS Code 自带的扩展宿主进程中，用户不需要安装 Node.js。
 
 ```bash
-npm test              # 209 个 node:test 用例：解析器、嵌套声明符、typedef 展开与提取、按字段编辑安全、注释归属与渲染后校验、删除/新增参数、信任层与置信度、跨文件调用计划、并发池/扫描上限/diff 缓存/配置清洗/VSIX 一致性、manifest 语言/能力/Node 版本/打包路径与发布元数据一致性、i18n、宿主端到端
+npm test              # 210 个 node:test 用例：解析器、嵌套声明符、typedef 展开与提取、按字段编辑安全、注释归属与渲染后校验、删除/新增参数、信任层与置信度、跨文件调用计划、并发池/扫描上限/diff 缓存/配置清洗/VSIX 一致性、manifest 语言/能力/Node 版本/打包路径与发布元数据一致性、i18n、宿主端到端
 npm run test:ui       # 先构建小窗，再跑 260 项无头浏览器检查：59 项交互 + 15 项 typedef + 24 项删除 + 40 项跨文件 + 31 项新增参数（C++/Java）+ 42 项 320/400/640px 响应式 + 29 项复杂声明 + 20 项带注释的嵌套参数重排（需要 Edge/Chrome/Chromium 或 UI_BROWSER_PATH）
 npm run typecheck     # tsc --noEmit + checkJs（tsconfig.json）
 npm run lint          # ESLint（eslint.config.mjs，核心/宿主含 @typescript-eslint/no-floating-promises）
@@ -363,6 +363,8 @@ npm run clean         # 清理 dist/.preview/test/.tmp/.tmp/coverage 与根目�
 `npm test` 的临时 bundle、UI 测试页面与 VSIX 验证产物也全部写入系统临时目录并在退出时清理，测试不向仓库写文件；
 仓库里的 `.preview/` 仅由 `npm run preview` 生成。CI 的 `test` job 使用 Node 22，依次执行 `npm run typecheck` →
 `npm run lint` → `npm test` → `npm run build` → 固定版本 Chrome 运行 `npm run test:ui`。
+Linux 上脚本自动给无头 Chrome 追加 `--no-sandbox --disable-dev-shm-usage`（下载版 Chrome for Testing
+没有 AppArmor 配置，Ubuntu 23.10+ 会拒绝其 user-namespace 沙箱）；workflow 同时为 Chrome 安装系统依赖。
 
 ### 代码结构
 
