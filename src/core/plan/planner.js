@@ -1,6 +1,7 @@
 /**
  * Main declaration planner: validates the requested signature and builds the
- * edit tree for the declaration plus every call site.
+ * edit tree for the declaration, its same-file linked declarations, and every
+ * call site.
  * Split out of plan.js.
  */
 
@@ -32,11 +33,74 @@ import {
   renderTree,
 } from './render.js';
 import { mapCallArguments } from './callsites.js';
+import { findDeclarations } from '../signature.js';
 import {
   emptyStats,
   previewSignature,
   verifyRendered,
 } from './verify.js';
+
+/**
+ * Are two declarations the same function signature (not overloads)?
+ *
+ * Parameter names and default arguments may differ between a prototype and a
+ * definition, so they are deliberately ignored here. Parameter types, return
+ * type, qualifiers and variadic shape must match; anything ambiguous stays
+ * unsynchronized.
+ *
+ * @param {import('../signature.js').FunctionModel} a
+ * @param {import('../signature.js').FunctionModel} b
+ */
+export function declarationsHaveSameSignature(a, b) {
+  if (!a || !b || a === b) return false;
+  if (a.name !== b.name) return false;
+  if (a.syntax !== b.syntax || a.style !== b.style) return false;
+  if (collapse(a.qualifier || '') !== collapse(b.qualifier || '')) return false;
+  const returnA = /** @type {any} */ (a.returnType || {});
+  const returnB = /** @type {any} */ (b.returnType || {});
+  if (Boolean(returnA.synthetic) !== Boolean(returnB.synthetic)) return false;
+  if (collapse(returnA.text || '') !== collapse(returnB.text || '')) return false;
+  if (!Array.isArray(a.params) || !Array.isArray(b.params)) return false;
+  if (a.params.length !== b.params.length) return false;
+  for (let index = 0; index < a.params.length; index++) {
+    const left = a.params[index];
+    const right = b.params[index];
+    if (Boolean(left.variadic) !== Boolean(right.variadic)) return false;
+    if (Boolean(left.optional) !== Boolean(right.optional)) return false;
+    if (Boolean(left.typeSynthetic) !== Boolean(right.typeSynthetic)) return false;
+    if ((left.mode === 'pattern') !== (right.mode === 'pattern')) return false;
+    if (collapse(left.type || '') !== collapse(right.type || '')) return false;
+  }
+  return true;
+}
+
+/**
+ * Split same-name declarations in one file into declarations that can be
+ * synchronized with `model` and same-name overloads that must stay untouched.
+ *
+ * @param {import('../signature.js').FunctionModel} model
+ * @param {import('../signature.js').FunctionModel[]} declarations
+ */
+export function findLinkedDeclarations(model, declarations) {
+  /** @type {import('../signature.js').FunctionModel[]} */
+  const linked = [];
+  /** @type {import('../signature.js').FunctionModel[]} */
+  const unsynced = [];
+  if (!model || !Array.isArray(declarations)) return { linked, unsynced };
+  for (const decl of declarations) {
+    if (!decl || decl === model) continue;
+    if (decl.nameStart === model.nameStart && decl.paramListClose === model.paramListClose) {
+      continue;
+    }
+    if (decl.name !== model.name) continue;
+    if (declarationsHaveSameSignature(model, decl)) linked.push(decl);
+    else unsynced.push(decl);
+  }
+  const byStart = (left, right) => left.nameStart - right.nameStart;
+  linked.sort(byStart);
+  unsynced.sort(byStart);
+  return { linked, unsynced };
+}
 
 /* ------------------------------------------------------------------ */
 /* main planner                                                        */
@@ -53,9 +117,13 @@ import {
  *   `defaultValue` (languages with default arguments) and `callArg` (the exact
  *   expression inserted at every call site; required without a default).
  * @param {import('../callsites.js').CallSite[]} input.sites
+ * @param {import('../signature.js').FunctionModel[]} [input.declarations]
+ *   all same-name declarations in the file; when omitted they are located from
+ *   the text. Declarations with the same signature as the edited model are
+ *   synchronized with it, while different-signature overloads stay untouched.
  * @param {string} [input.langId] language id used to re-parse the rendered text
  * @param {ReturnType<typeof describeEditable>} [input.editable]
- * @param {{applyRecursivelyToCalls?:boolean, excludedCallSites?:number[]}} [input.options]
+ * @param {{applyRecursivelyToCalls?:boolean, excludedCallSites?:number[], renameOccurrences?:boolean}} [input.options]
  */
 export function buildPlan(input) {
   const { text, mask, info, model, edited, sites } = input;
@@ -69,6 +137,17 @@ export function buildPlan(input) {
 
   const originalParams = model.params;
   const paramCount = originalParams.length;
+  const starts = lineStarts(text);
+  const declarations = Array.isArray(input.declarations)
+    ? input.declarations
+    : findDeclarations(text, mask, info, model.name);
+  const { linked: linkedDeclarations, unsynced: unsyncedDeclarations } =
+    findLinkedDeclarations(model, declarations);
+  if (unsyncedDeclarations.length > 0) {
+    warnings.push({
+      message: m('core.plan.unsyncedDeclarations', { count: unsyncedDeclarations.length }),
+    });
+  }
 
   /* ----- validate the requested shape ---------------------------- */
 
@@ -334,6 +413,52 @@ export function buildPlan(input) {
     }
   }
 
+  // A prototype and definition may place default arguments differently (C++
+  // allows each parameter to have a default in only one declaration), so check
+  // the final order of every linked declaration as well. New parameters are
+  // inserted without a default into linked declarations.
+  if (
+    linkedDeclarations.length > 0 &&
+    supportsParameterDefaults(info) &&
+    (!isMonotonicOrder(permutation) || addedParams.length > 0)
+  ) {
+    for (const decl of linkedDeclarations) {
+      let defaulted = false;
+      /** @type {string|number} */
+      let violation = '';
+      for (const param of edited.params) {
+        if (param.id < 0) {
+          if (defaulted) {
+            const addedName = String(param.name === undefined || param.name === null ? '' : param.name).trim();
+            violation = addedName || '?';
+            break;
+          }
+          continue;
+        }
+        const original = decl.params[param.id];
+        if (!original) continue;
+        if (original.variadic || original.type === '...' || /\.\.\.\s*$/.test(original.type)) {
+          continue;
+        }
+        const hasDefault =
+          String(original.defaultValue || '').trim() !== '' || original.optional === true;
+        if (hasDefault) {
+          defaulted = true;
+        } else if (defaulted) {
+          violation = original.name || original.index + 1;
+          break;
+        }
+      }
+      if (violation) {
+        const line = lineTextAt(text, starts, decl.nameStart).line + 1;
+        errors.push({
+          message: m('core.plan.linkedDefaultOrder', { name: violation, line }),
+          field: 'params',
+        });
+      }
+    }
+  }
+
   const variadicParam = originalParams.findIndex((param) => param.variadic || param.type === '...');
   if (
     variadicParam >= 0 &&
@@ -424,12 +549,17 @@ export function buildPlan(input) {
     if (editable.name) {
       addAtom(model.nameStart, model.nameEnd, edited.name.trim());
     }
-    const pattern = new RegExp(`\\b${escapeRegExp(model.name)}\\b`, 'g');
-    let match;
-    while ((match = pattern.exec(text)) !== null) {
-      if (mask[match.index] !== KIND.CODE) continue;
-      if (excludedCallNameStarts.has(match.index)) continue;
-      addAtom(match.index, match.index + model.name.length, edited.name);
+    // Remote paired files pass `renameOccurrences: false`: only the
+    // declaration and explicit call-site tokens are renamed there, never
+    // arbitrary local values that happen to share the old name.
+    if (options.renameOccurrences !== false) {
+      const pattern = new RegExp(`\\b${escapeRegExp(model.name)}\\b`, 'g');
+      let match;
+      while ((match = pattern.exec(text)) !== null) {
+        if (mask[match.index] !== KIND.CODE) continue;
+        if (excludedCallNameStarts.has(match.index)) continue;
+        addAtom(match.index, match.index + model.name.length, edited.name);
+      }
     }
   }
 
@@ -582,10 +712,256 @@ export function buildPlan(input) {
     }
   }
 
+  /* ----- same-file linked declarations ----------------------------- */
+
+  // Final name of a primary parameter after applying the "clearing a name is
+  // ignored" rule shared with the edit builder above.
+  const primaryFinalName = (param) => {
+    if (param.id < 0) {
+      return String(param.name === undefined || param.name === null ? '' : param.name).trim();
+    }
+    const original = originalParams[param.id];
+    const raw = String(param.name === undefined || param.name === null ? '' : param.name).trim();
+    if (raw === '' && original && original.name.trim() !== '') return original.name.trim();
+    return raw;
+  };
+
+  /** @type {{decl:any, edited:any, line:number}[]} */
+  const linkedPlans = [];
+  for (const decl of linkedDeclarations) {
+    const targetEditable = describeEditable(decl, text, mask);
+    const targetLine = lineTextAt(text, starts, decl.nameStart).line + 1;
+    const fail = (field = 'params') => {
+      errors.push({ message: m('core.plan.linkedUnsafe', { line: targetLine }), field });
+    };
+    let touched = false;
+
+    if (stats.nameChanged && !targetEditable.name) {
+      fail('name');
+      continue;
+    }
+    if (stats.nameChanged) {
+      addAtom(decl.nameStart, decl.nameEnd, edited.name.trim());
+      touched = true;
+    }
+
+    const newReturnType = edited.returnType.trim();
+    const returnChangedHere =
+      stats.returnTypeChanged &&
+      collapse(newReturnType) !== collapse(decl.returnType.text || '');
+    if (returnChangedHere) {
+      if (!targetEditable.returnType) {
+        fail('returnType');
+        continue;
+      }
+      if (decl.returnType.text !== '') {
+        addAtom(decl.returnType.start, decl.returnType.end, newReturnType);
+      } else if (decl.syntax !== 'constructor' && decl.style === 'ts') {
+        addAtom(decl.returnType.start, decl.returnType.start, `: ${newReturnType}`);
+      } else if (decl.syntax !== 'constructor') {
+        addAtom(decl.nameStart, decl.nameStart, `${newReturnType} `);
+      }
+      touched = true;
+    }
+
+    /** @type {any[]} */
+    const targetParams = [];
+    const targetNames = new Set();
+    let unsafe = false;
+    let conflictReported = false;
+    const reportConflict = (name) => {
+      conflictReported = true;
+      errors.push({
+        message: m('core.plan.linkedParamConflict', { line: targetLine, name }),
+        field: 'params',
+      });
+    };
+    for (const param of edited.params) {
+      if (param.id < 0) {
+        const addedName =
+          String(param.name === undefined || param.name === null ? '' : param.name).trim();
+        if (addedName !== '' && (targetNames.has(addedName) || addedName === edited.name)) {
+          reportConflict(addedName);
+          unsafe = true;
+          break;
+        }
+        if (addedName !== '') targetNames.add(addedName);
+        targetParams.push({
+          id: param.id,
+          name: param.name === undefined || param.name === null ? '' : param.name,
+          type: param.type === undefined || param.type === null ? '' : param.type,
+          defaultValue: '',
+          callArg: param.callArg,
+        });
+        continue;
+      }
+      const targetParam = decl.params[param.id];
+      const primaryOriginal = originalParams[param.id];
+      if (!targetParam || !primaryOriginal) {
+        unsafe = true;
+        break;
+      }
+
+      const finalPrimaryName = primaryFinalName(param);
+      const explicitName = finalPrimaryName !== primaryOriginal.name.trim();
+      const finalName = explicitName ? finalPrimaryName : targetParam.name;
+      const checkName = String(finalName || '').trim();
+      if (checkName !== '' && (targetNames.has(checkName) || checkName === edited.name)) {
+        reportConflict(checkName);
+        unsafe = true;
+        break;
+      }
+      if (checkName !== '') targetNames.add(checkName);
+      targetParams.push({
+        id: param.id,
+        name: finalName,
+        type: param.type === undefined || param.type === null ? '' : param.type,
+      });
+
+      const oldName = targetParam.name;
+      if (finalName !== oldName && finalName !== '') {
+        if (!targetEditable.paramNames[param.id]) {
+          unsafe = true;
+          break;
+        }
+        if (oldName === '') {
+          const needsSpace =
+            targetParam.nameInsertPos > 0 && !/\s/.test(text[targetParam.nameInsertPos - 1]);
+          addAtom(
+            targetParam.nameInsertPos,
+            targetParam.nameInsertPos,
+            `${needsSpace ? ' ' : ''}${finalName}`,
+          );
+        } else {
+          addAtom(targetParam.nameStart, targetParam.nameEnd, finalName);
+          const scanStart = Math.min(decl.headStart, decl.nameStart);
+          const scanEnd = decl.bodyEnd > 0 ? decl.bodyEnd : decl.headEnd;
+          const pattern = new RegExp(`\\b${escapeRegExp(oldName)}\\b`, 'g');
+          pattern.lastIndex = scanStart;
+          let match;
+          while ((match = pattern.exec(text)) !== null && match.index < scanEnd) {
+            if (mask[match.index] !== KIND.CODE) continue;
+            if (match.index >= decl.nameStart && match.index < decl.nameEnd) continue;
+            const before = text[match.index - 1];
+            const before2 = text[match.index - 2];
+            if (before === '.' || before === ':') continue;
+            if (before === '>' && before2 === '-') continue;
+            addAtom(match.index, match.index + oldName.length, finalName);
+          }
+        }
+        touched = true;
+      }
+
+      const newType = String(
+        param.type === undefined || param.type === null ? '' : param.type,
+      ).trim();
+      if (newType !== '' && collapse(newType) !== collapse(targetParam.type)) {
+        if (!targetEditable.paramTypes[param.id]) {
+          unsafe = true;
+          break;
+        }
+        if (targetParam.type !== '') {
+          addAtom(targetParam.typeStart, targetParam.typeEnd, newType);
+        } else if (decl.style === 'ts' && targetParam.nameStart >= 0) {
+          addAtom(targetParam.nameEnd, targetParam.nameEnd, `: ${newType}`);
+        } else {
+          addAtom(targetParam.nameInsertPos, targetParam.nameInsertPos, `${newType} `);
+        }
+        touched = true;
+      }
+    }
+    if (unsafe) {
+      if (!conflictReported) fail();
+      continue;
+    }
+
+    if (listRebuilt) {
+      if (
+        !targetEditable.reorder ||
+        !Number.isInteger(decl.paramListOpen) ||
+        !Number.isInteger(decl.paramListClose) ||
+        decl.paramListOpen < 0 ||
+        decl.paramListClose <= decl.paramListOpen
+      ) {
+        fail();
+        continue;
+      }
+      const addedText = addedParams.map((param) =>
+        formatAddedParameter({ ...param, defaultValue: '' }, decl),
+      );
+      if (paramCount === 0) {
+        if (addedText.length > 0) {
+          addAtom(
+            decl.paramListOpen + 1,
+            decl.paramListClose,
+            emptyListInsertionText(
+              text,
+              decl.paramListOpen,
+              decl.paramListClose,
+              addedText.join(', '),
+            ),
+          );
+          touched = true;
+        }
+      } else {
+        const chunks = splitParamListChunks(
+          text,
+          mask,
+          decl.paramListOpen,
+          decl.paramListClose,
+        );
+        if (chunks.length !== paramCount) {
+          fail();
+          continue;
+        }
+        const combinedOrder = [];
+        let addedOffset = 0;
+        for (const param of edited.params) {
+          combinedOrder.push(param.id >= 0 ? param.id : paramCount + addedOffset++);
+        }
+        if (permutation.length === 0 && addedText.length === 0) {
+          addAtom(decl.paramListOpen + 1, decl.paramListClose, '');
+          touched = true;
+        } else {
+          const result = makeListRegion(
+            text,
+            mask,
+            decl.paramListOpen,
+            decl.paramListClose,
+            chunks,
+            combinedOrder,
+            {
+              partial: removedParams.size > 0,
+              extras: addedText.map((value) => ({ text: value })),
+            },
+          );
+          if (result && result.region) {
+            nodes.push(result.region);
+            touched = true;
+          } else {
+            fail();
+            continue;
+          }
+        }
+      }
+    }
+
+    if (touched) stats.syncedDeclarations++;
+    linkedPlans.push({
+      decl,
+      line: targetLine,
+      edited: {
+        name: edited.name,
+        returnType: edited.returnType,
+        params: targetParams,
+        removed: edited.removed,
+      },
+    });
+  }
+
   /* ----- call sites ---------------------------------------------- */
 
   const applyToCalls = options.applyRecursivelyToCalls !== false;
-  const starts = lineStarts(text);
   const previews = [];
   stats.totalCalls = sites.length;
   const listUnsafeDetail = listUnsafeMessage(false);
@@ -613,6 +989,9 @@ export function buildPlan(input) {
 
   for (const site of sites) {
     const id = site.index;
+    if (stats.nameChanged && !excludedCallSites.has(id)) {
+      addAtom(site.nameStart, site.nameEnd, edited.name.trim());
+    }
     const mapped = mapCallArguments(model, site, permutation, [...removedParams], callArgsForAdditions);
     const line = lineTextAt(text, starts, site.nameStart);
     const before = collapse(text.slice(site.nameStart, site.closeParen + 1));
@@ -893,6 +1272,41 @@ export function buildPlan(input) {
     };
   }
 
+  for (const linked of linkedPlans) {
+    const linkedVerification = verifyRendered({
+      originalText: text,
+      newText,
+      edits,
+      model: linked.decl,
+      edited: linked.edited,
+      info,
+      langId: input.langId || (info && info.id),
+      mask,
+      paramReordered: stats.paramOrderChanged,
+      removedParamIds: [...removedParams],
+    });
+    if (!linkedVerification.ok) {
+      errors.push({
+        message: m('core.plan.linkedVerifyFailed', {
+          line: linked.line,
+          reason: m(`core.plan.verify.${linkedVerification.reason}`),
+        }),
+      });
+      stats.editCount = 0;
+      stats.changed = false;
+      return {
+        ok: false,
+        errors,
+        warnings,
+        edits: [],
+        previews,
+        stats,
+        signatureBefore: previewSignature(model, identityEdited(model)),
+        signaturePreview: previewSignature(model, edited),
+      };
+    }
+  }
+
   stats.editCount = edits.length;
   stats.changed = edits.length > 0;
 
@@ -918,5 +1332,61 @@ function identityEdited(model) {
       name: param.name,
       type: param.type,
     })),
+  };
+}
+
+/**
+ * Adapt a primary declaration's `edited` shape to a same-signature declaration
+ * in another file (or another declaration object). Parameter names only change
+ * when the user explicitly renamed them; otherwise the target keeps its own
+ * names. Added parameters carry no default in the target declaration (matching
+ * same-file linked sync) but keep their call-site argument for remote calls.
+ *
+ * @param {import('../signature.js').FunctionModel} sourceModel
+ * @param {import('../signature.js').FunctionModel} targetDecl
+ * @param {{name:string, returnType:string, params:any[], removed?:number[]}} edited
+ */
+export function adaptedEditedForDeclaration(sourceModel, targetDecl, edited) {
+  if (!sourceModel || !targetDecl || !edited) return edited;
+  const sourceParams = sourceModel.params || [];
+  const targetParams = targetDecl.params || [];
+  const clean = (value) =>
+    String(value === undefined || value === null ? '' : value).trim();
+  /** @type {any[]} */
+  const params = [];
+  for (const param of edited.params || []) {
+    if (!param || !Number.isInteger(param.id)) continue;
+    if (param.id < 0) {
+      params.push({
+        id: param.id,
+        name: param.name === undefined || param.name === null ? '' : param.name,
+        type: param.type === undefined || param.type === null ? '' : param.type,
+        defaultValue: '',
+        callArg: clean(param.callArg || param.defaultValue || ''),
+      });
+      continue;
+    }
+    const sourceParam = sourceParams[param.id];
+    const targetParam = targetParams[param.id];
+    if (!sourceParam || !targetParam) continue;
+    const requested = clean(param.name);
+    const sourceName = clean(sourceParam.name);
+    const finalPrimaryName = requested === '' && sourceName !== '' ? sourceName : requested;
+    const explicitName = finalPrimaryName !== sourceName;
+    const finalName = explicitName && finalPrimaryName !== '' ? finalPrimaryName : targetParam.name;
+    params.push({
+      id: param.id,
+      name: finalName,
+      type: param.type === undefined || param.type === null ? '' : param.type,
+    });
+  }
+  return {
+    name: edited.name === undefined || edited.name === null ? sourceModel.name : edited.name,
+    returnType:
+      edited.returnType === undefined || edited.returnType === null
+        ? sourceModel.returnType.text
+        : edited.returnType,
+    params,
+    removed: Array.isArray(edited.removed) ? edited.removed.slice() : [],
   };
 }

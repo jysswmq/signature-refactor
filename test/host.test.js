@@ -181,7 +181,79 @@ test('opening on a call resolves the declaration, not the preceding comment', as
     boot.warnings.some((warning) => warning.key === 'host.warn.fromCallSite'),
     'the panel tells the user it resolved a call site',
   );
+  const linked = boot.warnings.find((warning) => warning.key === 'host.warn.linkedDeclarations');
+  assert.equal(linked && linked.params && linked.params.count, 1);
+  assert.ok(
+    !boot.warnings.some((warning) => warning.key === 'host.warn.multipleDeclarations'),
+    'a matching prototype/definition pair is linked, not reported as an overload',
+  );
   assert.equal(boot.previews[0].line, text.slice(0, callAt).split('\n').length);
+});
+
+test('boot state separates linked declarations from different-signature overloads', async () => {
+  const text = [
+    'int combine(int a, int b) {',
+    '  return a + b;',
+    '}',
+    'int combine(int a);',
+    'int combine(int x, int y);',
+    '',
+  ].join('\n');
+  const { host: fake } = openOn(text, 'int combine');
+  await runCommand();
+  const boot = bootState(fake);
+
+  const linked = boot.warnings.find((warning) => warning.key === 'host.warn.linkedDeclarations');
+  const unsynced = boot.warnings.find((warning) => warning.key === 'host.warn.multipleDeclarations');
+  assert.equal(linked && linked.params && linked.params.count, 1);
+  assert.equal(unsynced && unsynced.params && unsynced.params.count, 1);
+});
+
+test('apply synchronizes same-file prototype and definition and reports the count', async () => {
+  const text = readFixture('commented-prototype.c');
+  const { document, host: fake } = openOn(text, 'void render_pipeline', {
+    languageId: 'c',
+    fileName: '/ws/commented-prototype.c',
+  });
+  await runCommand();
+
+  const editedPayload = {
+    name: 'render_pipeline',
+    returnType: 'void',
+    params: [
+      { id: 2, name: 'flags', type: 'int' },
+      { id: 0, name: 'stage', type: 'int (*)(StageCallback, int)' },
+      { id: 1, name: 'handler', type: 'PipelineHandler' },
+    ],
+  };
+
+  await fake.messageHandler({ type: 'preview', edited: editedPayload });
+  const validation = lastValidation();
+  assert.deepEqual(validation.payload.errors, []);
+  assert.equal(validation.payload.stats.syncedDeclarations, 1);
+
+  await fake.messageHandler({ type: 'apply', edited: editedPayload });
+  const updated = document.text;
+  assert.equal((updated.match(/int flags/g) || []).length, 2, 'both declarations were reordered');
+  assert.ok(updated.includes('render_pipeline(1, NULL, NULL)'));
+  assert.ok(
+    updated.includes(
+      [
+        'void render_pipeline(',
+        '    int flags,',
+        '    int (*stage)(StageCallback, int),',
+        '    PipelineHandler handler',
+        ') {',
+      ].join('\n'),
+    ),
+    'the definition was synchronized with its own layout',
+  );
+  assert.ok(
+    fake.statusBarMessages.some((message) => /同文件 1 处声明/.test(message)),
+    'the apply summary mentions the synchronized declaration count',
+  );
+  assert.equal(fake.applyEditCalls, 1);
+  assert.equal(fake.disposed, true);
 });
 
 test('preview message returns validation with call-site impact', async () => {
@@ -1411,6 +1483,486 @@ test('remote confidence compares the definition with the active declaration', as
       [remote.uri.toString(), 1, 'mismatch'],
     ],
   );
+});
+
+/* ------------------------------------------------------------------ */
+/* project layer: header/implementation and module pairing            */
+/* ------------------------------------------------------------------ */
+
+const HEADER_PROTOTYPE = 'int combine(int a, int b);\n';
+
+const PAIRED_SOURCE = [
+  '#include "combine.h"',
+  '',
+  'int combine(int a, int b) {',
+  '  return a - b;',
+  '}',
+  '',
+  'void run() {',
+  '  int x = combine(5, 6);',
+  '}',
+  '',
+].join('\n');
+
+function renameAndReorderEdited() {
+  return {
+    name: 'add',
+    returnType: 'int',
+    params: [
+      { id: 1, name: 'b', type: 'int' },
+      { id: 0, name: 'a', type: 'int' },
+    ],
+  };
+}
+
+test('C++ active header pairs with the implementation that includes it', async () => {
+  const { document, remotes, host: fake } = openWorkspace(
+    HEADER_PROTOTYPE,
+    [{ text: PAIRED_SOURCE, fileName: '/ws/combine.cpp', languageId: 'cpp' }],
+    { fileName: '/ws/combine.h', needle: 'int combine' },
+  );
+  await runCommand();
+  const ready = await waitForPosted(
+    fake,
+    'remote',
+    (message) => message.payload && message.payload.status === 'ready',
+  );
+  assert.equal(ready.payload.files.length, 1);
+  const readyFile = ready.payload.files[0];
+  assert.equal(readyFile.file, '/ws/combine.cpp');
+  assert.equal(readyFile.sync.length, 1);
+  assert.equal(readyFile.sync[0].kind, 'declaration');
+  assert.equal(readyFile.sync[0].line, 3);
+  assert.equal(readyFile.sync[0].status, 'unchanged');
+  assert.equal(readyFile.sync[0].before, 'int combine(int a, int b)');
+  assert.equal(readyFile.rows.length, 1, 'baseline call rows are included');
+
+  const edited = {
+    name: 'add',
+    returnType: 'int',
+    params: [
+      { id: 1, name: 'b', type: 'int' },
+      { id: 0, name: 'a', type: 'int' },
+    ],
+  };
+  await fake.messageHandler({ type: 'preview', edited });
+  const validation = lastValidation();
+  assert.deepEqual(validation.payload.errors, []);
+  const remoteFile = validation.payload.remoteFiles.find(
+    (file) => file.file === '/ws/combine.cpp',
+  );
+  assert.ok(remoteFile);
+  assert.equal(remoteFile.sync[0].status, 'changed');
+  assert.equal(remoteFile.sync[0].before, 'int combine(int a, int b)');
+  assert.equal(remoteFile.sync[0].after, 'int add(int b, int a)');
+  assert.equal(remoteFile.rows[0].before, 'combine(5, 6)');
+  assert.equal(remoteFile.rows[0].after, 'add(6, 5)');
+  assert.equal(validation.payload.remoteStats.syncedDeclarations, 1);
+  assert.equal(validation.payload.remoteStats.reorderedCalls, 1);
+  assert.equal(validation.payload.remoteStats.filesWithEdits, 1);
+  assert.equal(validation.payload.remoteStats.changed, true);
+
+  await fake.messageHandler({ type: 'apply', edited });
+  assert.match(document.text, /int add\(int b, int a\);/);
+  assert.ok(remotes[0].text.includes('#include "combine.h"'));
+  assert.match(remotes[0].text, /int add\(int b, int a\) \{/);
+  assert.ok(remotes[0].text.includes('return a - b;'), 'the body stays intact');
+  assert.ok(remotes[0].text.includes('add(6, 5)'));
+  assert.equal(fake.applyEditCalls, 1);
+  assert.deepEqual(
+    [...new Set(fake.lastWorkspaceEdit.entries.map((entry) => entry.uri.fsPath))].sort(),
+    ['/ws/combine.cpp', '/ws/combine.h'],
+  );
+  assert.ok(
+    (fake.statusBarMessages || []).some(
+      (message) => /跨文件 1 处声明/.test(message) && /跨文件 1 个文件/.test(message),
+    ),
+    'the apply summary reports the paired declaration and remote file',
+  );
+  assert.equal(fake.disposed, true);
+});
+
+test('C++ active implementation syncs an included header and skips a divergent overload', async () => {
+  const sourceText = [
+    '#include "combine.h"',
+    '',
+    'int combine(int a, int b) {',
+    '  return a + b;',
+    '}',
+    '',
+    'void run() {',
+    '  combine(1, 2);',
+    '}',
+    '',
+  ].join('\n');
+  const headerText = 'int combine(int a, int b);\nint combine(int a);\n';
+  const { document, remotes, host: fake } = openWorkspace(
+    sourceText,
+    [{ text: headerText, fileName: '/ws/combine.h', languageId: 'cpp' }],
+    { fileName: '/ws/combine.cpp', needle: 'int combine' },
+  );
+  await runCommand();
+  const ready = await waitForPosted(
+    fake,
+    'remote',
+    (message) => message.payload && message.payload.status === 'ready',
+  );
+  assert.equal(ready.payload.files.length, 1);
+  const readyRows = ready.payload.files[0].sync;
+  assert.deepEqual(
+    readyRows.map((row) => [row.line, row.status]),
+    [
+      [1, 'unchanged'],
+      [2, 'skipped'],
+    ],
+  );
+
+  const edited = renameAndReorderEdited();
+  await fake.messageHandler({ type: 'preview', edited });
+  const validation = lastValidation();
+  assert.deepEqual(validation.payload.errors, []);
+  const remoteFile = validation.payload.remoteFiles.find(
+    (file) => file.file === '/ws/combine.h',
+  );
+  assert.ok(remoteFile);
+  assert.deepEqual(
+    remoteFile.sync.map((row) => [row.line, row.kind, row.status]),
+    [
+      [1, 'declaration', 'changed'],
+      [2, 'declaration', 'skipped'],
+    ],
+  );
+  assert.equal(remoteFile.sync[0].before, 'int combine(int a, int b)');
+  assert.equal(remoteFile.sync[0].after, 'int add(int b, int a)');
+  assert.ok(remoteFile.sync[1].detail.length > 0);
+  assert.equal(validation.payload.remoteStats.syncedDeclarations, 1);
+
+  await fake.messageHandler({ type: 'apply', edited });
+  assert.match(document.text, /int add\(int b, int a\) \{/);
+  assert.ok(document.text.includes('add(2, 1)'));
+  assert.equal(remotes[0].text, 'int add(int b, int a);\nint combine(int a);\n');
+  assert.equal(fake.applyEditCalls, 1);
+  assert.deepEqual(
+    [...new Set(fake.lastWorkspaceEdit.entries.map((entry) => entry.uri.fsPath))].sort(),
+    ['/ws/combine.cpp', '/ws/combine.h'],
+  );
+  assert.equal(fake.disposed, true);
+});
+
+test('C++ paired file with only a different signature stays untouched', async () => {
+  const sourceText = [
+    '#include "combine.h"',
+    '',
+    'int combine(int a, int b) {',
+    '  return a + b;',
+    '}',
+    '',
+  ].join('\n');
+  const headerText = 'int combine(int a);\n';
+  const { document, remotes, host: fake } = openWorkspace(
+    sourceText,
+    [{ text: headerText, fileName: '/ws/combine.h', languageId: 'cpp' }],
+    { fileName: '/ws/combine.cpp', needle: 'int combine' },
+  );
+  await runCommand();
+  await waitForPosted(
+    fake,
+    'remote',
+    (message) => message.payload && message.payload.status === 'ready',
+  );
+
+  const edited = renameAndReorderEdited();
+  await fake.messageHandler({ type: 'preview', edited });
+  const validation = lastValidation();
+  const remoteFile = validation.payload.remoteFiles.find(
+    (file) => file.file === '/ws/combine.h',
+  );
+  assert.ok(remoteFile);
+  assert.equal(remoteFile.sync.length, 1);
+  assert.equal(remoteFile.sync[0].status, 'skipped');
+  assert.equal(remoteFile.sync[0].before, 'int combine(int a)');
+  assert.equal(remoteFile.sync[0].after, 'int combine(int a)');
+  assert.equal(validation.payload.remoteStats.syncedDeclarations, 0);
+  assert.equal(validation.payload.remoteStats.filesWithEdits, 0);
+
+  await fake.messageHandler({ type: 'apply', edited });
+  assert.match(document.text, /int add\(int b, int a\) \{/);
+  assert.equal(remotes[0].text, headerText, 'the divergent header is left untouched');
+  assert.deepEqual(
+    [...new Set(fake.lastWorkspaceEdit.entries.map((entry) => entry.uri.fsPath))],
+    ['/ws/combine.cpp'],
+  );
+  assert.equal(fake.disposed, true);
+});
+
+const TS_ACTIVE =
+  'export function combine(a: number, b: number): number {\n  return a + b;\n}\n';
+
+test('TS importers sync the import specifier and call sites in one atomic edit', async () => {
+  const useText = [
+    "import { combine } from './math';",
+    '',
+    'export function run(): number {',
+    '  return combine(1, 2);',
+    '}',
+    '',
+  ].join('\n');
+  const { document, remotes, host: fake } = openWorkspace(
+    TS_ACTIVE,
+    [{ text: useText, fileName: '/ws/use.ts', languageId: 'typescript' }],
+    { fileName: '/ws/math.ts', languageId: 'typescript', needle: 'function combine' },
+  );
+  await runCommand();
+  const ready = await waitForPosted(
+    fake,
+    'remote',
+    (message) => message.payload && message.payload.status === 'ready',
+  );
+  assert.equal(ready.payload.files.length, 1);
+  const readyFile = ready.payload.files[0];
+  assert.equal(readyFile.file, '/ws/use.ts');
+  assert.equal(readyFile.sync.length, 1);
+  assert.equal(readyFile.sync[0].kind, 'binding');
+  assert.equal(readyFile.sync[0].bindingKind, 'import');
+  assert.equal(readyFile.sync[0].status, 'unchanged');
+  assert.equal(readyFile.sync[0].before, "import { combine } from './math'");
+  assert.equal(readyFile.sync[0].after, "import { combine } from './math'");
+
+  const edited = {
+    name: 'add',
+    returnType: 'number',
+    params: [
+      { id: 1, name: 'b', type: 'number' },
+      { id: 0, name: 'a', type: 'number' },
+    ],
+  };
+  await fake.messageHandler({ type: 'preview', edited });
+  const validation = lastValidation();
+  assert.deepEqual(validation.payload.errors, []);
+  const remoteFile = validation.payload.remoteFiles.find((file) => file.file === '/ws/use.ts');
+  assert.ok(remoteFile);
+  assert.equal(remoteFile.sync[0].status, 'changed');
+  assert.equal(remoteFile.sync[0].before, "import { combine } from './math'");
+  assert.equal(remoteFile.sync[0].after, "import { add } from './math'");
+  assert.equal(remoteFile.rows[0].before, 'combine(1, 2)');
+  assert.equal(remoteFile.rows[0].after, 'add(2, 1)');
+  assert.equal(validation.payload.remoteStats.syncedBindings, 1);
+  assert.equal(validation.payload.remoteStats.reorderedCalls, 1);
+  assert.equal(validation.payload.remoteStats.changed, true);
+
+  await fake.messageHandler({ type: 'apply', edited });
+  assert.match(document.text, /export function add\(b: number, a: number\): number/);
+  assert.equal(
+    remotes[0].text,
+    [
+      "import { add } from './math';",
+      '',
+      'export function run(): number {',
+      '  return add(2, 1);',
+      '}',
+      '',
+    ].join('\n'),
+  );
+  assert.equal(fake.applyEditCalls, 1);
+  assert.deepEqual(
+    [...new Set(fake.lastWorkspaceEdit.entries.map((entry) => entry.uri.fsPath))].sort(),
+    ['/ws/math.ts', '/ws/use.ts'],
+  );
+  assert.ok(
+    (fake.statusBarMessages || []).some(
+      (message) => /跨文件 1 处 import\/export/.test(message) && /跨文件 1 个文件/.test(message),
+    ),
+    'the apply summary reports the synced import binding',
+  );
+  assert.equal(fake.disposed, true);
+});
+
+test('TS barrel reexports propagate the rename through the module chain', async () => {
+  const barrelText = "export { combine } from './math';\n";
+  const consumerText = [
+    "import { combine } from './index';",
+    '',
+    'export function run(): number {',
+    '  return combine(1, 2);',
+    '}',
+    '',
+  ].join('\n');
+  const { document, remotes, host: fake } = openWorkspace(
+    TS_ACTIVE,
+    [
+      { text: barrelText, fileName: '/ws/index.ts', languageId: 'typescript' },
+      { text: consumerText, fileName: '/ws/use.ts', languageId: 'typescript' },
+    ],
+    { fileName: '/ws/math.ts', languageId: 'typescript', needle: 'function combine' },
+  );
+  await runCommand();
+  await waitForPosted(
+    fake,
+    'remote',
+    (message) => message.payload && message.payload.status === 'ready',
+  );
+
+  const edited = {
+    name: 'add',
+    returnType: 'number',
+    params: [
+      { id: 0, name: 'a', type: 'number' },
+      { id: 1, name: 'b', type: 'number' },
+    ],
+  };
+  await fake.messageHandler({ type: 'preview', edited });
+  const validation = lastValidation();
+  assert.deepEqual(validation.payload.errors, []);
+  const barrel = validation.payload.remoteFiles.find((file) => file.file === '/ws/index.ts');
+  const consumer = validation.payload.remoteFiles.find((file) => file.file === '/ws/use.ts');
+  assert.ok(barrel);
+  assert.ok(consumer);
+  assert.equal(barrel.sync[0].bindingKind, 'reexport');
+  assert.equal(barrel.sync[0].status, 'changed');
+  assert.equal(barrel.sync[0].before, "export { combine } from './math'");
+  assert.equal(barrel.sync[0].after, "export { add } from './math'");
+  assert.equal(consumer.sync[0].status, 'changed');
+  assert.equal(consumer.sync[0].after, "import { add } from './index'");
+  assert.equal(consumer.rows[0].after, 'add(1, 2)');
+  assert.equal(validation.payload.remoteStats.syncedBindings, 2);
+  assert.equal(validation.payload.remoteStats.filesWithEdits, 2);
+
+  await fake.messageHandler({ type: 'apply', edited });
+  assert.match(document.text, /export function add\(a: number, b: number\): number/);
+  assert.equal(remotes[0].text, "export { add } from './math';\n");
+  assert.equal(
+    remotes[1].text,
+    [
+      "import { add } from './index';",
+      '',
+      'export function run(): number {',
+      '  return add(1, 2);',
+      '}',
+      '',
+    ].join('\n'),
+  );
+  assert.equal(fake.applyEditCalls, 1);
+  assert.equal(
+    new Set(fake.lastWorkspaceEdit.entries.map((entry) => entry.uri.fsPath)).size,
+    3,
+  );
+  assert.equal(fake.disposed, true);
+});
+
+test('TS importer with a local value reference falls back to an explicit alias', async () => {
+  const useText = [
+    "import { combine } from './math';",
+    '',
+    'export const alias = combine;',
+    '',
+    'export function run(): number {',
+    '  return alias(1);',
+    '}',
+    '',
+  ].join('\n');
+  const { document, remotes, host: fake } = openWorkspace(
+    TS_ACTIVE,
+    [{ text: useText, fileName: '/ws/use.ts', languageId: 'typescript' }],
+    { fileName: '/ws/math.ts', languageId: 'typescript', needle: 'function combine' },
+  );
+  await runCommand();
+  await waitForPosted(
+    fake,
+    'remote',
+    (message) => message.payload && message.payload.status === 'ready',
+  );
+
+  const edited = {
+    name: 'add',
+    returnType: 'number',
+    params: [
+      { id: 0, name: 'a', type: 'number' },
+      { id: 1, name: 'b', type: 'number' },
+    ],
+  };
+  await fake.messageHandler({ type: 'preview', edited });
+  const validation = lastValidation();
+  assert.deepEqual(validation.payload.errors, []);
+  const remoteFile = validation.payload.remoteFiles.find((file) => file.file === '/ws/use.ts');
+  assert.ok(remoteFile);
+  assert.equal(remoteFile.rows.length, 0);
+  assert.equal(remoteFile.sync.length, 1);
+  assert.equal(remoteFile.sync[0].kind, 'binding');
+  assert.equal(remoteFile.sync[0].status, 'changed');
+  assert.equal(remoteFile.sync[0].before, "import { combine } from './math'");
+  assert.equal(remoteFile.sync[0].after, "import { add as combine } from './math'");
+  assert.equal(validation.payload.remoteStats.syncedBindings, 1);
+  assert.equal(validation.payload.remoteStats.changed, true);
+
+  await fake.messageHandler({ type: 'apply', edited });
+  assert.match(document.text, /export function add\(a: number, b: number\): number/);
+  assert.equal(
+    remotes[0].text,
+    [
+      "import { add as combine } from './math';",
+      '',
+      'export const alias = combine;',
+      '',
+      'export function run(): number {',
+      '  return alias(1);',
+      '}',
+      '',
+    ].join('\n'),
+  );
+  assert.equal(fake.applyEditCalls, 1);
+  assert.equal(fake.disposed, true);
+});
+
+test('TS default importer keeps its local call name when the default export is renamed', async () => {
+  const activeText = 'export default function combine(a: number): number {\n  return a;\n}\n';
+  const useText = [
+    "import combine from './math';",
+    '',
+    'export function run(): number {',
+    '  return combine(1);',
+    '}',
+    '',
+  ].join('\n');
+  const { document, remotes, host: fake } = openWorkspace(
+    activeText,
+    [{ text: useText, fileName: '/ws/use.ts', languageId: 'typescript' }],
+    { fileName: '/ws/math.ts', languageId: 'typescript', needle: 'function combine' },
+  );
+  await runCommand();
+  const ready = await waitForPosted(
+    fake,
+    'remote',
+    (message) => message.payload && message.payload.status === 'ready',
+  );
+  assert.equal(ready.payload.files.length, 1);
+  assert.equal(ready.payload.files[0].sync.length, 1);
+  assert.equal(ready.payload.files[0].sync[0].status, 'unchanged');
+
+  const edited = {
+    name: 'add',
+    returnType: 'number',
+    params: [{ id: 0, name: 'a', type: 'number' }],
+  };
+  await fake.messageHandler({ type: 'preview', edited });
+  const validation = lastValidation();
+  assert.deepEqual(validation.payload.errors, []);
+  const remoteFile = validation.payload.remoteFiles.find((file) => file.file === '/ws/use.ts');
+  assert.ok(remoteFile);
+  assert.equal(remoteFile.sync[0].status, 'unchanged');
+  assert.equal(remoteFile.sync[0].after, "import combine from './math'");
+  assert.equal(remoteFile.rows[0].status, 'unchanged');
+  assert.equal(remoteFile.rows[0].after, 'combine(1)');
+  assert.equal(validation.payload.remoteStats.changed, false);
+  assert.equal(validation.payload.remoteStats.filesWithEdits, 0);
+
+  await fake.messageHandler({ type: 'apply', edited });
+  assert.match(document.text, /export default function add\(a: number\): number/);
+  assert.equal(remotes[0].text, useText, 'the default importer keeps its local binding');
+  assert.deepEqual(
+    [...new Set(fake.lastWorkspaceEdit.entries.map((entry) => entry.uri.fsPath))],
+    ['/ws/math.ts'],
+  );
+  assert.equal(fake.disposed, true);
 });
 
 /* ------------------------------------------------------------------ */

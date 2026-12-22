@@ -136,9 +136,36 @@ var VALIDATION = {
     {
       uid: 'file:///ws/use.cpp',
       file: '/ws/use.cpp',
+      sync: [
+        {
+          kind: 'binding',
+          bindingKind: 'import',
+          line: 1,
+          status: 'changed',
+          before: "import { combine } from './math'",
+          after: "import { add } from './math'",
+          detail: '',
+        },
+        {
+          kind: 'declaration',
+          line: 2,
+          status: 'changed',
+          before: 'combine(int a, int b)',
+          after: 'combine(int b, int a)',
+          detail: '',
+        },
+        {
+          kind: 'declaration',
+          line: 3,
+          status: 'skipped',
+          before: 'combine(int a)',
+          after: 'combine(int a)',
+          detail: 'signature differs from the active declaration',
+        },
+      ],
       rows: [
-        { id: 0, line: 2, selected: true, selectable: true, status: 'reordered', before: 'combine(5, 6)', after: 'combine(6, 5)' },
-        { id: 1, line: 3, selected: true, selectable: true, status: 'reordered', before: 'combine(7, 8)', after: 'combine(8, 7)' },
+        { id: 0, line: 5, selected: true, selectable: true, status: 'reordered', before: 'combine(5, 6)', after: 'combine(6, 5)' },
+        { id: 1, line: 6, selected: true, selectable: true, status: 'reordered', before: 'combine(7, 8)', after: 'combine(8, 7)' },
       ],
     },
     {
@@ -157,6 +184,8 @@ var VALIDATION = {
     renamedCalls: 0,
     skippedCalls: 1,
     excludedCalls: 0,
+    syncedDeclarations: 1,
+    syncedBindings: 1,
     changed: true,
   },
 };
@@ -197,12 +226,21 @@ window.addEventListener('load', async function () {
 
     check('reordered remote rows show before → after', text('remote-body').includes('combine(6, 5)') && text('remote-body').includes('combine(8, 7)'), text('remote-body'));
     check('a skipped remote row keeps its note', text('remote-body').includes('function pointer callback'), text('remote-body'));
+    check('sync rows render for declarations and import/export bindings', document.querySelectorAll('#remote-body .row-sync').length === 3, document.querySelectorAll('#remote-body .row-sync').length);
+    check('sync rows show kind pills', !!document.querySelector('#remote-body .row-kind.is-binding') && !!document.querySelector('#remote-body .row-kind.is-declaration'));
+    check('a changed binding row shows before → after', text('remote-body').includes("import { combine } from './math'") && text('remote-body').includes("import { add } from './math'"), text('remote-body'));
+    check('a changed declaration row shows before → after', text('remote-body').includes('combine(int a, int b)') && text('remote-body').includes('combine(int b, int a)'), text('remote-body'));
+    check('a skipped sync row keeps its detail', text('remote-body').includes('signature differs from the active declaration'), text('remote-body'));
+    check('sync rows expose no checkboxes', document.querySelector('#remote-body .row-sync .row-check') === null, 'sync rows must stay non-selectable');
+    check('file headers combine linked items and calls', text('remote-body').includes('3 linked item(s) · 2 call(s)'), text('remote-body'));
+    check('the remote count includes linked items', text('remote-count') === '2 file(s) · 3 call(s) · 3 linked', text('remote-count'));
     check('selectable rows get checkboxes plus one select-all per file', document.querySelectorAll('#remote-body .row-check').length === 3, document.querySelectorAll('#remote-body .row-check').length);
     var fileCheck = document.querySelector('#remote-body .remote-file-check');
     check('the select-all box starts checked', !!fileCheck && fileCheck.checked === true);
     check('the select-all box names its file', !!fileCheck && fileCheck.getAttribute('aria-label').includes('/ws/use.cpp'), fileCheck && fileCheck.getAttribute('aria-label'));
-    check('row checkboxes carry line context', !!document.querySelector('#remote-body .row-check[data-remote-id="0"]') && document.querySelector('#remote-body .row-check[data-remote-id="0"]').title.includes('line 2'), document.querySelector('#remote-body .row-check[data-remote-id="0"]') && document.querySelector('#remote-body .row-check[data-remote-id="0"]').title);
-    check('the summary mentions the other file', text('summary').includes('calls in 1 other file'), text('summary'));
+    check('row checkboxes carry line context', !!document.querySelector('#remote-body .row-check[data-remote-id="0"]') && document.querySelector('#remote-body .row-check[data-remote-id="0"]').title.includes('line 5'), document.querySelector('#remote-body .row-check[data-remote-id="0"]') && document.querySelector('#remote-body .row-check[data-remote-id="0"]').title);
+    check('the summary mentions the other file', text('summary').includes('edits in 1 other file'), text('summary'));
+    check('the summary mentions synced declarations and bindings', text('summary').includes('1 cross-file declaration(s)') && text('summary').includes('1 cross-file import/export binding(s)'), text('summary'));
     check('apply becomes available with our validation', document.getElementById('apply').disabled === false);
 
     fileCheck.click();

@@ -5,7 +5,17 @@
  */
 
 import * as vscode from 'vscode';
-import { buildCallSitePlan } from '../core/plan.js';
+import {
+  adaptedEditedForDeclaration,
+  buildCallSitePlan,
+  buildPlan,
+  declarationsHaveSameSignature,
+  previewSignature,
+} from '../core/plan.js';
+import { planModuleBindings } from '../core/modules.js';
+import { langInfo } from '../core/lang.js';
+import { applyEdits, assertDisjoint, lineAt, lineStarts } from '../core/text.js';
+import { t as m } from '../i18n.js';
 import { resolveRemoteCallSiteConfidence } from './confidence.js';
 import { canScanWorkspace, scanWorkspaceCallSites } from './workspace-calls.js';
 
@@ -27,19 +37,27 @@ export function createRemoteController({ panel, document, instance, session, ide
     renamedCalls: 0,
     skippedCalls: 0,
     excludedCalls: 0,
+    syncedDeclarations: 0,
+    syncedBindings: 0,
     failedFiles: 0,
     changed: false,
   });
 
+  /** @param {string} value */
+  const squish = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+
   /**
-   * Compute the per-file remote previews and the exact call-site-only edits for
-   * the current `edited` payload. Pure: no document/property changes happen
-   * here, so preview, diff and apply all share the same result.
+   * Compute the per-file remote previews and the exact edits for the current
+   * `edited` payload. Pure: no document/property changes happen here, so
+   * preview, diff and apply all share the same result.
    */
   const computeRemoteView = (edited, excludedMap) => {
     const remote = instance.remote;
     const model = session.analysis.model;
+    const info = session.analysis.info;
     const stats = emptyRemoteStats();
+    /** @type {{message:string}[]} */
+    const errors = [];
     if (
       !remote ||
       !remote.enabled ||
@@ -48,46 +66,284 @@ export function createRemoteController({ panel, document, instance, session, ide
       remote.modelName !== model.name ||
       remote.paramCount !== model.params.length
     ) {
-      return { files: [], stats, plans: [] };
+      return { files: [], stats, plans: [], errors };
+    }
+
+    const activeUid = document.uri.toString();
+    let bindingPlan = null;
+    if (info.family === 'ts' && remote.activeModule && typeof planModuleBindings === 'function') {
+      const filesMap = new Map();
+      const activeText = typeof session.analysis.text === 'string' ? session.analysis.text : '';
+      filesMap.set(activeUid, {
+        uid: activeUid,
+        text: activeText,
+        mask: session.analysis.mask,
+        module: remote.activeModule,
+        sites: session.analysis.sites || [],
+        info,
+      });
+      if (remote.moduleMeta && typeof remote.moduleMeta.values === 'function') {
+        for (const meta of remote.moduleMeta.values()) {
+          if (!meta || !meta.module) continue;
+          if (!filesMap.has(meta.uid)) {
+            filesMap.set(meta.uid, {
+              uid: meta.uid,
+              path: meta.path,
+              module: meta.module,
+            });
+          }
+        }
+      }
+      for (const file of remote.files) {
+        const previous = filesMap.get(file.uid) || {};
+        filesMap.set(file.uid, {
+          ...previous,
+          uid: file.uid,
+          text: file.text,
+          mask: file.mask,
+          module: file.module || previous.module || null,
+          sites: file.sites || [],
+          info,
+        });
+      }
+      try {
+        bindingPlan = planModuleBindings({
+          activeUid,
+          oldName: model.name,
+          newName: edited.name,
+          activeModule: remote.activeModule,
+          files: filesMap,
+        });
+      } catch {
+        bindingPlan = null;
+      }
     }
 
     const groups = [];
     const plans = [];
+
+    const pushPlanErrors = (fileName, list, fallback) => {
+      let count = 0;
+      for (const error of Array.isArray(list) ? list : []) {
+        if (!error || !error.message) continue;
+        errors.push({ message: `${fileName}: ${error.message}` });
+        count++;
+      }
+      if (count === 0) {
+        errors.push({
+          message: `${fileName}: ${fallback || m('core.pairing.planFailed')}`,
+        });
+      }
+    };
+
     for (const file of remote.files) {
       const excludedIds =
         excludedMap && excludedMap.get(file.uid)
           ? Array.from(excludedMap.get(file.uid))
           : [];
-      let plan;
-      try {
-        plan = buildCallSitePlan({
-          text: file.text,
-          mask: file.mask,
-          info: session.analysis.info,
-          model,
-          edited,
-          sites: file.sites,
-          options: {
-            applyRecursivelyToCalls: instance.settings.applyRecursivelyToCalls,
-            excludedCallSites: excludedIds,
-          },
-        });
-      } catch {
+      const sites = Array.isArray(file.sites) ? file.sites : [];
+      const bindingResult =
+        bindingPlan && bindingPlan.byFile ? bindingPlan.byFile.get(file.uid) || null : null;
+
+      if (bindingResult && bindingResult.conflict) {
         stats.failedFiles++;
-        continue;
-      }
-      if (!plan.ok) {
-        stats.failedFiles++;
+        errors.push({ message: `${file.file}: ${m('core.pairing.conflict')}` });
         continue;
       }
 
-      groups.push({ uid: file.uid, file: file.file, rows: plan.previews });
-      stats.sites += plan.stats.totalCalls;
-      stats.reorderedCalls += plan.stats.reorderedCalls;
-      stats.renamedCalls += plan.stats.renamedCalls;
-      stats.skippedCalls += plan.stats.skippedCalls;
-      stats.excludedCalls += plan.stats.excludedCalls;
-      if (plan.edits.length > 0) {
+      const syncRows = [];
+      /** @type {any[]} */
+      let callRows = [];
+      /** @type {any[]} */
+      let fileEdits = [];
+      let renderedText = file.text;
+      let callPlan = null;
+      let declPlan = null;
+
+      /* ----- C/C++ paired declaration sync ------------------------- */
+      const declarations = Array.isArray(file.declarations) ? file.declarations : [];
+      const sameDeclarations =
+        file.paired === true
+          ? declarations.filter(
+              (decl) => decl && decl.name === model.name && declarationsHaveSameSignature(model, decl),
+            )
+          : [];
+      const differentDeclarations =
+        file.paired === true
+          ? declarations.filter(
+              (decl) => decl && decl.name === model.name && !declarationsHaveSameSignature(model, decl),
+            )
+          : [];
+
+      if (sameDeclarations.length > 0) {
+        const fileInfo = langInfo(file.languageId);
+        const planInfo = fileInfo && fileInfo.family === info.family ? fileInfo : info;
+        const primary = sameDeclarations[0];
+        const adapted = adaptedEditedForDeclaration(model, primary, edited);
+        try {
+          declPlan = buildPlan({
+            text: file.text,
+            mask: file.mask,
+            info: planInfo,
+            model: primary,
+            edited: adapted,
+            sites,
+            declarations,
+            langId: planInfo.id,
+            options: {
+              applyRecursivelyToCalls: instance.settings.applyRecursivelyToCalls,
+              excludedCallSites: excludedIds,
+              renameOccurrences: false,
+            },
+          });
+        } catch {
+          declPlan = null;
+        }
+        if (!declPlan || !declPlan.ok) {
+          stats.failedFiles++;
+          pushPlanErrors(file.file, declPlan ? declPlan.errors : [], m('core.pairing.planFailed'));
+          const starts = lineStarts(file.text);
+          for (const decl of sameDeclarations) {
+            const declEdited = identityEditFor(decl);
+            const before = squish(previewSignature(decl, declEdited));
+            syncRows.push({
+              kind: 'declaration',
+              line: lineAt(starts, decl.nameStart) + 1,
+              status: 'skipped',
+              before,
+              after: before,
+              detail: m('core.pairing.planFailed'),
+            });
+          }
+          syncRows.sort((a, b) => a.line - b.line);
+          if (syncRows.length > 0) {
+            groups.push({ uid: file.uid, file: file.file, rows: [], sync: syncRows });
+          }
+          continue;
+        }
+        const starts = lineStarts(file.text);
+        for (const decl of sameDeclarations) {
+          const declEdited = adaptedEditedForDeclaration(model, decl, edited);
+          const before = squish(previewSignature(decl, identityEditFor(decl)));
+          const after = squish(previewSignature(decl, declEdited));
+          syncRows.push({
+            kind: 'declaration',
+            line: lineAt(starts, decl.nameStart) + 1,
+            status: before === after ? 'unchanged' : 'changed',
+            before,
+            after,
+            detail: '',
+          });
+        }
+        for (const decl of differentDeclarations) {
+          const before = squish(previewSignature(decl, identityEditFor(decl)));
+          syncRows.push({
+            kind: 'declaration',
+            line: lineAt(starts, decl.nameStart) + 1,
+            status: 'skipped',
+            before,
+            after: before,
+            detail: m('core.pairing.signatureMismatch'),
+          });
+        }
+        syncRows.sort((a, b) => a.line - b.line);
+        callRows = declPlan.previews;
+        fileEdits = declPlan.edits;
+        renderedText = declPlan.renderedText;
+        stats.sites += declPlan.stats.totalCalls;
+        stats.reorderedCalls += declPlan.stats.reorderedCalls;
+        stats.renamedCalls += declPlan.stats.renamedCalls;
+        stats.skippedCalls += declPlan.stats.skippedCalls;
+        stats.excludedCalls += declPlan.stats.excludedCalls;
+      } else if (file.paired === true && differentDeclarations.length > 0) {
+        // A paired declaration with a different signature is an overload or a
+        // divergent definition: leave the file completely untouched.
+        const starts = lineStarts(file.text);
+        for (const decl of differentDeclarations) {
+          const before = squish(previewSignature(decl, identityEditFor(decl)));
+          syncRows.push({
+            kind: 'declaration',
+            line: lineAt(starts, decl.nameStart) + 1,
+            status: 'skipped',
+            before,
+            after: before,
+            detail: m('core.pairing.signatureMismatch'),
+          });
+        }
+        syncRows.sort((a, b) => a.line - b.line);
+      }
+
+      /* ----- TS/JS import/export bindings + call sites -------------- */
+      if (!declPlan && syncRows.length === 0) {
+        if (bindingResult) {
+          for (const row of bindingResult.rows || []) syncRows.push(row);
+          stats.syncedBindings += bindingResult.changed || 0;
+        }
+        if (sites.length > 0) {
+          const callEdited =
+            bindingResult && bindingResult.localName
+              ? { ...edited, name: bindingResult.localName }
+              : edited;
+          try {
+            callPlan = buildCallSitePlan({
+              text: file.text,
+              mask: file.mask,
+              info,
+              model,
+              edited: callEdited,
+              sites,
+              options: {
+                applyRecursivelyToCalls: instance.settings.applyRecursivelyToCalls,
+                excludedCallSites: excludedIds,
+              },
+            });
+          } catch {
+            callPlan = null;
+          }
+          if (!callPlan || !callPlan.ok) {
+            stats.failedFiles++;
+            pushPlanErrors(file.file, callPlan ? callPlan.errors : [], m('core.pairing.planFailed'));
+            continue;
+          }
+          callRows = callPlan.previews;
+          stats.sites += callPlan.stats.totalCalls;
+          stats.reorderedCalls += callPlan.stats.reorderedCalls;
+          stats.renamedCalls += callPlan.stats.renamedCalls;
+          stats.skippedCalls += callPlan.stats.skippedCalls;
+          stats.excludedCalls += callPlan.stats.excludedCalls;
+        }
+        const bindingEdits = bindingResult ? bindingResult.edits || [] : [];
+        const merged = [...(callPlan ? callPlan.edits : []), ...bindingEdits];
+        if (merged.length > 0) {
+          try {
+            assertDisjoint(merged);
+            fileEdits = merged;
+            renderedText = applyEdits(file.text, merged);
+          } catch {
+            stats.failedFiles++;
+            errors.push({ message: `${file.file}: ${m('core.pairing.overlap')}` });
+            continue;
+          }
+        } else if (callPlan) {
+          fileEdits = [];
+          renderedText = file.text;
+        }
+      }
+
+      if (sameDeclarations.length > 0) {
+        stats.syncedDeclarations += syncRows.filter(
+          (row) => row.kind === 'declaration' && row.status === 'changed',
+        ).length;
+      }
+
+      if (callRows.length === 0 && syncRows.length === 0 && fileEdits.length === 0) {
+        continue;
+      }
+      const group = { uid: file.uid, file: file.file, rows: callRows };
+      if (syncRows.length > 0) group.sync = syncRows;
+      groups.push(group);
+
+      if (fileEdits.length > 0) {
         stats.filesWithEdits++;
         stats.changed = true;
         plans.push({
@@ -98,13 +354,13 @@ export function createRemoteController({ panel, document, instance, session, ide
           version: file.version,
           stat: file.stat,
           text: file.text,
-          edits: plan.edits,
-          renderedText: plan.renderedText,
+          edits: fileEdits,
+          renderedText,
         });
       }
     }
     stats.files = groups.length;
-    return { files: groups, stats, plans };
+    return { files: groups, stats, plans, errors };
   };
 
   /** Drop malformed/stale `{file, id}` exclusions coming from the webview. */
@@ -176,6 +432,8 @@ export function createRemoteController({ panel, document, instance, session, ide
     const token = ++remote.scanToken;
     remote.status = 'scanning';
     remote.files = [];
+    remote.moduleMeta = new Map();
+    remote.activeModule = null;
     remote.confidenceToken++;
     postRemoteState();
 
@@ -200,6 +458,8 @@ export function createRemoteController({ panel, document, instance, session, ide
         remote.status = 'error';
         remote.error = result.error;
         remote.files = [];
+        remote.moduleMeta = new Map();
+        remote.activeModule = null;
       } else {
         remote.status = 'ready';
         remote.files = result.files;
@@ -207,6 +467,8 @@ export function createRemoteController({ panel, document, instance, session, ide
         remote.candidateFiles = result.candidateFiles;
         remote.totalSites = result.totalSites;
         remote.truncated = result.truncated;
+        remote.moduleMeta = result.moduleMeta || new Map();
+        remote.activeModule = result.activeModule || null;
         remote.modelName = session.analysis.model.name;
         remote.paramCount = session.analysis.model.params.length;
       }
@@ -276,6 +538,8 @@ export function createRemoteController({ panel, document, instance, session, ide
     remote.scanToken++;
     remote.confidenceToken++;
     remote.files = [];
+    remote.moduleMeta = new Map();
+    remote.activeModule = null;
     remote.status = instance.settings.crossFileCallSites !== false ? 'unsupported' : 'off';
     postRemoteState();
   };

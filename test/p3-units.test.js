@@ -411,6 +411,124 @@ test('workspace scanner reports errors and cancels before or during the pool', a
   assert.equal(host.openDocumentCalls.length, 2);
 });
 
+test('workspace scanner pairs C/C++ headers and implementations through #include', async () => {
+  const { scanWorkspaceCallSites } = units.workspaceCalls;
+
+  const sourceText = [
+    '#include "defs.h"',
+    '',
+    'int combine(int a, int b) {',
+    '  return a + b;',
+    '}',
+    '',
+    'void runMain() {',
+    '  combine(1, 2);',
+    '}',
+    '',
+  ].join('\n');
+  const headerText = 'int combine(int a, int b);\n';
+  const otherText = [
+    '#include "defs.h"',
+    'void runOther() {',
+    '  combine(3, 4);',
+    '}',
+    '',
+  ].join('\n');
+  const sourceSetup = setupWorkspace(
+    [
+      { fileName: '/ws/defs.h', languageId: 'cpp', text: headerText },
+      { fileName: '/ws/other.cpp', languageId: 'cpp', text: otherText },
+    ],
+    { activeFile: '/ws/main.cpp', activeLang: 'cpp', activeText: sourceText },
+  );
+  const fromSource = await scanWorkspaceCallSites({
+    document: sourceSetup.active,
+    analysis: sourceSetup.analysis,
+  });
+  const byFile = new Map(fromSource.files.map((file) => [file.file, file]));
+  const header = byFile.get('/ws/defs.h');
+  assert.ok(header, 'the included header is scanned as a paired declaration file');
+  assert.equal(header.paired, true);
+  assert.equal(header.declarations.length, 1);
+  assert.equal(header.declarations[0].name, 'combine');
+  assert.deepEqual(header.sites, []);
+  const other = byFile.get('/ws/other.cpp');
+  assert.ok(other);
+  assert.equal(other.paired, false, 'sharing the same header does not pair the active file');
+  assert.equal(other.sites.length, 1);
+
+  const headerSetup = setupWorkspace(
+    [{ fileName: '/ws/main.cpp', languageId: 'cpp', text: sourceText }],
+    { activeFile: '/ws/defs.h', activeLang: 'cpp', activeText: headerText },
+  );
+  const fromHeader = await scanWorkspaceCallSites({
+    document: headerSetup.active,
+    analysis: headerSetup.analysis,
+  });
+  const implementation = fromHeader.files.find((file) => file.file === '/ws/main.cpp');
+  assert.ok(implementation, 'a file that includes the active header is paired');
+  assert.equal(implementation.paired, true);
+  assert.equal(implementation.declarations.length, 1);
+  assert.equal(implementation.sites.length, 1);
+});
+
+test('workspace scanner resolves TS/JS module edges including .js to .ts and barrels', async () => {
+  const { scanWorkspaceCallSites } = units.workspaceCalls;
+  const activeText = 'export function combine(a: number, b: number): number {\n  return a + b;\n}\n';
+  const useText = [
+    "import { combine } from './a.js';",
+    'export function run(): number {',
+    '  return combine(1, 2);',
+    '}',
+    '',
+  ].join('\n');
+  const barrelText = "export * from './a';\n";
+  const consumerText = "import { combine } from './barrel';\ncombine(3, 4);\n";
+  const packageText = "import { combine } from 'some-pkg';\ncombine(5, 6);\n";
+  const setup = setupWorkspace(
+    [
+      { fileName: '/ws/src/b.ts', languageId: 'typescript', text: useText },
+      { fileName: '/ws/src/barrel.ts', languageId: 'typescript', text: barrelText },
+      { fileName: '/ws/src/use-barrel.ts', languageId: 'typescript', text: consumerText },
+      { fileName: '/ws/src/pkg.ts', languageId: 'typescript', text: packageText },
+    ],
+    { activeFile: '/ws/src/a.ts', activeLang: 'typescript', activeText },
+  );
+  const result = await scanWorkspaceCallSites({
+    document: setup.active,
+    analysis: setup.analysis,
+  });
+  const activeUid = setup.active.uri.toString();
+  const barrelUid = Uri.file('/ws/src/barrel.ts').toString();
+  assert.ok(result.activeModule, 'the active module syntax is returned');
+  assert.equal(result.activeModule.exportDecls.some((decl) => decl.name === 'combine'), true);
+  assert.ok(result.moduleMeta instanceof Map);
+
+  const direct = result.moduleMeta.get(Uri.file('/ws/src/b.ts').toString());
+  assert.ok(direct && direct.module);
+  assert.equal(direct.module.references[0].source, './a.js');
+  assert.equal(direct.module.references[0].target, activeUid);
+
+  const barrel = result.moduleMeta.get(barrelUid);
+  assert.ok(barrel && barrel.module);
+  assert.equal(barrel.module.references[0].kind, 'exportAll');
+  assert.equal(barrel.module.references[0].target, activeUid);
+
+  const consumer = result.moduleMeta.get(Uri.file('/ws/src/use-barrel.ts').toString());
+  assert.ok(consumer && consumer.module);
+  assert.equal(consumer.module.references[0].target, barrelUid);
+
+  const pkg = result.moduleMeta.get(Uri.file('/ws/src/pkg.ts').toString());
+  assert.ok(pkg && pkg.module);
+  assert.equal(pkg.module.references[0].target, null, 'non-relative package specifiers stay unresolved');
+
+  const scannedFiles = new Set(result.files.map((file) => file.file));
+  assert.equal(scannedFiles.has('/ws/src/b.ts'), true);
+  assert.equal(scannedFiles.has('/ws/src/use-barrel.ts'), true);
+  assert.equal(scannedFiles.has('/ws/src/pkg.ts'), true);
+  assert.equal(scannedFiles.has('/ws/src/barrel.ts'), false, 'a pure barrel needs no call rows');
+});
+
 /* ------------------------------------------------------------------ */
 /* confidence pool                                                     */
 /* ------------------------------------------------------------------ */

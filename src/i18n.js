@@ -36,6 +36,7 @@ const STRINGS = {
     'host.summary.paramsRemoved': '{count} parameter(s) removed',
     'host.summary.paramsAdded': '{count} parameter(s) added',
     'host.summary.paramOrder': 'parameter order',
+    'host.summary.syncedDeclarations': '{count} same-file declaration(s)',
     'host.summary.callsReordered': '{count} call site(s)',
     'host.summary.declaration': 'the function declaration',
     'host.summary.separator': ', ',
@@ -50,7 +51,9 @@ const STRINGS = {
     'host.diff.titleMulti': 'Review changes to {name}() in {files} files',
     'host.diff.failed': 'Could not open the diff preview.',
     'host.diff.noChanges': 'Nothing to preview yet.',
-    'host.summary.remoteFiles': 'cross-file calls in {count} file(s)',
+    'host.summary.remoteFiles': 'cross-file edits in {count} file(s)',
+    'host.summary.remoteDeclarations': '{count} cross-file declaration(s)',
+    'host.summary.remoteBindings': '{count} cross-file import/export binding(s)',
     'host.warn.remoteChanged':
       'A file changed after the workspace scan, so nothing was applied. The panel will rescan; review the rows and try again.',
     'host.warn.remoteScanIncomplete':
@@ -58,12 +61,14 @@ const STRINGS = {
     'host.warn.remoteScanFailed':
       'The workspace scan failed, so nothing was applied. Reopen the panel to scan other files again.',
     'host.warn.remotePlan':
-      'Call sites in {count} file(s) could not be planned and were left unchanged. Apply was cancelled.',
+      'Changes in {count} file(s) could not be planned and were left unchanged. Apply was cancelled.',
     'codeAction.editSignature': 'Edit function signature (rename / reorder parameters)…',
     'host.notice.relocateFailed':
       'The document changed and the function can no longer be located. Close and reopen the panel.',
+    'host.warn.linkedDeclarations':
+      'This file has {count} other declaration(s) with the same signature; signature changes are synchronized to them automatically.',
     'host.warn.multipleDeclarations':
-      'This file has multiple declarations with the same name (possibly overloads). Call sites are matched by name and argument count; check the preview list before applying.',
+      'This file also has {count} same-name declaration(s) with a different signature (possibly overloads). They are not synchronized; call sites are matched by name and argument count, so check the preview list before applying.',
     'host.warn.fromCallSite':
       'The cursor was on a call site; the declaration in this file was selected automatically.',
     'host.warn.noStructure':
@@ -223,17 +228,21 @@ const STRINGS = {
     'impact.remote.unsupported': 'Open a folder or workspace to find calls in other files.',
     'impact.remote.truncated': 'The scan reached its safety limit; some files were not checked.',
     'impact.remote.banner':
-      'Cross-file calls are matched by name and argument count. Review the unchecked boxes and confidence badges before applying.',
+      'Cross-file calls are matched by name and argument count; paired declarations and import/export bindings follow the rename. Review unchecked boxes and confidence badges before applying.',
     'impact.remote.selectCallAria': 'Include the call in {file} on line {line} when applying',
     'impact.remote.selectFileAria': 'Include all selectable calls in {file}',
     'impact.remote.failed': 'This file could not be planned and will be left unchanged.',
     'impact.remote.fileCount': '{count} call(s)',
+    'impact.remote.syncFileCount': '{count} linked item(s)',
+    'impact.remote.syncCount': '{count} linked',
+    'impact.remote.kind.declaration': 'declaration',
+    'impact.remote.kind.binding': 'import/export',
     'impact.remote.toggleAria': 'Toggle the calls in other files',
     'impact.remote.error': 'The workspace scan failed. Reopen the panel to try again.',
     'summary.hint': 'Click a chip to rename it or change its type',
     'summary.none': 'No changes yet',
     'summary.prefix': 'Will change: {parts}',
-    'summary.remoteFiles': 'calls in {files} other file(s)',
+    'summary.remoteFiles': 'edits in {files} other file(s)',
     'apply.errors': 'Fix the errors first',
     'apply.ready': 'Apply changes (Ctrl+Enter)',
     'apply.none': 'Nothing to apply yet',
@@ -323,6 +332,23 @@ const STRINGS = {
     'core.plan.verify.structure': 'the declaration shape changed unexpectedly',
     'core.plan.verify.comments': 'comments in the parameter list were lost or altered',
     'core.plan.verify.defaults': 'an added parameter did not keep its default value',
+    'core.plan.linkedUnsafe':
+      'The change was not applied because the matching declaration at line {line} cannot be edited safely.',
+    'core.plan.linkedVerifyFailed':
+      'The change was not applied because the synchronized declaration at line {line} failed verification ({reason}).',
+    'core.plan.linkedDefaultOrder':
+      'In the matching declaration at line {line}, parameter {name} has no default value and cannot follow a defaulted parameter.',
+    'core.plan.linkedParamConflict':
+      'The change was not applied because synchronizing the declaration at line {line} would give it two parameters named {name} (or a parameter with the function name).',
+    'core.plan.unsyncedDeclarations':
+      '{count} other same-name declaration(s) in this file have a different signature (possibly overloads) and were left unchanged; call sites are matched by name and argument count.',
+    'core.pairing.signatureMismatch':
+      'signature differs from the active declaration; not synchronized',
+    'core.pairing.planFailed': 'this paired declaration cannot be synchronized automatically',
+    'core.pairing.conflict':
+      'import/export synchronization conflicts with another edit in this file',
+    'core.pairing.overlap':
+      'import/export synchronization overlaps a call-site edit in this file',
     'core.plan.verify.typedef': 'the extracted typedef could not be located',
     'core.plan.verify.typedefStart': 'the extracted typedef was inserted at an unexpected offset',
     'core.plan.verify.typedefType': 'the extracted typedef does not reproduce the original parameter type',
@@ -382,6 +408,7 @@ const STRINGS = {
     'host.summary.paramsRemoved': '删除 {count} 个形参',
     'host.summary.paramsAdded': '新增 {count} 个形参',
     'host.summary.paramOrder': '参数顺序',
+    'host.summary.syncedDeclarations': '同文件 {count} 处声明',
     'host.summary.callsReordered': '{count} 处调用实参',
     'host.summary.declaration': '函数声明',
     'host.summary.separator': '、',
@@ -396,18 +423,21 @@ const STRINGS = {
     'host.diff.titleMulti': '查看 {name}() 在 {files} 个文件中的修改预览',
     'host.diff.failed': '无法打开 diff 预览。',
     'host.diff.noChanges': '还没有可预览的修改。',
-    'host.summary.remoteFiles': '跨文件 {count} 个文件中的调用',
+    'host.summary.remoteFiles': '跨文件 {count} 个文件',
+    'host.summary.remoteDeclarations': '跨文件 {count} 处声明',
+    'host.summary.remoteBindings': '跨文件 {count} 处 import/export',
     'host.warn.remoteChanged':
       '有文件在工作区扫描之后发生了变化，本次没有应用任何修改。面板会重新扫描，请核对后再试。',
     'host.warn.remoteScanIncomplete': '工作区扫描尚未完成，本次没有应用修改。请稍候再试。',
     'host.warn.remoteScanFailed':
       '工作区扫描失败，本次没有应用任何修改。请关闭面板后重新打开再试。',
     'host.warn.remotePlan':
-      '{count} 个文件中的调用处无法生成修改，已保持原样；本次应用已取消。',
+      '{count} 个文件中的修改无法生成，已保持原样；本次应用已取消。',
     'codeAction.editSignature': '编辑函数签名（重命名 / 重排参数）…',
     'host.notice.relocateFailed': '文档已被修改，无法再定位到这个函数。请关闭面板后重新打开。',
+    'host.warn.linkedDeclarations': '本文件有 {count} 处同签名声明，修改会自动同步到这些声明。',
     'host.warn.multipleDeclarations':
-      '这个文件里有多个同名声明（可能是重载）。调用处按“名字 + 实参个数”匹配，请在预览列表里确认后再应用。',
+      '本文件另有 {count} 处同名但签名不同的声明（可能是重载），不会被同步；调用处按“名字 + 实参个数”匹配，请检查预览列表后再应用。',
     'host.warn.fromCallSite': '光标在调用处，已自动定位到本文件里的函数声明。',
     'host.warn.noStructure': '这个函数没有函数指针参数或返回值，没有可展示的多层结构。',
     'host.info.languageChanged':
@@ -557,17 +587,21 @@ const STRINGS = {
     'impact.remote.unsupported': '打开一个文件夹或工作区后才能扫描其它文件。',
     'impact.remote.truncated': '扫描达到安全上限，部分文件未检查。',
     'impact.remote.banner':
-      '跨文件调用按函数名和实参个数匹配。应用前请核对未勾选项和置信度标记。',
+      '跨文件调用按函数名和实参个数匹配；配对的声明与 import/export 绑定会随重命名同步。应用前请核对未勾选项和置信度标记。',
     'impact.remote.selectCallAria': '应用时处理 {file} 第 {line} 行的调用',
     'impact.remote.selectFileAria': '应用时处理 {file} 中所有可勾选的调用',
     'impact.remote.failed': '此文件无法生成修改，将保持原样。',
     'impact.remote.fileCount': '{count} 处',
+    'impact.remote.syncFileCount': '{count} 处联动',
+    'impact.remote.syncCount': '{count} 处联动',
+    'impact.remote.kind.declaration': '声明',
+    'impact.remote.kind.binding': 'import/export',
     'impact.remote.toggleAria': '展开或收起其它文件中的调用',
     'impact.remote.error': '工作区扫描失败，请关闭面板后重新打开。',
     'summary.hint': '单击圆角框可以改名或改类型',
     'summary.none': '还没有任何修改',
     'summary.prefix': '将要修改：{parts}',
-    'summary.remoteFiles': '其它 {files} 个文件中的调用',
+    'summary.remoteFiles': '其它 {files} 个文件中的修改',
     'apply.errors': '请先修正错误',
     'apply.ready': '应用修改（Ctrl+Enter）',
     'apply.none': '还没有修改',
@@ -640,6 +674,19 @@ const STRINGS = {
     'core.plan.verify.structure': '声明结构意外改变',
     'core.plan.verify.comments': '参数列表中的注释丢失或发生了变化',
     'core.plan.verify.defaults': '新增形参没有保留它的默认值',
+    'core.plan.linkedUnsafe': '未应用修改：第 {line} 行的同签名声明无法安全编辑。',
+    'core.plan.linkedVerifyFailed':
+      '未应用修改：第 {line} 行的同步声明未通过校验（{reason}）。',
+    'core.plan.linkedDefaultOrder':
+      '第 {line} 行的同签名声明中，形参 {name} 没有默认值，不能排在带默认值的形参之后。',
+    'core.plan.linkedParamConflict':
+      '未应用修改：同步第 {line} 行的声明后会出现两个名为 {name} 的形参（或形参与函数同名）。',
+    'core.plan.unsyncedDeclarations':
+      '本文件另有 {count} 处同名声明签名不同（可能是重载），已保持不同步；调用处按“名字 + 实参个数”匹配。',
+    'core.pairing.signatureMismatch': '签名与当前声明不同，未同步',
+    'core.pairing.planFailed': '无法自动同步这处配对声明',
+    'core.pairing.conflict': 'import/export 同步与此文件中的其他修改冲突',
+    'core.pairing.overlap': 'import/export 同步与此文件中的调用修改重叠',
     'core.plan.verify.typedef': '无法定位提取出的 typedef',
     'core.plan.verify.typedefStart': '提取出的 typedef 插入位置不正确',
     'core.plan.verify.typedefType': '提取出的 typedef 未能完整复现原参数类型',

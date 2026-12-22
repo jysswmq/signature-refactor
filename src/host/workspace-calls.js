@@ -29,6 +29,11 @@ import { classifyCode } from '../core/lex.js';
 import { findDeclarations } from '../core/signature.js';
 import { findCallSites } from '../core/callsites.js';
 import { langInfo } from '../core/lang.js';
+import {
+  moduleMentionsSymbol,
+  parseCppIncludes,
+  parseModuleSyntax,
+} from '../core/modules.js';
 import { mapLimit } from './task-pool.js';
 
 export const MAX_SCAN_FILES = 120;
@@ -84,6 +89,127 @@ export function normalizePath(value, platform = process.platform) {
   // paths case-sensitively there would miss the active file or duplicate it.
   if (platform === 'win32' || platform === 'darwin') path = path.toLowerCase();
   return path.replace(/\/+$/, '');
+}
+
+/** @param {string} value */
+function dirOfNormalized(value) {
+  const path = String(value || '');
+  const index = path.lastIndexOf('/');
+  return index > 0 ? path.slice(0, index) : index === 0 ? '/' : '';
+}
+
+/**
+ * Resolve `spec` against `baseDir` and normalize `.`/`..` segments. Both inputs
+ * are expected to already be normalized with forward slashes.
+ * @param {string} baseDir
+ * @param {string} spec
+ */
+function resolveRelativePath(baseDir, spec) {
+  const raw = `${baseDir}/${String(spec || '').replace(/\\/g, '/')}`;
+  const driveMatch = /^[A-Za-z]:/.exec(raw);
+  const drive = driveMatch ? driveMatch[0] : '';
+  const rest = drive ? raw.slice(2) : raw;
+  const absolute = rest.startsWith('/');
+  /** @type {string[]} */
+  const parts = [];
+  for (const part of rest.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (parts.length > 0 && parts[parts.length - 1] !== '..') parts.pop();
+      else if (!absolute) parts.push('..');
+      continue;
+    }
+    parts.push(part);
+  }
+  return normalizePath(`${drive}${absolute ? '/' : ''}${parts.join('/')}`);
+}
+
+/**
+ * Resolve a `#include` specifier against a known file map. Tries the including
+ * file's directory, workspace roots, and finally a unique path suffix match.
+ *
+ * @param {string} fromPath normalized path of the including file
+ * @param {string} specifier
+ * @param {Map<string,string>} pathToUid normalized path -> uid
+ * @param {string[]} workspaceRoots normalized roots
+ * @returns {string|null}
+ */
+function resolveIncludeUid(fromPath, specifier, pathToUid, workspaceRoots) {
+  const clean = String(specifier || '').replace(/\\/g, '/').trim();
+  if (!clean) return null;
+  const fromDir = dirOfNormalized(fromPath);
+  const relative = resolveRelativePath(fromDir, clean);
+  const direct = pathToUid.get(relative);
+  if (direct) return direct;
+  for (const root of workspaceRoots) {
+    const candidate = resolveRelativePath(root, clean);
+    const hit = pathToUid.get(candidate);
+    if (hit) return hit;
+  }
+  const spec = normalizePath(clean).replace(/^\.\//, '');
+  if (!spec) return null;
+  const suffix = `/${spec}`;
+  /** @type {string[]} */
+  const matches = [];
+  for (const [path, uid] of pathToUid) {
+    if (path === spec || path.endsWith(suffix)) {
+      if (!matches.includes(uid)) matches.push(uid);
+    }
+  }
+  return matches.length === 1 ? matches[0] : null;
+}
+
+const MODULE_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.d.ts', '.js', '.jsx', '.mjs', '.cjs'];
+const JS_TO_TS_EXTENSIONS = {
+  '.js': ['.ts', '.tsx', '.d.ts', '.mts', '.cts'],
+  '.jsx': ['.tsx'],
+  '.mjs': ['.mts'],
+  '.cjs': ['.cts'],
+};
+
+/**
+ * Resolve a relative TS/JS module specifier to a known file uid. Non-relative
+ * specifiers (path aliases, packages) deliberately stay unresolved.
+ *
+ * @param {string} fromPath normalized module path
+ * @param {string} specifier
+ * @param {Map<string,string>} pathToUid
+ * @returns {string|null}
+ */
+function resolveModuleUid(fromPath, specifier, pathToUid) {
+  const spec = String(specifier || '').replace(/\\/g, '/');
+  if (!(spec === '.' || spec === '..' || spec.startsWith('./') || spec.startsWith('../'))) {
+    return null;
+  }
+  const base = resolveRelativePath(dirOfNormalized(fromPath), spec);
+  const lookup = (candidate) => pathToUid.get(normalizePath(candidate)) || null;
+  const direct = lookup(base);
+  if (direct) return direct;
+  for (const ext of MODULE_EXTENSIONS) {
+    const hit = lookup(`${base}${ext}`);
+    if (hit) return hit;
+  }
+  for (const [ext, replacements] of Object.entries(JS_TO_TS_EXTENSIONS)) {
+    if (!base.endsWith(ext)) continue;
+    const stem = base.slice(0, -ext.length);
+    for (const replacement of replacements) {
+      const hit = lookup(`${stem}${replacement}`);
+      if (hit) return hit;
+    }
+  }
+  for (const ext of MODULE_EXTENSIONS) {
+    const hit = lookup(`${base}/index${ext}`);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function workspaceRootPaths() {
+  const folders = vscode.workspace && vscode.workspace.workspaceFolders;
+  if (!Array.isArray(folders)) return [];
+  return folders
+    .map((folder) => normalizePath(folder && folder.uri ? folder.uri.fsPath || folder.uri.path : ''))
+    .filter(Boolean);
 }
 
 /** Is this document inside a workspace folder? */
@@ -196,7 +322,9 @@ function emptyResult(extra = {}) {
  *   totalSites: number,
  *   truncated: boolean,
  *   cancelled: boolean,
- *   error: string
+ *   error: string,
+ *   moduleMeta?: Map<string, any>,
+ *   activeModule?: any
  * }>}
  */
 export async function scanWorkspaceCallSites({
@@ -234,9 +362,56 @@ export async function scanWorkspaceCallSites({
   const truncatedCandidates = candidates > fileLimit;
   if (truncatedCandidates) uris = uris.slice(0, fileLimit);
 
+  const pathOfUri = (uri) => normalizePath(uri && (uri.fsPath || uri.path || uri.toString()));
+  const activeUid = document.uri.toString();
+  const activePath = pathOfUri(document.uri);
+  const workspaceRoots = workspaceRootPaths();
+
+  /** Path lookup for pairing resolution (candidate files + the active file). */
+  /** @type {Map<string,string>} */
+  const knownPathToUid = new Map();
+  for (const uri of uris) {
+    const path = pathOfUri(uri);
+    if (path) knownPathToUid.set(path, uri.toString());
+  }
+  if (activePath) knownPathToUid.set(activePath, activeUid);
+
+  const activeText =
+    typeof analysis.text === 'string'
+      ? analysis.text
+      : document && typeof document.getText === 'function'
+        ? document.getText()
+        : '';
+  let activeMask = analysis.mask || null;
+  if (!activeMask && activeText) {
+    try {
+      activeMask = classifyCode(activeText, info.family);
+    } catch {
+      activeMask = null;
+    }
+  }
+
+  const activeIncludeTargets = new Set();
+  if (info.family === 'cpp' && activeText && activeMask) {
+    for (const include of parseCppIncludes(activeText, activeMask)) {
+      const target = resolveIncludeUid(activePath, include.specifier, knownPathToUid, workspaceRoots);
+      if (target && target !== activeUid) activeIncludeTargets.add(target);
+    }
+  }
+
+  const activeModule =
+    info.family === 'ts' && activeText && activeMask ? parseModuleSyntax(activeText, activeMask) : null;
+  if (activeModule) {
+    for (const ref of activeModule.references || []) {
+      if (ref.typeOnly || !ref.source) continue;
+      ref.target = resolveModuleUid(activePath, ref.source, knownPathToUid);
+    }
+  }
+
   /**
    * Inspect one candidate file. Returns `null` when the file is not eligible,
-   * or `{ scanned: true, entry? }` so the caller can keep deterministic order.
+   * or `{ scanned: true, entry?, moduleMeta? }` so the caller can keep
+   * deterministic order.
    */
   const scanOne = async (uri) => {
     if (!uri) return null;
@@ -253,15 +428,61 @@ export async function scanWorkspaceCallSites({
     const text = remoteDocument.getText();
     if (text.length === 0 || text.length > charLimit) return null;
 
-    // Cheap prefilter: most files in a workspace never mention this function.
-    // Skipping the lexer here is the single biggest scan win.
-    if (!text.includes(model.name)) return { scanned: true };
+    const uid = uri.toString();
+    const remotePath = pathOfUri(uri);
+    let mask = null;
+    const getMask = () => {
+      if (!mask) mask = classifyCode(text, info.family);
+      return mask;
+    };
 
-    let mask;
+    // C/C++ header/implementation pairing: active includes candidate, or the
+    // candidate includes the active file.
+    let paired = false;
+    if (info.family === 'cpp') {
+      if (activeIncludeTargets.has(uid)) {
+        paired = true;
+      } else if (text.includes('#include')) {
+        try {
+          const includes = parseCppIncludes(text, getMask());
+          paired = includes.some(
+            (include) =>
+              resolveIncludeUid(remotePath, include.specifier, knownPathToUid, workspaceRoots) ===
+              activeUid,
+          );
+        } catch {
+          paired = false;
+        }
+      }
+    }
+
+    // TS/JS module graph metadata is needed even for barrel files that do not
+    // mention the symbol themselves (`export * from`).
+    let module = null;
+    if (info.family === 'ts' && /\b(?:import|export)\b/.test(text)) {
+      try {
+        module = parseModuleSyntax(text, getMask());
+        for (const ref of module.references || []) {
+          if (ref.typeOnly || !ref.source) continue;
+          ref.target = resolveModuleUid(remotePath, ref.source, knownPathToUid);
+        }
+      } catch {
+        module = null;
+      }
+    }
+    const moduleMeta = module ? { uid, path: remotePath, module } : null;
+    const mentions = module ? moduleMentionsSymbol(module, model.name) : false;
+
+    // Cheap prefilter: most files in a workspace never mention this function.
+    // Skipping declaration/call parsing here is the single biggest scan win.
+    if (!text.includes(model.name) && !mentions) {
+      return { scanned: true, moduleMeta };
+    }
+
     let declarations;
     let sites;
     try {
-      mask = classifyCode(text, info.family);
+      mask = getMask();
       declarations = findDeclarations(text, mask, info, model.name);
       // The active declaration offsets are meaningless in a remote file; if a
       // remote call happened to sit at the same offset it would be skipped as
@@ -270,22 +491,29 @@ export async function scanWorkspaceCallSites({
       const remoteModel = { ...model, nameStart: -1, nameEnd: -1 };
       sites = findCallSites(text, mask, info, remoteModel, declarations);
     } catch {
-      return { scanned: true };
+      return { scanned: true, moduleMeta };
     }
-    if (sites.length === 0) return { scanned: true };
+    const includeEntry =
+      sites.length > 0 || mentions || (paired && declarations.length > 0);
+    if (!includeEntry) return { scanned: true, moduleMeta };
 
     return {
       scanned: true,
+      moduleMeta,
       entry: {
-        uid: uri.toString(),
+        uid,
         file: fileLabel(uri),
         uri,
         document: remoteDocument,
         version: remoteDocument.version,
         stat: await readStat(uri),
+        languageId: remoteDocument.languageId,
         text,
         mask,
         sites,
+        declarations,
+        paired,
+        module,
       },
     };
   };
@@ -299,6 +527,8 @@ export async function scanWorkspaceCallSites({
   if (poolCancelled || cancelled()) return emptyResult({ cancelled: true });
 
   const files = [];
+  /** @type {Map<string, any>} */
+  const moduleMeta = new Map();
   let scannedFiles = 0;
   let totalSites = 0;
   let stoppedAtSiteLimit = false;
@@ -306,6 +536,7 @@ export async function scanWorkspaceCallSites({
   for (const result of results) {
     if (!result) continue;
     if (result.scanned) scannedFiles++;
+    if (result.moduleMeta) moduleMeta.set(result.moduleMeta.uid, result.moduleMeta);
     if (!result.entry) continue;
     files.push(result.entry);
     totalSites += result.entry.sites.length;
@@ -324,5 +555,7 @@ export async function scanWorkspaceCallSites({
     truncated: truncatedCandidates || stoppedAtSiteLimit,
     cancelled: false,
     error: '',
+    moduleMeta,
+    activeModule,
   };
 }

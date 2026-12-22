@@ -470,6 +470,7 @@ export function emptyStats() {
     paramOrderChanged: false,
     nameChanged: false,
     returnTypeChanged: false,
+    syncedDeclarations: 0,
     editCount: 0,
     changed: false,
   };

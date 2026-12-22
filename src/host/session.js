@@ -220,6 +220,7 @@ export function computePlan(analysis, edited, options = {}) {
     model: analysis.model,
     edited,
     sites: analysis.sites,
+    declarations: analysis.declarations,
     langId: analysis.langId,
     editable: analysis.editable,
     options,

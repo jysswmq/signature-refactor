@@ -16,5 +16,10 @@ export {
   canAddParameter,
 } from './plan/editable.js';
 export { mapCallArguments, buildCallSitePlan } from './plan/callsites.js';
-export { buildPlan } from './plan/planner.js';
+export {
+  buildPlan,
+  declarationsHaveSameSignature,
+  findLinkedDeclarations,
+  adaptedEditedForDeclaration,
+} from './plan/planner.js';
 export { verifyRendered, previewSignature } from './plan/verify.js';

@@ -21,14 +21,19 @@ import { h, $, L } from './dom.js';
   }
 
   function remoteRowEl(file, row) {
+    const isSync = row.kind === 'declaration' || row.kind === 'binding';
     const id = Number(row.id);
-    const selectable = row.selectable === true && Number.isInteger(id);
-    const key = remoteKey(file.uid, id);
+    const selectable = !isSync && row.selectable === true && Number.isInteger(id);
+    const key = isSync
+      ? `${file.uid}${REMOTE_SEP}sync:${row.kind}:${row.line}`
+      : remoteKey(file.uid, id);
     const excluded = selectable && state.excludedRemote.has(key);
     const status = excluded ? 'excluded' : row.status;
     const statusClass =
-      status === 'reordered'
-        ? ''
+      status === 'reordered' || status === 'changed'
+        ? isSync
+          ? ' is-changed'
+          : ''
         : status === 'skipped'
           ? ' is-skipped'
           : status === 'renamed'
@@ -55,9 +60,17 @@ import { h, $, L } from './dom.js';
     lineCell.append(h('span', { class: 'row-line-label', text: `L${row.line}` }));
 
     const bodyCell = h('div', { class: 'row-body' });
-    const badge = remoteConfidenceBadge(file.uid, id);
+    if (isSync) {
+      bodyCell.append(
+        h('span', {
+          class: `row-kind is-${row.kind}`,
+          text: L(`impact.remote.kind.${row.kind}`),
+        }),
+      );
+    }
+    const badge = isSync ? null : remoteConfidenceBadge(file.uid, id);
     if (badge) bodyCell.append(badge);
-    if (status === 'reordered' || status === 'renamed') {
+    if (status === 'reordered' || status === 'renamed' || status === 'changed') {
       bodyCell.append(
         h('span', { class: 'row-before', text: row.before }),
         h('span', { class: 'row-arrow', text: '→' }),
@@ -83,7 +96,11 @@ import { h, $, L } from './dom.js';
 
     return h(
       'div',
-      { class: `row${statusClass}`, role: 'listitem', 'data-remote-row': key },
+      {
+        class: `row${statusClass}${isSync ? ' row-sync' : ''}`,
+        role: 'listitem',
+        'data-remote-row': key,
+      },
       lineCell,
       bodyCell,
     );
@@ -91,6 +108,7 @@ import { h, $, L } from './dom.js';
 
   function remoteFileEl(file) {
     const rows = Array.isArray(file.rows) ? file.rows : [];
+    const syncRows = Array.isArray(file.sync) ? file.sync : [];
     const selectable = rows.filter(
       (row) => row.selectable === true && Number.isInteger(Number(row.id)),
     );
@@ -113,14 +131,19 @@ import { h, $, L } from './dom.js';
       head.append(check);
     }
     head.append(h('span', { class: 'remote-file-name', title: file.file, text: file.file }));
+    const callCount = L('impact.remote.fileCount', { count: rows.length });
     head.append(
       h('span', {
         class: 'remote-file-count',
-        text: L('impact.remote.fileCount', { count: rows.length }),
+        text:
+          syncRows.length > 0
+            ? `${L('impact.remote.syncFileCount', { count: syncRows.length })} · ${callCount}`
+            : callCount,
       }),
     );
 
     const wrap = h('div', { class: 'remote-file', 'data-remote-uid': file.uid }, head);
+    syncRows.forEach((row) => wrap.append(remoteRowEl(file, row)));
     rows.forEach((row) => wrap.append(remoteRowEl(file, row)));
     return wrap;
   }
@@ -177,10 +200,19 @@ import { h, $, L } from './dom.js';
         ? stats.sites
         : files.reduce((sum, file) => sum + (Array.isArray(file.rows) ? file.rows.length : 0), 0);
     const ready = status === 'ready';
+    const syncTotal = files.reduce(
+      (sum, file) => sum + (Array.isArray(file.sync) ? file.sync.length : 0),
+      0,
+    );
 
     $('remote-count').textContent =
       ready && files.length > 0
-        ? L('impact.remote.count', { files: files.length, sites })
+        ? syncTotal > 0
+          ? `${L('impact.remote.count', { files: files.length, sites })} · ${L(
+              'impact.remote.syncCount',
+              { count: syncTotal },
+            )}`
+          : L('impact.remote.count', { files: files.length, sites })
         : '';
     const banner = $('remote-banner');
     banner.hidden = !(ready && files.length > 0);
@@ -275,6 +307,7 @@ import { h, $, L } from './dom.js';
     if (stats.paramsRemoved) parts.push(L('host.summary.paramsRemoved', { count: stats.paramsRemoved }));
     if (stats.paramsAdded) parts.push(L('host.summary.paramsAdded', { count: stats.paramsAdded }));
     if (stats.paramOrderChanged) parts.push(L('host.summary.paramOrder'));
+    if (stats.syncedDeclarations) parts.push(L('host.summary.syncedDeclarations', { count: stats.syncedDeclarations }));
     if (stats.reorderedCalls) parts.push(L('host.summary.callsReordered', { count: stats.reorderedCalls }));
     return parts;
   }
@@ -299,6 +332,18 @@ import { h, $, L } from './dom.js';
       return;
     }
     const parts = summaryParts(stats);
+    if (state.remoteStats && state.remoteStats.syncedDeclarations > 0) {
+      parts.push(
+        L('host.summary.remoteDeclarations', {
+          count: state.remoteStats.syncedDeclarations,
+        }),
+      );
+    }
+    if (state.remoteStats && state.remoteStats.syncedBindings > 0) {
+      parts.push(
+        L('host.summary.remoteBindings', { count: state.remoteStats.syncedBindings }),
+      );
+    }
     if (state.remoteStats && state.remoteStats.filesWithEdits > 0) {
       parts.push(L('summary.remoteFiles', { files: state.remoteStats.filesWithEdits }));
     }

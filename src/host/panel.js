@@ -18,6 +18,7 @@ import {
   canAddParameter,
   canDeleteParameter,
   describeEditable,
+  findLinkedDeclarations,
   previewSignature,
 } from '../core/plan.js';
 import { buildHierarchy } from '../core/hierarchy.js';
@@ -145,10 +146,14 @@ function buildBootState(document, analysis, settings, locale, options = {}) {
   const line = analysis.lineOf(model.nameStart);
   const signature = previewSignature(model, identityEdit);
 
-  /** @type {{key:string}[]} */
+  /** @type {{key:string, params?:any}[]} */
   const warnings = [];
-  if (analysis.multipleDeclarations) {
-    warnings.push({ key: 'host.warn.multipleDeclarations' });
+  const { linked, unsynced } = findLinkedDeclarations(model, analysis.declarations);
+  if (linked.length > 0) {
+    warnings.push({ key: 'host.warn.linkedDeclarations', params: { count: linked.length } });
+  }
+  if (unsynced.length > 0) {
+    warnings.push({ key: 'host.warn.multipleDeclarations', params: { count: unsynced.length } });
   }
   if (analysis.fromCallSite) {
     warnings.push({ key: 'host.warn.fromCallSite' });
@@ -372,10 +377,14 @@ export async function openRefactorPanel(context, options = {}) {
 
   const postValidation = (plan, excluded = [], remoteView = null) => {
     if (active !== instance) return;
+    const errors = plan.errors.slice();
+    if (remoteView && Array.isArray(remoteView.errors)) {
+      for (const error of remoteView.errors) errors.push(error);
+    }
     void panel.webview.postMessage({
       type: 'validation',
       payload: {
-        errors: plan.errors,
+        errors,
         warnings: plan.warnings,
         previews: plan.previews.slice(0, limitOf(instance.settings.maxImpactItems)),
         stats: plan.stats,
@@ -556,8 +565,19 @@ export async function openRefactorPanel(context, options = {}) {
       if (stats.paramsRemoved) parts.push(tr('host.summary.paramsRemoved', { count: stats.paramsRemoved }));
       if (stats.paramsAdded) parts.push(tr('host.summary.paramsAdded', { count: stats.paramsAdded }));
       if (stats.paramOrderChanged) parts.push(tr('host.summary.paramOrder'));
+      if (stats.syncedDeclarations) {
+        parts.push(tr('host.summary.syncedDeclarations', { count: stats.syncedDeclarations }));
+      }
       const reorderedCalls = (stats.reorderedCalls || 0) + (remoteView.stats.reorderedCalls || 0);
       if (reorderedCalls) parts.push(tr('host.summary.callsReordered', { count: reorderedCalls }));
+      if (remoteView.stats.syncedDeclarations) {
+        parts.push(
+          tr('host.summary.remoteDeclarations', { count: remoteView.stats.syncedDeclarations }),
+        );
+      }
+      if (remoteView.stats.syncedBindings) {
+        parts.push(tr('host.summary.remoteBindings', { count: remoteView.stats.syncedBindings }));
+      }
       if (remoteView.stats.filesWithEdits > 0) {
         parts.push(tr('host.summary.remoteFiles', { count: remoteView.stats.filesWithEdits }));
       }

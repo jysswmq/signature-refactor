@@ -18,9 +18,13 @@ C/C++ 与 TypeScript/JavaScript 一等支持；Java、C#、Rust、Go 等语言�
 - **就地编辑**：单击返回类型、函数名、参数的类型/名字即可修改，`Enter` 确认、`Esc` 取消。
 - **拖动排序**：长按参数组 0.2 秒后拖动，或用 `Alt` + `←/→` 键盘移动。
 - **调用处自动重排**：`combine(1, 2)` → `subtract(2, 1)`，嵌套调用由内向外正确改写。
-- **跨文件调用处**：面板打开后在后台扫描工作区（`signatureRefactor.crossFileCallSites`，可关闭），
-  其它文件里的 `name(...)` 调用按同一套规则重排/改名；按文件分组，可整文件全选或逐条勾选，
+- **跨文件同步（项目层）**：面板打开后在后台扫描工作区（`signatureRefactor.crossFileCallSites`，可关闭），
+  按 `#include`（C/C++）或相对路径 `import`/`export`（TS/JS）配对声明与引用：头文件/实现文件里的同签名声明、
+  `import`/`export` 绑定与重导出改名，以及其它文件里的 `name(...)` 调用一起同步；按文件分组，可整文件全选或逐条勾选，
   预览、diff 与应用共用同一份勾选结果，所有文件合成**一次** `WorkspaceEdit`。
+- **同文件多声明同步**：同一文件里签名相同的同名声明（典型的函数原型 + 定义）会一起改写——
+  参数顺序、类型、返回类型、改名与增删参数同步到每一处；未显式改名时保留各声明自己的参数名，
+  布局与注释不串位。同名但签名不同的声明（如重载）保持原样并在面板中提示。
 - **只改能确定等价的地方**：实参个数对不上、可变参数位置不明确的调用会**保持原样**并在预览里说明原因。
 - **可核对、可控**：函数名上直接出现「编辑函数签名」灯泡入口；应用前可打开**整文件 diff**；每个能安全改写的调用处都能单独勾选，并用语言服务器标注“语义 / 未验证 / 不匹配”置信度（只做提示，绝不自动改变你的勾选）。
 - **函数层级结构**：返回函数指针、参数是函数指针或函数指针数组时，额外展示可折叠的层级树；当前文件顶部的 `typedef` 别名会在树中标注并递归展开。返回函数指针的复杂声明仍可改名、改参数，只有返回类型保持只读。
@@ -132,28 +136,50 @@ Function_shift
 
 以 `int combine(int a, int b)` 改成 `int subtract(int b, int a)` 为例：
 
-1. **函数声明**：返回类型、函数名、每个参数的类型和名字、参数顺序。
+1. **函数声明**：返回类型、函数名、每个参数的类型和名字、参数顺序；同一文件里签名相同的其它
+   同名声明（如原型与定义）同步改写——未显式改名时各自保留原有参数名，新参数的默认值不重复写入
+   多个声明，每个同步声明都会在渲染后重新解析校验。同名但签名不同的声明（可能是重载）保持原样并提示。
 2. **函数体与参数默认值**：所有对参数的引用按「旧名 → 新名」重命名；`obj.a`、`p->a`、`Ns::a` 不会被误改。
 3. **函数名的所有出现处**：声明、调用、`&f` 取地址、函数指针赋值等。
 4. **当前文件内每个调用处**：按新顺序重排实参；嵌套调用 `f(f(1, 2), 3)` 从内到外改写。
-5. **工作区其它文件里的 `name(...)` 调用**：只重写函数名 token 与实参顺序，不碰远程文件里的声明、
-   `&f` 取地址或其它同名文本；应用前逐个核对文件版本与 mtime，任何文件在扫描后发生变化就整体取消并重扫。
+5. **工作区其它文件里的调用处、配对声明与模块绑定**：
+   - 调用处只重写函数名 token 与实参顺序，不碰远程文件里的 `&f` 取地址或其它同名文本。
+   - C/C++：通过直接 `#include` 配对的头文件/实现文件里，签名相同的同名声明（原型/定义）按与同文件多声明
+     相同的规则同步——参数顺序、类型、返回类型、改名与增删参数都会改写，未显式改名时保留目标声明自己的参数名；
+     同名但签名不同的声明保持原样并显示为跳过行，只含不同签名声明的配对文件完全不动。
+   - TS/JS：通过相对路径 `import`/`export` 解析到的绑定同步改名——无别名且局部名可安全重命名的具名 import
+     直接改导入名与调用点；局部名还被当作值使用时回退为 `新名 as 旧局部名`；`export { ... } from`、
+     本地 `export { ... }` 与 `export *` 链路把改名继续传给下游 importer；显式别名（`as`）只改来源名并保留别名，
+     默认导入与命名空间导入保持局部名，`import type` / `export type` 不参与改写。
+   - 应用前逐个核对文件版本与 mtime，任何文件在扫描后发生变化就整体取消并重扫。
 
-所有修改（包括跨文件的调用处）合成**一次** `WorkspaceEdit`，一次撤销即可整体回退。
+所有修改（包括跨文件的调用处、配对声明与模块绑定）合成**一次** `WorkspaceEdit`，一次撤销即可整体回退。
 
-## 跨文件调用处（项目层）
+## 跨文件调用与声明同步（项目层）
 
 - 打开面板后在后台调用 `workspace.findFiles` 扫描工作区，只读取与当前文件同语言族的源文件；
   活动文件本身与 `node_modules` / `.git` / `.svn` / `dist` / `out` / `build` / `target` 等构建输出目录直接跳过。
-- 打开文件前先用 `text.includes(函数名)` 预过滤：不含函数名的文件不会进入词法与调用点解析。
+- 打开文件前先用文本预过滤：不含函数名、也不含相关 `#include` / 模块语法的文件不会进入完整解析。
   文件读取走有界并发池（默认 4、上限 8），结果仍按路径排序，保证输出确定。
 - 每个候选文件用 `workspace.openTextDocument` 读取（拿到正确的编码与换行），复用同一套
-  `classifyCode` + `findCallSites`，再交给**只改调用处**的编辑计划器，不会重建远程文件的声明。
+  `classifyCode` + `findCallSites`，再交给**只改调用处**的编辑计划器；只有配对成功的文件才会同时同步声明或模块绑定。
+- **C/C++ 头文件 ↔ 实现文件配对**：解析直接 `#include "..."` / `#include <...>`（忽略注释、字符串与宏 include），
+  按相对目录、工作区根目录与唯一路径后缀解析目标文件，两个方向都生效（活动头文件 ↔ 包含它的实现文件，
+  活动实现文件 ↔ 它包含的头文件）。配对文件里签名相同的同名声明随参数顺序、类型、返回类型、改名与增删参数同步，
+  调用处一并重排/改名；同名但签名不同的声明保持原样，在面板中以“跳过”行显示原因。
+- **TS/JS `import`/`export` 配对**：解析静态 ES 模块相对路径说明符（`./`、`../`），支持扩展名省略、
+  `index` 文件与 `.js` → `.ts/.tsx/.d.ts/.mts/.cts` 映射，沿 `import`/`export ... from`/`export *` 建立模块图。
+  活动模块导出被改名时，具名 import 的局部名若只在导入 token 与调用点出现，就直接同步导入名与调用点；
+  若局部名还被当作值使用或新名字会与已有绑定冲突，则回退为 `新名 as 旧局部名` 并保留调用名。
+  `export { name } from` 与本地 `export { name }` 同步改写并继续向下游传播，`export *` 原样透传改名；
+  显式别名（`as`）只改来源名、保留别名本身；默认导入、命名空间导入与 type-only 导入/导出不会被改写。
 - 默认上限：120 个文件、300 处调用、2 MB 文本，可用 `signatureRefactor.scanMaxFiles` /
   `scanMaxSites` / `scanMaxFileSizeKB` 调整；达到上限会停在完整文件边界并在面板里提示
   “部分文件未检查”，不会悄悄截断。应用前等待运行中扫描的最长时间由 `scanTimeoutMs` 控制。
-- 文件按相对路径分组；每个可勾选的调用处对应一个复选框，文件头有全选/半选状态。
+- 文件按相对路径分组；每个可勾选的调用处对应一个复选框，文件头有全选/半选状态；同步的声明与
+  `import`/`export` 绑定以不可勾选的“声明 / 绑定”行列出改前 → 改后（或跳过原因）。
   语言服务器的“语义 / 未验证 / 不匹配”标签同样会出现在远程行上，只做提示。
+- 跨文件计划若出现冲突、重叠或渲染后校验失败，错误会并入面板校验并阻止应用，不会只改当前文件。
 - 应用前重新打开每个受影响文件，比较扫描时的版本、全文与 mtime/size；任一不一致就整体取消，
   面板自动重新扫描，不会出现“先改一半”的中间状态。
 - 关闭 `signatureRefactor.crossFileCallSites` 后不启动扫描，行为与旧版一致（只改当前文件）。
@@ -170,7 +196,9 @@ Function_shift
   直接拒绝并保持文档不变。
 - 构造函数不能单独改名；可变参数 `...` 必须保持在最后；违反时直接报错并禁用应用。
 - 跨文件应用前逐个重开文件核对 version / 全文 / mtime / size；扫描后任何变化都会原子取消并重扫。
-- 跨文件只改 `name(...)` 调用 token；重命名不会波及远程文件里的 `&name`、函数指针赋值等其它出现处。
+- 跨文件只改能确定配对的内容：调用处只重写 `name(...)` 调用 token 与实参顺序；TS/JS 只在模块图解析到活动模块时
+  改写 `import`/`export` 绑定（局部名不安全时回退为显式别名，默认/命名空间/类型导入保持原位）；C/C++ 只同步
+  直接 `#include` 配对文件中签名相同的声明。未配对的远程文件不会碰声明、`&name`、函数指针赋值等其它出现处。
 
 ## 支持范围
 
@@ -205,13 +233,19 @@ Function_shift
 
 ## 已知限制
 
-- **跨文件声明同步尚未实现**：当前文件里的声明、函数体与调用处会一起改；其它文件里的调用处会改，
-  但其它文件里的**声明/定义**（头文件原型、源文件定义）不会同步。跨文件声明同步需要头文件/源文件
-  配对与更强的语义信息，后续再做。
+- **跨文件同步的边界**：只配对直接 `#include "..."` / `<...>` 的 C/C++ 头文件与实现文件（相对目录、工作区根目录
+  与唯一路径后缀解析；不解析宏 include、传递 include、`#if` 分支或构建系统包含路径），以及静态、相对路径的
+  TS/JS ES `import`/`export`（扩展名/`index` 回退与 `.js` → `.ts/.tsx/.d.ts/.mts/.cts` 映射；不解析 `tsconfig`
+  路径别名、裸包名、`require`、动态 `import()`、命名空间导入的值改写与默认再导出链路）。配对文件里同名但签名
+  不同的声明保持原样并提示；跨文件仍按同签名与模块图做文本级匹配，不接入 LSP。
+- 同文件新增带默认值的参数时不会在多个声明里重复写默认值：默认值写在当前编辑的声明上，其它同签名
+  声明以必填形式加入；如果这样会违反它们的默认参数顺序（例如其它声明已有默认值），会报错并拒绝应用，
+  不会猜测默认值该分配给哪一处声明。
 - 调用处按「函数名 + 实参个数」匹配；同名重载或另一个类的同名方法可能被一起改写（包括其它文件），
   应用前请核对预览与置信度。
 - 工作区扫描默认上限 120 个文件 / 300 处调用 / 2 MB（可用 `signatureRefactor.scanMaxFiles` / `scanMaxSites` / `scanMaxFileSizeKB` 调整）；超出时提示“部分文件未检查”，避免打开面板就扫全仓库。
-- 跨文件重命名只重写 `name(...)` 形式的调用 token，不改 `&name`、函数指针赋值等其它出现处。
+- 跨文件重命名在未配对文件中只重写 `name(...)` 形式的调用 token，不改 `&name`、函数指针赋值等其它出现处；
+  配对文件也只同步声明与 `import`/`export` 绑定（命名空间导入、默认导入与 type-only 导入不改）。
 - 文本级实现不会改注释和字符串里的文字，也无法区分 `Other::name(...)` 这类同名但不同类的成员函数。
 - 返回函数指针/函数指针数组、或带 `(*name(...))` 嵌套声明符的函数**不是整面板只读**：函数名、参数名、
   参数顺序可改，返回类型只读（改写它需要重写整个声明符）。嵌套的函数指针形参类型仍只能在编辑器里修改，
@@ -234,7 +268,7 @@ Function_shift
 | `signatureRefactor.longPressMs` | `200` | 长按多少毫秒后进入拖动状态（120–2000） |
 | `signatureRefactor.maxImpactItems` | `20` | 最多列出多少条调用处预览（`0` = 全部） |
 | `signatureRefactor.applyRecursivelyToCalls` | `true` | 关闭后只改函数声明本身，不动调用处 |
-| `signatureRefactor.crossFileCallSites` | `true` | 打开面板后扫描工作区，把其它文件中的调用处也纳入预览/应用；关闭后只改当前文件 |
+| `signatureRefactor.crossFileCallSites` | `true` | 打开面板后扫描工作区，把其它文件中的调用处以及配对声明、`import`/`export` 绑定也纳入预览/应用；关闭后只改当前文件 |
 | `signatureRefactor.scanMaxFiles` | `120` | 工作区扫描最多打开多少个候选文件（1–2000） |
 | `signatureRefactor.scanMaxSites` | `300` | 最多收集多少处跨文件调用（1–10000）；达到上限时停在完整文件边界 |
 | `signatureRefactor.scanMaxFileSizeKB` | `2048` | 跳过大于该大小的源文件（KB，64–65536） |
@@ -298,7 +332,7 @@ VS Code 的**全局**字体、界面语言和全局颜色主题由 VS Code 自�
 - **不收集任何数据**：没有遥测、崩溃上报、账号体系或使用统计。
 - **不发起网络请求**：扩展运行时不下载、不上传任何内容。
 - 打开面板时，若未关闭 `signatureRefactor.crossFileCallSites` 且有工作区，会在内存中读取工作区内的
-  同语言源文件来查找调用处；不写入、不上传，关闭面板即释放。只有点击「应用修改」后，才会通过
+  同语言源文件来查找调用处，并解析 `#include` 配对声明与 `import`/`export` 模块绑定；不写入、不上传，关闭面板即释放。只有点击「应用修改」后，才会通过
   VS Code 的 `WorkspaceEdit` 写入受影响的文件。关闭该设置后只读取当前编辑器。
 - 配置项由 VS Code 的 settings 机制保存在本地，扩展不额外持久化用户数据。
 - **工作区信任**：manifest 显式声明 `capabilities.untrustedWorkspaces.supported = false` 与
@@ -345,8 +379,8 @@ npm run build         # esbuild → dist/extension.js 与小窗 media/panel.js
 VS Code 自带的扩展宿主进程中，用户不需要安装 Node.js。
 
 ```bash
-npm test              # 210 个 node:test 用例：解析器、嵌套声明符、typedef 展开与提取、按字段编辑安全、注释归属与渲染后校验、删除/新增参数、信任层与置信度、跨文件调用计划、并发池/扫描上限/diff 缓存/配置清洗/VSIX 一致性、manifest 语言/能力/Node 版本/打包路径与发布元数据一致性、i18n、宿主端到端
-npm run test:ui       # 先构建小窗，再跑 260 项无头浏览器检查：59 项交互 + 15 项 typedef + 24 项删除 + 40 项跨文件 + 31 项新增参数（C++/Java）+ 42 项 320/400/640px 响应式 + 29 项复杂声明 + 20 项带注释的嵌套参数重排（需要 Edge/Chrome/Chromium 或 UI_BROWSER_PATH）
+npm test              # 237 个 node:test 用例：解析器、嵌套声明符、typedef 展开与提取、按字段编辑安全、注释归属与渲染后校验、删除/新增参数、同文件多声明同步、C/C++ #include 配对、TS/JS import/export 绑定同步、信任层与置信度、跨文件调用计划、并发池/扫描上限/diff 缓存/配置清洗/VSIX 一致性、manifest 语言/能力/Node 版本/打包路径与发布元数据一致性、i18n、宿主端到端
+npm run test:ui       # 先构建小窗，再跑 269 项无头浏览器检查：59 项交互 + 15 项 typedef + 24 项删除 + 49 项跨文件 + 31 项新增参数（C++/Java）+ 42 项 320/400/640px 响应式 + 29 项复杂声明 + 20 项带注释的嵌套参数重排（需要 Edge/Chrome/Chromium 或 UI_BROWSER_PATH）
 npm run typecheck     # tsc --noEmit + checkJs（tsconfig.json）
 npm run lint          # ESLint（eslint.config.mjs，核心/宿主含 @typescript-eslint/no-floating-promises）
 npm run build         # esbuild：dist/extension.js + media/panel.js
@@ -380,21 +414,22 @@ src/
     hierarchy.js       由类型节点构建可序列化的函数层级树（alias 元数据）
     callsites.js       调用点扫描 + 嵌套关系
     usage.js           参数使用分析（删除确认、typedef 提取）
+    modules.js         C/C++ #include 与 TS/JS import/export 解析、符号匹配与模块绑定编辑计划
     plan.js            编辑计划对外入口（barrel，保持原导出）
     plan/
       editable.js      可编辑性：可变参数、删除/新增参数能力
       render.js        编辑树渲染：列表区域、缩进、注释归属
       callsites.js     调用处实参重排计划（含嵌套调用）
-      planner.js       单文件 / 跨文件编辑计划总装
+      planner.js       单文件（含同文件多声明同步）/ 跨文件编辑计划总装
       verify.js        渲染后校验、预览与统计
   host/
     config.js          读取并清洗 signatureRefactor.* 配置（扫描上限、颜色、字体、枚举）
     session.js         文档 ↔ 计划的会话层（含重新定位函数、按内容指纹缓存 mask）
     task-pool.js       有界并发池（默认 4 / 上限 8，保序 + 协作取消）
-    workspace-calls.js 工作区扫描（函数名预过滤、语言族过滤、可配置上限、mtime 快照）
+    workspace-calls.js 工作区扫描（预过滤、语言族过滤、C/C++ #include 与 TS/JS 相对模块解析和配对、可配置上限、mtime 快照）
     confidence.js      调用点置信度（单文件 + 跨文件定义比对，有界并发，纯提示）
     diff.js            虚拟文档整文件 diff（支持多文件拼接，40 条内容缓存淘汰）
-    remote.js          跨文件扫描控制器（扫描、应用前复核、置信度、取消令牌）
+    remote.js          跨文件扫描控制器（扫描、声明/模块绑定配对计划、应用前复核、置信度、取消令牌）
     code-actions.js    「编辑函数签名」Code Action
     panel.js           webview 面板、消息处理、应用编辑（本地 + 跨文件原子提交）
   webview/
@@ -418,7 +453,8 @@ media/
 test/
   core.test.js         解析与编辑计划单测
   host.test.js         用假 vscode 模块跑完整「命令 → 面板 → 应用 / 配置热更新」链路
-  p3-units.test.js     并发池、工作区扫描上限/截断/取消、置信度并发、diff 虚拟文档与缓存、配置清洗、VSIX 与 .vscodeignore 一致性
+  p3-units.test.js     并发池、工作区扫描上限/截断/取消、C/C++ include 配对与 TS/JS 模块解析、置信度并发、diff 虚拟文档与缓存、配置清洗、VSIX 与 .vscodeignore 一致性
+  modules.test.js      #include 解析、import/export 解析、模块绑定改名/别名回退/重导出传播、跨文件声明适配
   manifest.test.js     manifest 语言集合与 LANGUAGE_IDS 一致性、capabilities 显式声明与本地化、engines.node、固定版本 vsce 打包/发布路径
   temp.js              测试用系统临时目录创建与退出清理（bundle / 打包产物）
   i18n.test.js         语言解析、字典完整性、核心层消息随语言切换
@@ -468,7 +504,7 @@ eslint.config.mjs      ESLint flat config（核心/宿主类型感知校验 + �
 
 1. 在 [Marketplace 发布者管理页](https://marketplace.visualstudio.com/manage) 创建发布者（ID 需与 `package.json` 的 `publisher` 一致）。
 2. 在该发布者的 **Trusted Publishing** 页面创建策略：Repository owner = `jysswmq`，Repository = `signature-refactor`，Workflow = `publish.yml`。
-3. 推送 tag，例如 `git tag v0.6.0 && git push origin v0.6.0`（版本号与 `package.json` 一致）。
+3. 推送 tag，例如 `git tag v0.6.1 && git push origin v0.6.1`（版本号与 `package.json` 一致）。
 4. `.github/workflows/publish.yml` 的 test job（Node 22）会运行 `npm ci` / `npm run typecheck` / `npm run lint` /
    `npm test` / `npm run build` / `npm run test:ui`；release job 用 `npm run vsix`（与本地共用固定版本的
    `@vscode/vsce`）构建并生成 `.vsix` 附加到 GitHub Release，然后用同一个本地 vsce 执行

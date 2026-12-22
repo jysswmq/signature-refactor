@@ -999,7 +999,8 @@ body.is-dragging {
   line-height: 1.5;
 }
 
-.row-confidence {
+.row-confidence,
+.row-kind {
   display: inline-block;
   margin-right: var(--sr-space-2);
   padding: 0 6px;
@@ -1012,6 +1013,14 @@ body.is-dragging {
   letter-spacing: 0.02em;
   text-transform: uppercase;
   vertical-align: 0.1em;
+}
+
+.row-kind {
+  color: var(--vscode-descriptionForeground, currentColor);
+}
+
+.row-kind.is-declaration {
+  color: var(--vscode-charts-blue, var(--vscode-textLink-foreground, currentColor));
 }
 
 .row-confidence.is-semantic {
@@ -1070,7 +1079,8 @@ body.is-dragging {
   opacity: 0.65;
 }
 
-.row.is-renamed .row-after {
+.row.is-renamed .row-after,
+.row.is-changed .row-after {
   color: var(--sr-accent, var(--vscode-textLink-foreground, currentColor));
 }
 

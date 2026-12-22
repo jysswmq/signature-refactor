@@ -68,6 +68,22 @@ function planFor(text, needle, langId, edit, options = {}) {
   return { analysis, sites, plan };
 }
 
+function planAt(text, offset, langId, edit, options = {}) {
+  const analysis = analyzeAt(text, offset, langId);
+  assert.equal(analysis.ok, true, analysis.message);
+  const sites = findCallSites(text, analysis.mask, analysis.info, analysis.model, analysis.declarations);
+  const plan = buildPlan({
+    text,
+    mask: analysis.mask,
+    info: analysis.info,
+    model: analysis.model,
+    edited: edit(analysis.model),
+    sites,
+    options,
+  });
+  return { analysis, sites, plan };
+}
+
 /** Shorthand: rename/reorder/delete helper producing the `edited` payload. */
 function edited(model, { name, returnType, names = {}, types = {}, order, removed = [], add = [] } = {}) {
   const removedIds = new Set(removed);
@@ -1208,6 +1224,277 @@ test('reordering a commented prototype follows the call site', () => {
   assert.equal(plan.stats.reorderedCalls, 1);
   const rendered = applyEdits(text, plan.edits);
   assert.match(rendered, /render_pipeline\(1, NULL, NULL\)/);
+});
+
+/* ------------------------------------------------------------------ */
+/* same-file declaration synchronization                               */
+/* ------------------------------------------------------------------ */
+
+test('prototype and definition synchronize parameter order with comments intact', () => {
+  const text = readFixture('commented-prototype.c');
+  const { plan } = planFor(text, 'void render_pipeline', 'c', (model) =>
+    edited(model, { order: [2, 0, 1] }),
+  );
+
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.equal(plan.stats.syncedDeclarations, 1);
+  const rendered = applyEdits(text, plan.edits);
+  assert.ok(rendered.includes('int flags, // flags comment'), 'prototype keeps the moved flag comment');
+  assert.ok(
+    rendered.includes('/* input stage */ int (*stage)(StageCallback, int), // stage comment'),
+    'stage keeps its leading and trailing comments',
+  );
+  assert.ok(
+    rendered.includes('PipelineHandler handler /* handler comment */'),
+    'the new last parameter keeps its comment without a trailing comma',
+  );
+  assert.ok(
+    rendered.includes(
+      [
+        'void render_pipeline(',
+        '    int flags,',
+        '    int (*stage)(StageCallback, int),',
+        '    PipelineHandler handler',
+        ') {',
+      ].join('\n'),
+    ),
+    'the definition is reordered in its own layout',
+  );
+  assert.match(rendered, /render_pipeline\(1, NULL, NULL\)/);
+});
+
+test('an explicit parameter rename propagates to linked signatures and body references only', () => {
+  const text = [
+    'int scale(int value, int factor);',
+    'int main() {',
+    '  return scale(1, 2);',
+    '}',
+    'int scale(int value, int factor) {',
+    '  // value stays in comments',
+    '  const char* tag = "value";',
+    '  return obj.value + value * factor;',
+    '}',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'int scale', 'cpp', (model) =>
+    edited(model, { name: 'multiply', names: { 0: 'amount' } }),
+  );
+
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.equal(plan.stats.syncedDeclarations, 1);
+  assert.equal(plan.stats.nameChanged, true);
+  const rendered = applyEdits(text, plan.edits);
+  assert.ok(rendered.includes('int multiply(int amount, int factor);'));
+  assert.ok(rendered.includes('int multiply(int amount, int factor) {'));
+  assert.ok(rendered.includes('// value stays in comments'), 'comments are never renamed');
+  assert.ok(rendered.includes('const char* tag = "value";'), 'strings are never renamed');
+  assert.ok(rendered.includes('return obj.value + amount * factor;'), 'only the standalone reference changes');
+  assert.ok(rendered.includes('return multiply(1, 2);'));
+});
+
+test('divergent parameter names survive while types and order synchronize', () => {
+  const text = [
+    'int compute(int a, int b);',
+    'int compute(int x, int y) {',
+    '  return x - y;',
+    '}',
+    'int one() { return compute(1, 2); }',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'int compute', 'cpp', (model) =>
+    edited(model, { order: [1, 0], types: { 1: 'long' } }),
+  );
+
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.equal(plan.stats.syncedDeclarations, 1);
+  assert.equal(plan.stats.renamedParams, 0, 'no parameter was explicitly renamed');
+  const rendered = applyEdits(text, plan.edits);
+  assert.ok(rendered.includes('int compute(long b, int a);'));
+  assert.ok(rendered.includes('int compute(long y, int x) {'));
+  assert.ok(rendered.includes('return x - y;'), 'the body keeps its own parameter names');
+  assert.ok(rendered.includes('return compute(2, 1);'));
+});
+
+test('an unnamed declaration receives the propagated parameter name in both directions', () => {
+  const text = [
+    'int compute(int);',
+    'int compute(int value) {',
+    '  return value;',
+    '}',
+    'int one() { return compute(1); }',
+    '',
+  ].join('\n');
+  const expected = [
+    'int compute(int amount);',
+    'int compute(int amount) {',
+    '  return amount;',
+    '}',
+    'int one() { return compute(1); }',
+    '',
+  ].join('\n');
+
+  const definition = planAt(text, text.lastIndexOf('compute'), 'cpp', (model) =>
+    edited(model, { names: { 0: 'amount' } }),
+  );
+  assert.equal(definition.plan.ok, true, JSON.stringify(definition.plan.errors));
+  assert.equal(definition.plan.stats.syncedDeclarations, 1);
+  assert.equal(applyEdits(text, definition.plan.edits), expected);
+
+  const prototype = planAt(text, text.indexOf('compute'), 'cpp', (model) =>
+    edited(model, { names: { 0: 'amount' } }),
+  );
+  assert.equal(prototype.plan.ok, true, JSON.stringify(prototype.plan.errors));
+  assert.equal(prototype.plan.stats.syncedDeclarations, 1);
+  assert.equal(applyEdits(text, prototype.plan.edits), expected);
+});
+
+test('a same-name declaration with a different signature stays untouched and warns', () => {
+  const text = [
+    'int compute(int x, int y) {',
+    '  return x + y;',
+    '}',
+    'int compute(int a);',
+    'int one() { return compute(1); }',
+    'int two() { return compute(1, 2); }',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'int compute', 'cpp', (model) =>
+    edited(model, { order: [1, 0] }),
+  );
+
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.equal(plan.stats.syncedDeclarations, 0);
+  assert.ok(
+    plan.warnings.some((warning) => /同名声明签名不同/.test(warning.message)),
+    'the different-signature declaration is reported as unsynchronized',
+  );
+  const rendered = applyEdits(text, plan.edits);
+  assert.ok(rendered.includes('int compute(int y, int x) {'));
+  assert.ok(rendered.includes('int compute(int a);'), 'the overload-like declaration is untouched');
+  assert.ok(rendered.includes('return compute(2, 1);'));
+});
+
+test('an added defaulted parameter is stripped from the linked declaration', () => {
+  const text = [
+    'int compute(int a);',
+    'int compute(int x) {',
+    '  return x;',
+    '}',
+    'int one() { return compute(1); }',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'int compute', 'cpp', (model) =>
+    edited(model, { add: [{ name: 'scale', type: 'int', defaultValue: '2', callArg: '2' }] }),
+  );
+
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.equal(plan.stats.paramsAdded, 1);
+  assert.equal(plan.stats.syncedDeclarations, 1);
+  const rendered = applyEdits(text, plan.edits);
+  assert.ok(rendered.includes('int compute(int a, int scale = 2);'));
+  assert.ok(rendered.includes('int compute(int x, int scale) {'), 'the default is not repeated');
+  assert.ok(rendered.includes('return compute(1, 2);'));
+});
+
+test('deleting a parameter synchronizes the linked declaration and keeps surviving comments', () => {
+  const text = [
+    'void render(',
+    '  int flags, // keep flags',
+    '  int mode // drop mode',
+    ');',
+    'void render(int f, int m) {',
+    '  (void)f;',
+    '}',
+    'int main() {',
+    '  render(1, 2);',
+    '  return 0;',
+    '}',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'void render', 'c', (model) =>
+    edited(model, { removed: [1] }),
+  );
+
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.equal(plan.stats.paramsRemoved, 1);
+  assert.equal(plan.stats.syncedDeclarations, 1);
+  const rendered = applyEdits(text, plan.edits);
+  assert.ok(rendered.includes('int flags // keep flags'));
+  assert.ok(!rendered.includes('int mode'), 'the removed parameter disappears from the prototype');
+  assert.ok(rendered.includes('void render(int f) {'), 'the linked definition drops the same parameter');
+  assert.ok(rendered.includes('render(1);'), 'the removed call argument is dropped');
+});
+
+test('linked declarations reject a reorder that violates their own default order', () => {
+  const text = [
+    'int compute(int a, int b, int c) {',
+    '  return a + b + c;',
+    '}',
+    'int compute(int x, int y = 2, int z = 3);',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'int compute', 'cpp', (model) =>
+    edited(model, { order: [1, 2, 0] }),
+  );
+
+  assert.equal(plan.ok, false);
+  assert.ok(
+    plan.errors.some((error) => /第 4 行/.test(error.message) && /形参 x/.test(error.message)),
+    JSON.stringify(plan.errors),
+  );
+  assert.deepEqual(plan.edits, []);
+});
+
+test('linked declarations reject duplicate parameter names or a parameter matching the new function name', () => {
+  const text = [
+    'int compute(int a, int b) {',
+    '  return a + b;',
+    '}',
+    'int compute(int x, int y);',
+    '',
+  ].join('\n');
+
+  const duplicate = planFor(text, 'int compute', 'cpp', (model) =>
+    edited(model, { names: { 0: 'y' } }),
+  );
+  assert.equal(duplicate.plan.ok, false);
+  assert.ok(
+    duplicate.plan.errors.some((error) => /第 4 行/.test(error.message) && /两个名为 y/.test(error.message)),
+    JSON.stringify(duplicate.plan.errors),
+  );
+  assert.deepEqual(duplicate.plan.edits, []);
+
+  const nameConflict = planFor(text, 'int compute', 'cpp', (model) =>
+    edited(model, { name: 'y' }),
+  );
+  assert.equal(nameConflict.plan.ok, false);
+  assert.ok(
+    nameConflict.plan.errors.some((error) => /第 4 行/.test(error.message) && /同名/.test(error.message)),
+    JSON.stringify(nameConflict.plan.errors),
+  );
+  assert.deepEqual(nameConflict.plan.edits, []);
+});
+
+test('TypeScript overload declarations with the same signature synchronize as well', () => {
+  const text = [
+    'function compute(a: number): number;',
+    'function compute(b: number): number {',
+    '  return b;',
+    '}',
+    'const v = compute(1);',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'function compute', 'typescript', (model) =>
+    edited(model, { name: 'calc', names: { 0: 'amount' } }),
+  );
+
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.equal(plan.stats.syncedDeclarations, 1);
+  const rendered = applyEdits(text, plan.edits);
+  assert.ok(rendered.includes('function calc(amount: number): number;'));
+  assert.ok(rendered.includes('function calc(amount: number): number {'));
+  assert.ok(rendered.includes('return amount;'));
+  assert.ok(rendered.includes('const v = calc(1);'));
 });
 
 /* ------------------------------------------------------------------ */
