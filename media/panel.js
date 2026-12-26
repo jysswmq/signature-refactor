@@ -5,6 +5,13 @@
   var boot = JSON.parse(document.getElementById("bootstrap").textContent);
   var bootUi = boot.ui || {};
   var clone = (value) => JSON.parse(JSON.stringify(value));
+  function normalizeSemanticCheck(value) {
+    return value === "off" || value === "filter" ? value : "hint";
+  }
+  var REMOTE_SEP = "\0";
+  function remoteKey(uid, id) {
+    return `${uid}${REMOTE_SEP}${Number(id)}`;
+  }
   function limitOf(value) {
     const number = Number(value);
     if (!Number.isFinite(number) || number <= 0) return Infinity;
@@ -35,8 +42,14 @@
     warnings: boot.warnings || [],
     previews: boot.previews || [],
     stats: null,
-    /** Call-site ids the user unchecked (advisory confidence is never auto-applied). */
+    /** Call-site ids the user unchecked manually. */
     excludedCallIds: /* @__PURE__ */ new Set(),
+    /** Call-site ids excluded automatically (and locked) by `filter` mode. */
+    autoExcludedCallIds: /* @__PURE__ */ new Set(),
+    /** Semantic verification mode: off | hint | filter. */
+    semanticCheck: normalizeSemanticCheck(
+      boot.semanticCheck !== void 0 ? boot.semanticCheck : bootUi.semanticCheck
+    ),
     /** Parameter ids the user deleted locally; the host confirms usages first. */
     removedParamIds: /* @__PURE__ */ new Set(),
     /** Locally added parameters. Negative ids mark them as additions. */
@@ -50,8 +63,10 @@
     remote: boot.remote || { status: "off" },
     remoteFiles: [],
     remoteStats: null,
-    /** `${uid}\u0000${id}` keys the user unchecked in other files. */
+    /** `${uid}\u0000${id}` keys the user unchecked manually in other files. */
     excludedRemote: /* @__PURE__ */ new Set(),
+    /** Remote keys excluded automatically (and locked) by `filter` mode. */
+    autoExcludedRemote: /* @__PURE__ */ new Set(),
     remoteConfidence: /* @__PURE__ */ new Map(),
     remoteOpen: true,
     remoteFocus: null,
@@ -75,7 +90,6 @@
     treeFocusKey: "root"
   };
   var ctx = {};
-  var REMOTE_SEP = "\0";
 
   // src/webview/client/dom.js
   function h(tag, props, ...children) {
@@ -978,7 +992,11 @@
       );
     }
   }
+  function isSelectableCallRow(row) {
+    return Boolean(row && row.selectable === true && Number.isInteger(Number(row.id)));
+  }
   function confidenceBadge(id) {
+    if (state.semanticCheck === "off") return null;
     const level = state.callConfidence.get(Number(id));
     if (level !== "semantic" && level !== "unverified" && level !== "mismatch") return null;
     return h("span", {
@@ -986,6 +1004,58 @@
       text: L(`impact.confidence.${level}`),
       title: L(`impact.confidence.${level}.title`)
     });
+  }
+  function sameSet(left, right) {
+    if (left.size !== right.size) return false;
+    for (const value of left) if (!right.has(value)) return false;
+    return true;
+  }
+  function refreshAutoExclusions() {
+    const nextLocal = /* @__PURE__ */ new Set();
+    const nextRemote = /* @__PURE__ */ new Set();
+    if (state.semanticCheck === "filter") {
+      for (const [id, level] of state.callConfidence) {
+        const numeric = Number(id);
+        if (level === "mismatch" && Number.isInteger(numeric)) nextLocal.add(numeric);
+      }
+      for (const [key, level] of state.remoteConfidence) {
+        if (level === "mismatch") nextRemote.add(key);
+      }
+    }
+    const changed = !sameSet(state.autoExcludedCallIds, nextLocal) || !sameSet(state.autoExcludedRemote, nextRemote);
+    state.autoExcludedCallIds = nextLocal;
+    state.autoExcludedRemote = nextRemote;
+    return changed;
+  }
+  function semanticUnverifiedNotice() {
+    if (state.semanticCheck !== "filter") return false;
+    if (state.remote && state.remote.status === "scanning") return false;
+    const localSelectable = (state.previews || []).some((row) => isSelectableCallRow(row));
+    for (const row of state.previews || []) {
+      if (!isSelectableCallRow(row)) continue;
+      if (!state.callConfidence.has(Number(row.id))) return false;
+    }
+    let remoteSelectable = false;
+    for (const file of state.remoteFiles || []) {
+      for (const row of Array.isArray(file.rows) ? file.rows : []) {
+        if (row.kind === "declaration" || row.kind === "binding") continue;
+        if (!isSelectableCallRow(row)) continue;
+        remoteSelectable = true;
+        if (!state.remoteConfidence.has(remoteKey(file.uid, row.id))) return false;
+      }
+    }
+    if (!localSelectable && !remoteSelectable) return false;
+    const totalCalls = state.stats && typeof state.stats.totalCalls === "number" ? state.stats.totalCalls : 0;
+    if (totalCalls > 0 && state.callConfidence.size === 0) return false;
+    if (totalCalls > 0 && state.callConfidence.size < totalCalls) return false;
+    const levels = [];
+    for (const level of state.callConfidence.values()) levels.push(level);
+    for (const level of state.remoteConfidence.values()) levels.push(level);
+    if (levels.length === 0) return false;
+    return levels.every((level) => level === "unverified");
+  }
+  function hasLocalSelectableRow(rows) {
+    return rows.some((row) => isSelectableCallRow(row));
   }
   function renderImpact() {
     const body = $("impact-body");
@@ -1004,49 +1074,59 @@
       body.append(h("div", { class: "empty", text: L("impact.empty") }));
       return;
     }
+    if (hasLocalSelectableRow(rows) && semanticUnverifiedNotice()) {
+      body.append(
+        h("div", {
+          class: "impact-note",
+          "data-sr-note": "semantic-unverified",
+          role: "note",
+          text: L("impact.confidence.noServer")
+        })
+      );
+    }
     const limit = limitOf(state.maxImpactItems);
     for (const row of rows.slice(0, limit)) {
-      const statusClass = row.status === "reordered" ? "" : row.status === "skipped" ? " is-skipped" : row.status === "renamed" ? " is-renamed" : row.status === "excluded" ? " is-excluded" : " is-unchanged";
+      const selectable = isSelectableCallRow(row);
+      const id = selectable ? Number(row.id) : -1;
+      const autoExcluded = selectable && state.semanticCheck === "filter" && state.autoExcludedCallIds.has(id);
+      const manuallyExcluded = selectable && state.excludedCallIds.has(id);
+      const effectiveStatus = autoExcluded || manuallyExcluded ? "excluded" : row.status;
+      const statusClass = effectiveStatus === "reordered" ? "" : effectiveStatus === "skipped" ? " is-skipped" : effectiveStatus === "renamed" ? " is-renamed" : effectiveStatus === "excluded" ? " is-excluded" : " is-unchanged";
       const bodyCell = h("div", { class: "row-body" });
       const badge = confidenceBadge(row.id);
       if (badge) bodyCell.append(badge);
-      if (row.status === "reordered" || row.status === "renamed") {
+      if (effectiveStatus === "reordered" || effectiveStatus === "renamed") {
         bodyCell.append(
           h("span", { class: "row-before", text: row.before }),
           h("span", { class: "row-arrow", text: "\u2192" }),
           h("span", { class: "row-after", text: row.after })
         );
-        if (row.status === "renamed" && row.detail) {
+        if (effectiveStatus === "renamed" && row.detail) {
           bodyCell.append(h("span", { class: "row-note", text: row.detail }));
         }
-      } else if (row.status === "skipped" || row.status === "excluded") {
+      } else if (effectiveStatus === "skipped" || effectiveStatus === "excluded") {
+        const detail = autoExcluded ? L("impact.confidence.autoExcluded") : row.detail || L(
+          effectiveStatus === "excluded" ? "impact.excludedFallback" : "impact.skippedFallback"
+        );
         bodyCell.append(
           h("span", { class: "row-before", text: row.before }),
-          h("span", {
-            class: "row-note",
-            text: `\u26A0 ${row.detail || L(row.status === "excluded" ? "impact.excludedFallback" : "impact.skippedFallback")}`
-          })
+          h("span", { class: "row-note", text: `\u26A0 ${detail}` })
         );
       } else {
         bodyCell.append(h("span", { class: "row-before", text: row.before }));
       }
       const lineCell = h("div", { class: "row-line" });
-      const rowSelectable = row.selectable === true && Number.isInteger(Number(row.id));
-      if (rowSelectable) {
+      if (selectable) {
+        const aria = autoExcluded ? L("impact.confidence.autoExcludedAria", { call: row.before, line: row.line }) : L("impact.selectCallAria", { call: row.before, line: row.line });
         const checkbox = h("input", {
           type: "checkbox",
           class: "row-check",
           "data-call-id": String(row.id),
-          "aria-label": L("impact.selectCallAria", {
-            call: row.before,
-            line: row.line
-          }),
-          title: L("impact.selectCallAria", {
-            call: row.before,
-            line: row.line
-          })
+          "aria-label": aria,
+          title: aria
         });
-        checkbox.checked = row.selected !== false;
+        checkbox.checked = !autoExcluded && !manuallyExcluded;
+        if (autoExcluded) checkbox.disabled = true;
         checkbox.addEventListener("change", () => toggleCallSite(row, checkbox));
         lineCell.append(checkbox);
       }
@@ -1069,8 +1149,13 @@
     }
   }
   function toggleCallSite(row, checkbox) {
-    if (!row.selectable) return;
+    if (!row || row.selectable !== true) return;
     const id = Number(row.id);
+    if (!Number.isInteger(id)) return;
+    if (state.semanticCheck === "filter" && state.autoExcludedCallIds.has(id)) {
+      checkbox.checked = false;
+      return;
+    }
     if (checkbox.checked) state.excludedCallIds.delete(id);
     else state.excludedCallIds.add(id);
     row.selected = checkbox.checked;
@@ -1078,13 +1163,18 @@
     if (rowEl) rowEl.classList.toggle("is-excluded", !checkbox.checked);
     ctx.schedulePreview(0);
   }
-  Object.assign(ctx, { renderMessages, confidenceBadge, renderImpact, toggleCallSite });
+  Object.assign(ctx, {
+    renderMessages,
+    confidenceBadge,
+    renderImpact,
+    toggleCallSite,
+    refreshAutoExclusions,
+    semanticUnverifiedNotice
+  });
 
   // src/webview/client/remote.js
-  function remoteKey(uid, id) {
-    return `${uid}${REMOTE_SEP}${Number(id)}`;
-  }
   function remoteConfidenceBadge(uid, id) {
+    if (state.semanticCheck === "off") return null;
     const level = state.remoteConfidence.get(remoteKey(uid, id));
     if (level !== "semantic" && level !== "unverified" && level !== "mismatch") return null;
     return h("span", {
@@ -1098,12 +1188,14 @@
     const id = Number(row.id);
     const selectable = !isSync && row.selectable === true && Number.isInteger(id);
     const key = isSync ? `${file.uid}${REMOTE_SEP}sync:${row.kind}:${row.line}` : remoteKey(file.uid, id);
-    const excluded = selectable && state.excludedRemote.has(key);
+    const autoExcluded = selectable && state.semanticCheck === "filter" && state.autoExcludedRemote.has(key);
+    const manuallyExcluded = selectable && state.excludedRemote.has(key);
+    const excluded = manuallyExcluded || autoExcluded;
     const status = excluded ? "excluded" : row.status;
     const statusClass = status === "reordered" || status === "changed" ? isSync ? " is-changed" : "" : status === "skipped" ? " is-skipped" : status === "renamed" ? " is-renamed" : status === "excluded" ? " is-excluded" : " is-unchanged";
     const lineCell = h("div", { class: "row-line" });
     if (selectable) {
-      const callAria = L("impact.remote.selectCallAria", { file: file.file, line: row.line });
+      const callAria = autoExcluded ? L("impact.confidence.autoExcludedAria", { call: row.before, line: row.line }) : L("impact.remote.selectCallAria", { file: file.file, line: row.line });
       const checkbox = h("input", {
         type: "checkbox",
         class: "row-check",
@@ -1113,6 +1205,7 @@
         title: callAria
       });
       checkbox.checked = !excluded;
+      if (autoExcluded) checkbox.disabled = true;
       checkbox.addEventListener("change", () => toggleRemoteRow(file, row, checkbox.checked));
       lineCell.append(checkbox);
     }
@@ -1138,11 +1231,12 @@
         bodyCell.append(h("span", { class: "row-note", text: row.detail }));
       }
     } else if (status === "skipped" || status === "excluded") {
+      const detail = autoExcluded ? L("impact.confidence.autoExcluded") : row.detail || L(status === "excluded" ? "impact.excludedFallback" : "impact.skippedFallback");
       bodyCell.append(
         h("span", { class: "row-before", text: row.before }),
         h("span", {
           class: "row-note",
-          text: `\u26A0 ${row.detail || L(status === "excluded" ? "impact.excludedFallback" : "impact.skippedFallback")}`
+          text: `\u26A0 ${detail}`
         })
       );
     } else {
@@ -1159,12 +1253,18 @@
       bodyCell
     );
   }
+  function isRemoteRowSelectable(file, row) {
+    if (row.kind === "declaration" || row.kind === "binding") return false;
+    if (row.selectable !== true) return false;
+    const id = Number(row.id);
+    if (!Number.isInteger(id)) return false;
+    const key = remoteKey(file.uid, id);
+    return !(state.semanticCheck === "filter" && state.autoExcludedRemote.has(key));
+  }
   function remoteFileEl(file) {
     const rows = Array.isArray(file.rows) ? file.rows : [];
     const syncRows = Array.isArray(file.sync) ? file.sync : [];
-    const selectable = rows.filter(
-      (row) => row.selectable === true && Number.isInteger(Number(row.id))
-    );
+    const selectable = rows.filter((row) => isRemoteRowSelectable(file, row));
     const head = h("div", { class: "remote-file-head" });
     if (selectable.length > 0) {
       const chosen = selectable.filter(
@@ -1267,6 +1367,21 @@
       body.append(h("div", { class: "empty", text: L("impact.remote.empty") }));
       return;
     }
+    const hasSelectable = files.some(
+      (file) => (Array.isArray(file.rows) ? file.rows : []).some(
+        (row) => row.selectable === true && Number.isInteger(Number(row.id))
+      )
+    );
+    if (hasSelectable && ctx.semanticUnverifiedNotice()) {
+      body.append(
+        h("div", {
+          class: "impact-note",
+          "data-sr-note": "semantic-unverified",
+          role: "note",
+          text: L("impact.confidence.noServer")
+        })
+      );
+    }
     if (remote.truncated === true) {
       body.append(h("div", { class: "impact-note", text: L("impact.remote.truncated") }));
     }
@@ -1276,7 +1391,13 @@
   function toggleRemoteRow(file, row, checked) {
     if (row.selectable !== true) return;
     const id = Number(row.id);
+    if (!Number.isInteger(id)) return;
     const key = remoteKey(file.uid, id);
+    if (state.semanticCheck === "filter" && state.autoExcludedRemote.has(key)) {
+      state.remoteFocus = { kind: "row", uid: file.uid, id };
+      renderRemote();
+      return;
+    }
     if (checked) state.excludedRemote.delete(key);
     else state.excludedRemote.add(key);
     row.selected = checked;
@@ -1287,7 +1408,7 @@
   function toggleRemoteFile(file, checked) {
     const rows = Array.isArray(file.rows) ? file.rows : [];
     for (const row of rows) {
-      if (row.selectable !== true || !Number.isInteger(Number(row.id))) continue;
+      if (!isRemoteRowSelectable(file, row)) continue;
       const key = remoteKey(file.uid, Number(row.id));
       if (checked) state.excludedRemote.delete(key);
       else state.excludedRemote.add(key);
@@ -1304,8 +1425,12 @@
         if (row.selectable !== true || !Number.isInteger(Number(row.id))) continue;
         const key = remoteKey(file.uid, row.id);
         known.add(key);
-        if (row.selected === false) state.excludedRemote.add(key);
-        else state.excludedRemote.delete(key);
+        const auto = state.autoExcludedRemote.has(key);
+        if (row.selected === false) {
+          if (!auto) state.excludedRemote.add(key);
+        } else if (!auto) {
+          state.excludedRemote.delete(key);
+        }
       }
     }
     for (const key of Array.from(state.excludedRemote)) {
@@ -1361,7 +1486,7 @@
     }
     summary.textContent = parts.length ? L("summary.prefix", { parts: parts.join(" \xB7 ") }) : L("summary.none");
   }
-  Object.assign(ctx, { remoteKey, remoteConfidenceBadge, remoteRowEl, remoteFileEl, restoreRemoteFocus, renderRemote, toggleRemoteRow, toggleRemoteFile, maintainRemoteExclusions, summaryParts, remoteChanged, renderSummary });
+  Object.assign(ctx, { remoteConfidenceBadge, remoteRowEl, remoteFileEl, restoreRemoteFocus, renderRemote, toggleRemoteRow, toggleRemoteFile, maintainRemoteExclusions, summaryParts, remoteChanged, renderSummary });
 
   // src/webview/client/shell.js
   function renderStatus() {
@@ -1442,11 +1567,17 @@
     };
   }
   function currentExcluded() {
-    return Array.from(state.excludedCallIds).map((value) => Number(value)).filter((value) => Number.isInteger(value)).sort((a, b) => a - b);
+    const ids = /* @__PURE__ */ new Set();
+    for (const value of state.excludedCallIds) ids.add(Number(value));
+    for (const value of state.autoExcludedCallIds) ids.add(Number(value));
+    return Array.from(ids).filter((value) => Number.isInteger(value)).sort((a, b) => a - b);
   }
   function currentExcludedRemote() {
     const out = [];
-    for (const key of state.excludedRemote) {
+    const keys = /* @__PURE__ */ new Set();
+    for (const key of state.excludedRemote) keys.add(key);
+    for (const key of state.autoExcludedRemote) keys.add(key);
+    for (const key of keys) {
       const sep = key.lastIndexOf(REMOTE_SEP);
       if (sep < 0) continue;
       const file = key.slice(0, sep);
@@ -1500,9 +1631,9 @@
     onTreeKeydown: onTreeKeydown2,
     renderMessages: renderMessages2,
     renderImpact: renderImpact2,
-    remoteKey: remoteKey2,
     renderRemote: renderRemote2,
     maintainRemoteExclusions: maintainRemoteExclusions2,
+    refreshAutoExclusions: refreshAutoExclusions2,
     renderSummary: renderSummary2,
     renderButtons: renderButtons2,
     setBusy: setBusy2,
@@ -1557,22 +1688,49 @@
       if (status === "scanning") {
         state.excludedRemote.clear();
         state.remoteConfidence.clear();
+        state.autoExcludedRemote.clear();
+      } else if (status !== "ready") {
+        state.remoteConfidence.clear();
+        state.autoExcludedRemote.clear();
       }
+      renderImpact2();
       renderRemote2();
       renderSummary2();
       renderButtons2();
     } else if (message.type === "remoteConfidence") {
-      const items = message.payload && Array.isArray(message.payload.items) ? message.payload.items : [];
-      state.remoteConfidence = new Map(
-        items.filter((item) => item && typeof item.file === "string").map((item) => [remoteKey2(item.file, item.id), item.level])
-      );
-      renderRemote2();
+      const payload = message.payload || {};
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      if (state.semanticCheck === "off") {
+        state.remoteConfidence.clear();
+        state.autoExcludedRemote.clear();
+        renderImpact2();
+        renderRemote2();
+      } else {
+        state.remoteConfidence = new Map(
+          items.filter((item) => item && typeof item.file === "string").map((item) => [remoteKey(item.file, item.id), item.level])
+        );
+        const autoChanged = refreshAutoExclusions2();
+        renderImpact2();
+        renderRemote2();
+        if (autoChanged) schedulePreview2(0);
+      }
     } else if (message.type === "confidence") {
-      const items = message.payload && Array.isArray(message.payload.items) ? message.payload.items : [];
-      state.callConfidence = new Map(
-        items.map((item) => [Number(item && item.id), item && item.level]).filter((entry) => Number.isInteger(entry[0]))
-      );
-      renderImpact2();
+      const payload = message.payload || {};
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      if (state.semanticCheck === "off") {
+        state.callConfidence.clear();
+        state.autoExcludedCallIds.clear();
+        renderImpact2();
+        renderRemote2();
+      } else {
+        state.callConfidence = new Map(
+          items.map((item) => [Number(item && item.id), item && item.level]).filter((entry) => Number.isInteger(entry[0]))
+        );
+        const autoChanged = refreshAutoExclusions2();
+        renderImpact2();
+        renderRemote2();
+        if (autoChanged) schedulePreview2(0);
+      }
     } else if (message.type === "busy") {
       setBusy2(message.value === true);
     } else if (message.type === "settings") {
@@ -1583,6 +1741,15 @@
       if (typeof payload.maxImpactItems === "number") state.maxImpactItems = payload.maxImpactItems;
       if (typeof payload.showHierarchy === "boolean") state.structureEnabled = payload.showHierarchy;
       if (payload.expandHierarchy === true) state.structureOpen = true;
+      if (payload.semanticCheck !== void 0) {
+        const nextMode = normalizeSemanticCheck(payload.semanticCheck);
+        state.semanticCheck = nextMode;
+        if (nextMode === "off") {
+          state.callConfidence.clear();
+          state.remoteConfidence.clear();
+        }
+        refreshAutoExclusions2();
+      }
       applyUiSettings(payload);
       applyStaticStrings();
       render2();

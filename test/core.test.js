@@ -10,7 +10,7 @@ import {
   splitParamListChunks,
   splitTopLevel,
 } from '../src/core/text.js';
-import { analyzeAt, findDeclarations } from '../src/core/signature.js';
+import { analyzeAt, findDeclarations, listDeclarations } from '../src/core/signature.js';
 import { findCallSites } from '../src/core/callsites.js';
 import {
   buildCallSitePlan,
@@ -23,7 +23,8 @@ import {
 } from '../src/core/plan.js';
 import { buildHierarchy } from '../src/core/hierarchy.js';
 import { findParameterUsages } from '../src/core/usage.js';
-import { langInfo } from '../src/core/lang.js';
+import { langInfo, supportsParameterDefaults } from '../src/core/lang.js';
+import { analyzeText } from '../src/host/session.js';
 
 /* ------------------------------------------------------------------ */
 /* helpers                                                             */
@@ -766,7 +767,7 @@ test('verifyRendered checks the requested signature with a freshly parsed contex
 
   // TypeScript keeps the legacy parser behaviour and skips this check.
   const tsText = 'function greet(name: string): string {\n  return name;\n}\n';
-  const ts = mustAnalyze(tsText, 'greet', 'ts');
+  const ts = mustAnalyze(tsText, 'greet', 'typescript');
   assert.deepEqual(
     verifyRendered({
       originalText: tsText,
@@ -775,7 +776,7 @@ test('verifyRendered checks the requested signature with a freshly parsed contex
       model: ts.model,
       edited: edited(ts.model),
       info: ts.info,
-      langId: 'ts',
+      langId: 'typescript',
     }),
     { ok: true, skipped: true },
   );
@@ -1157,6 +1158,12 @@ test('does not treat call statements as declarations', () => {
   assert.equal(analysis.fromCallSite, true);
   assert.equal(analysis.model.name, 'helper');
   assert.equal(analysis.model.params.length, 2);
+
+  // Member calls are calls, not declarations of `method`.
+  const member = analyzeAt(text, offsetOf(text, 'method(3)'), 'cpp');
+  assert.equal(member.ok, false);
+  assert.equal(member.code, 'not-a-function');
+  assert.equal(findDeclarations(text, analysis.mask || classifyCode(text, 'cpp'), langInfo('cpp'), 'method').length, 0);
 });
 
 test('banner comments are not parsed as types or as extra declarations', () => {
@@ -2321,20 +2328,20 @@ test('adding a parameter is offered when the list maps back to source', () => {
     true,
   );
 
-  // Go / Rust / Kotlin spell parameters differently; appending through the
-  // C-family formatter would produce invalid code, so addition is not offered.
+  // Languages without a dedicated parser (previously mis-parsed through the
+  // C-family fallback) are rejected as unsupported-language.
   for (const [langId, source] of [
     ['go', 'func f(a int) {}\n'],
-    ['rust', 'fn f(a: i32) {}\n'],
+    ['rust', 'fn f(a: i32) -> i32 { a }\n'],
     ['kotlin', 'fun f(a: Int) {}\n'],
+    ['swift', 'func f(a: Int) -> Int { a }\n'],
+    ['php', 'function f($a) {}\n'],
+    ['python', 'def f(a):\n    return a\n'],
   ]) {
-    const analysis = mustAnalyze(source, 'f(', langId);
-    const edit = describeEditable(analysis.model, source, analysis.mask);
-    assert.equal(
-      canAddParameter(analysis.model, source, analysis.mask, edit, analysis.info),
-      false,
-      langId,
-    );
+    const analysis = analyze(source, 'f(', langId);
+    assert.equal(analysis.ok, false, langId);
+    assert.equal(analysis.code, 'unsupported-language', langId);
+    assert.ok(analysis.message.includes(langId), `${langId} message names the language`);
   }
 
   const empty = 'void f() {}\n';
@@ -2659,10 +2666,812 @@ test('usage scan counts default-value references and flags patterns', () => {
   assert.equal(a.lines[0], 1);
 
   const ts = 'function pick({ first, second }) {\n  return first;\n}\n';
-  const tsAnalysis = mustAnalyze(ts, 'function pick', 'ts');
+  const tsAnalysis = mustAnalyze(ts, 'function pick', 'typescript');
   const pattern = findParameterUsages(ts, tsAnalysis.mask, tsAnalysis.model, 0);
   assert.equal(pattern.uncertain, true);
   assert.equal(pattern.count, 1);
   assert.deepEqual(pattern.lines, [2]);
+});
+
+/* ------------------------------------------------------------------ */
+/* Java / C# / Dart base support                                       */
+/* ------------------------------------------------------------------ */
+
+test('parses and edits Java methods with modifiers, annotations, generics and throws', () => {
+  const text = [
+    'public class Service {',
+    '  @Override',
+    '  public static int add(int a, int b) throws IOException, java.io.FileNotFoundException {',
+    '    return a + b;',
+    '  }',
+    '  @SuppressWarnings("unchecked")',
+    '  private final String name(final int a, String b) { return ""; }',
+    '  public List<String> names(Map<String,Integer> map) { return null; }',
+    '  <T, U extends X> T convert(T a, U b) { return a; }',
+    '  int foo(int a);',
+    '  @Deprecated public int flag(int a) { return a; }',
+    '  @java.lang.Deprecated',
+    '  public int legacy(int a) { return a; }',
+    '  public void use() { int v = add(1, 2); }',
+    '}',
+    '',
+  ].join('\n');
+
+  const add = mustAnalyze(text, 'int add', 'java');
+  assert.equal(add.model.returnType.text, 'int');
+  assert.equal(add.model.returnTypePosition, 'before');
+  assert.equal(add.model.kind, 'definition');
+  assert.deepEqual(add.model.params.map((param) => param.name), ['a', 'b']);
+  assert.ok(text.startsWith('@Override', add.model.headStart), 'head includes the annotation line');
+  assert.equal(text.slice(add.model.returnType.start, add.model.returnType.end), 'int');
+
+  const name = mustAnalyze(text, 'String name', 'java');
+  assert.equal(name.model.returnType.text, 'String');
+  assert.deepEqual(name.model.params.map((param) => param.name), ['a', 'b']);
+  assert.equal(name.model.params[0].type.trim(), 'final int');
+
+  const names = mustAnalyze(text, 'List<String> names', 'java');
+  assert.equal(names.model.returnType.text, 'List<String>');
+  assert.equal(names.model.params[0].name, 'map');
+  assert.equal(names.model.params[0].type, 'Map<String,Integer>');
+
+  const convert = mustAnalyze(text, 'T convert', 'java');
+  assert.equal(convert.model.returnType.text, 'T');
+  assert.deepEqual(convert.model.params.map((param) => param.name), ['a', 'b']);
+  assert.ok(text.slice(convert.model.headStart, convert.model.nameStart).includes('<T, U extends X>'));
+
+  const foo = mustAnalyze(text, 'int foo', 'java');
+  assert.equal(foo.model.kind, 'declaration');
+  assert.equal(foo.model.returnType.text, 'int');
+  assert.deepEqual(foo.model.params.map((param) => param.name), ['a']);
+
+  const flag = mustAnalyze(text, 'int flag', 'java');
+  assert.equal(flag.model.returnType.text, 'int');
+  assert.ok(text.slice(flag.model.headStart, flag.model.nameStart).includes('@Deprecated'));
+  const legacy = mustAnalyze(text, 'int legacy', 'java');
+  assert.equal(legacy.model.returnType.text, 'int');
+  assert.ok(
+    text.slice(legacy.model.headStart, legacy.model.nameStart).includes('@java.lang.Deprecated'),
+  );
+
+  const editable = describeEditable(add.model, text, add.mask);
+  assert.equal(editable.name, true);
+  assert.equal(editable.returnType, true);
+  assert.equal(editable.reorder, true);
+  assert.deepEqual(editable.paramNames, [true, true]);
+
+  const { plan } = planFor(text, 'int add', 'java', (model) =>
+    edited(model, {
+      name: 'sum',
+      returnType: 'long',
+      types: { 0: 'long', 1: 'long' },
+      order: [1, 0],
+      names: { 0: 'lhs', 1: 'rhs' },
+    }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const output = applyEdits(text, plan.edits);
+  assert.ok(output.includes('@Override\n  public static long sum(long rhs, long lhs) throws IOException, java.io.FileNotFoundException {'));
+  assert.ok(output.includes('int v = sum(2, 1);'), 'call sites are renamed and reordered');
+  assert.ok(output.includes('private final String name(final int a, String b)'), 'other methods stay intact');
+});
+
+test('parses and edits C# methods with attributes, modifiers and generic return types', () => {
+  const text = [
+    'public class Service {',
+    '  [Obsolete("old")]',
+    '  public async Task<int> AddAsync(int a, int b) {',
+    '    return AddAsync(a, b);',
+    '  }',
+    '  [Obsolete]',
+    '  public int Old(int x) { return x; }',
+    '  private static string Join(string a, string b = "x") { return a + b; }',
+    '  public override void Run() {}',
+    '  public int Classic(int value, string label) { return value; }',
+    '  [Serializable] [CLSCompliant(true)]',
+    '  public T Echo<T>(T value) { return value; }',
+    '  public T Generic<T>(T value) where T : class { return value; }',
+    '  public int Expr(int value) => value;',
+    '  public void Caller() { var t = AddAsync(1, 2); var c = Classic(1, "a"); }',
+    '}',
+    '',
+  ].join('\n');
+
+  const addAsync = mustAnalyze(text, 'Task<int> AddAsync', 'csharp');
+  assert.equal(addAsync.model.returnType.text, 'Task<int>');
+  assert.deepEqual(addAsync.model.params.map((param) => param.name), ['a', 'b']);
+  const head = text.slice(addAsync.model.headStart, addAsync.model.nameStart);
+  assert.ok(head.includes('[Obsolete("old")]'));
+  assert.ok(head.includes('public async'));
+  assert.equal(text.slice(addAsync.model.returnType.start, addAsync.model.returnType.end), 'Task<int>');
+
+  const old = mustAnalyze(text, 'int Old', 'csharp');
+  assert.equal(old.model.returnType.text, 'int');
+  assert.ok(text.slice(old.model.headStart, old.model.nameStart).includes('[Obsolete]'));
+  assert.deepEqual(old.model.params.map((param) => param.name), ['x']);
+
+  const join = mustAnalyze(text, 'string Join', 'csharp');
+  assert.equal(join.model.returnType.text, 'string');
+  assert.equal(join.model.params[1].name, 'b');
+  assert.equal(join.model.params[1].defaultValue, '"x"');
+  assert.equal(supportsParameterDefaults(join.info), true);
+
+  const run = mustAnalyze(text, 'void Run', 'csharp');
+  assert.equal(run.model.returnType.text, 'void');
+  assert.equal(run.model.params.length, 0);
+
+  const echo = mustAnalyze(text, 'T Echo', 'csharp');
+  assert.equal(echo.model.returnType.text, 'T');
+  assert.equal(echo.model.params[0].name, 'value');
+  assert.ok(
+    text
+      .slice(echo.model.headStart, echo.model.nameStart)
+      .includes('[Serializable] [CLSCompliant(true)]'),
+    'multiple same-line attributes are stripped from the return type',
+  );
+  assert.equal(text.slice(echo.model.returnType.start, echo.model.returnType.end), 'T');
+
+  // Unsupported shapes fail safely instead of producing a wrong prototype.
+  const genericOffset = text.indexOf('Generic<T>');
+  const generic = analyzeAt(text, genericOffset, 'csharp');
+  assert.equal(generic.ok, false);
+  assert.equal(generic.code, 'not-a-function');
+  const exprOffset = text.indexOf('Expr(');
+  const expr = analyzeAt(text, exprOffset, 'csharp');
+  assert.equal(expr.ok, false);
+  assert.equal(expr.code, 'not-a-function');
+
+  const { plan } = planFor(text, 'Task<int> AddAsync', 'csharp', (model) =>
+    edited(model, {
+      name: 'RunAsync',
+      returnType: 'Task<long>',
+      order: [1, 0],
+      names: { 0: 'value', 1: 'count' },
+    }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const output = applyEdits(text, plan.edits);
+  assert.ok(output.includes('[Obsolete("old")]\n  public async Task<long> RunAsync(int count, int value) {'));
+  assert.ok(output.includes('return RunAsync(count, value);'), 'recursive body call follows the rename');
+  assert.ok(output.includes('var t = RunAsync(2, 1);'), 'caller arguments are reordered');
+  assert.ok(output.includes('public T Generic<T>(T value) where T : class'), 'unsupported method untouched');
+
+  // Defaulted parameters must stay last (C# shares the C-family spelling).
+  const badOrder = planFor(text, 'string Join', 'csharp', (model) =>
+    edited(model, { order: [1, 0], names: { 0: 'a', 1: 'b' } }),
+  ).plan;
+  assert.equal(badOrder.ok, false);
+  assert.match(badOrder.errors.map((error) => error.message).join('\n'), /没有默认值/);
+});
+
+test('parses and edits Dart async / async* / sync* methods', () => {
+  const text = [
+    'class Service {',
+    '  Future<int> addAsync(int a, int b) async {',
+    '    return a + b;',
+    '  }',
+    '  Stream<int> gen(int a) async* { yield a; }',
+    '  Iterable<int> gen2(int a) sync* { yield a; }',
+    '  Future<void> go() async {',
+    '    await addAsync(1, 2);',
+    '  }',
+    '}',
+    '',
+  ].join('\n');
+
+  const addAsync = mustAnalyze(text, 'Future<int> addAsync', 'dart');
+  assert.equal(addAsync.model.returnType.text, 'Future<int>');
+  assert.equal(addAsync.model.kind, 'definition');
+  assert.deepEqual(addAsync.model.params.map((param) => param.name), ['a', 'b']);
+
+  const gen = mustAnalyze(text, 'Stream<int> gen', 'dart');
+  assert.equal(gen.model.returnType.text, 'Stream<int>');
+  const gen2 = mustAnalyze(text, 'Iterable<int> gen2', 'dart');
+  assert.equal(gen2.model.returnType.text, 'Iterable<int>');
+
+  const { plan, sites } = planFor(text, 'Future<int> addAsync', 'dart', (model) =>
+    edited(model, {
+      name: 'sumAsync',
+      returnType: 'Future<long>',
+      order: [1, 0],
+      names: { 0: 'x', 1: 'y' },
+    }),
+  );
+  assert.equal(sites.length, 1, 'the awaited call is detected, the await is not a declaration');
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const output = applyEdits(text, plan.edits);
+  assert.ok(output.includes('Future<long> sumAsync(int y, int x) async {'));
+  assert.ok(output.includes('await sumAsync(2, 1);'));
+  assert.ok(output.includes('Stream<int> gen(int a) async*'));
+});
+
+test('Dart arrow bodies, parameter groups, constructors and typedefs fail closed', () => {
+  const nth = (text, needle, occurrence = 0) => {
+    let index = -1;
+    for (let i = 0; i <= occurrence; i++) {
+      index = text.indexOf(needle, index + 1);
+      assert.ok(index >= 0, `needle not found: ${needle} #${occurrence}`);
+    }
+    return index;
+  };
+  const rejected = (text, needle, occurrence = 0, label = needle) => {
+    const analysis = analyzeText(text, nth(text, needle, occurrence), 'dart');
+    assert.equal(analysis.ok, false, `${label}: expected rejection`);
+    assert.equal(analysis.code, 'not-a-function', `${label}: ${analysis.code}`);
+  };
+
+  // Arrow expression bodies (`=>`) must not become editable declarations.
+  const arrowClass =
+    'class A { int twice(int x) => x * 2; int other() { return twice(3); } }';
+  rejected(arrowClass, 'twice', 0, 'arrow method');
+  rejected(arrowClass, 'twice', 1, 'call to arrow method');
+  rejected('int twice(int x) => x * 2;', 'twice', 0, 'top-level arrow function');
+  rejected('Future<int> f() async => 1;', 'f', 0, 'async arrow function');
+  rejected('int f(int a, [int b]) => a;', 'f', 0, 'arrow with optional group');
+  rejected('int get value => 1;', 'value', 0, 'getter arrow');
+
+  // Named parameter groups `{...}`, optional positional groups `[...]`, and
+  // nested function types using them are rejected as a whole.
+  rejected(
+    'Future<int> fetch(int a, {int? b}) async { return a; }',
+    'fetch',
+    0,
+    'named parameter group',
+  );
+  rejected('int fetch(int a, [int b = 2]) { return a; }', 'fetch', 0, 'optional positional group');
+  rejected('int f({required int a}) { return a; }', 'f', 0, 'only named group');
+  rejected('void f(void cb({int? x})) {}', 'f', 0, 'nested optional group in function type');
+
+  // Constructors (named, unnamed, const, factory, external) are not functions.
+  rejected('class A { factory A.make(int x) { return A._(); } }', 'make', 0, 'factory named');
+  rejected('class A { factory A(int x) { return A._(); } }', 'A(', 0, 'factory unnamed');
+  rejected('class A { A.named(int x) { } }', 'named', 0, 'named constructor');
+  rejected('class A { const A.named(int x); }', 'named', 0, 'const named constructor');
+  rejected('class A { const A(int x); }', 'A(', 0, 'const unnamed constructor');
+  rejected('class A { external A.named(int x); }', 'named', 0, 'external named constructor');
+  rejected('class A { A(int x) { } }', 'A(', 0, 'unnamed constructor');
+  rejected('class A { A(this.x); int x = 0; }', 'A(', 0, 'field-initializing constructor');
+
+  // New-style typedefs and other Dart-only declaration heads.
+  rejected('typedef Callback = void Function(int x);', 'Function', 0, 'typedef Function head');
+  rejected('typedef Callback = void Function(int x);', 'Callback', 0, 'typedef alias name');
+  rejected('void set value(int x) {}', 'value', 0, 'setter');
+  rejected('external int foo(int x);', 'foo', 0, 'external function');
+  rejected('abstract int foo(int x);', 'foo', 0, 'abstract method');
+  rejected('@override int foo(int x) { return x; }', 'foo', 0, 'annotated method');
+
+  // The supported block-bodied async variants stay editable.
+  for (const [text, needle, expectedReturn] of [
+    ['Future<int> addAsync(int a, int b) async { return a + b; }', 'addAsync', 'Future<int>'],
+    ['Stream<int> gen(int a) async* { yield a; }', 'gen', 'Stream<int>'],
+    ['Iterable<int> gen2(int a) sync* { yield a; }', 'gen2', 'Iterable<int>'],
+    ['class A { static int foo(int x) { return x; } }', 'foo', 'int'],
+    ['T id<T>(T x) { return x; }', 'id', 'T'],
+  ]) {
+    const analysis = mustAnalyze(text, needle, 'dart');
+    assert.equal(analysis.model.returnType.text, expectedReturn, text);
+  }
+});
+
+test('Java/C# type declarations, primary constructors and destructors fail closed', () => {
+  const nth = (text, needle, occurrence = 0) => {
+    let index = -1;
+    for (let i = 0; i <= occurrence; i++) {
+      index = text.indexOf(needle, index + 1);
+      assert.ok(index >= 0, `needle not found: ${needle} #${occurrence}`);
+    }
+    return index;
+  };
+  const rejected = (langId, text, needle, occurrence = 0, label = needle) => {
+    const analysis = analyzeText(text, nth(text, needle, occurrence), langId);
+    assert.equal(analysis.ok, false, `${langId} ${label}: expected rejection`);
+    assert.equal(analysis.code, 'not-a-function', `${langId} ${label}: ${analysis.code}`);
+  };
+
+  // Java type declarations with a parenthesised header (records in particular).
+  rejected('java', 'public record Point(int x, int y) { }', 'Point', 0, 'record');
+  rejected('java', '@Deprecated public record R(int x) { }', 'R', 0, 'annotated record');
+  rejected('java', 'class Outer { record Inner(int x) { } }', 'Inner', 0, 'nested record');
+  rejected('java', 'public enum E(int x) { A(1); }', 'E', 0, 'enum header');
+  rejected('java', 'public interface I(int x) { }', 'I', 0, 'interface header');
+  rejected('java', 'public class C(int x) { }', 'C', 0, 'class header');
+  rejected('java', 'record R(int x) { R { } }', 'R(', 0, 'compact record constructor');
+
+  // C# records, primary constructors, delegates and destructors.
+  rejected('csharp', 'public record Point(int X, int Y);', 'Point', 0, 'record');
+  rejected('csharp', 'public record struct Point(int X);', 'Point', 0, 'record struct');
+  rejected('csharp', 'namespace N { public record class Point(int X); }', 'Point', 0, 'nested record class');
+  rejected('csharp', 'public class Foo(int x) { }', 'Foo', 0, 'class primary constructor');
+  rejected('csharp', 'public struct S(int x) { }', 'S', 0, 'struct primary constructor');
+  rejected('csharp', 'file class Foo(int x) { }', 'Foo', 0, 'file class primary constructor');
+  rejected('csharp', 'public interface I(int x) { }', 'I', 0, 'interface header');
+  rejected('csharp', 'public enum E(int x) { A }', 'E', 0, 'enum header');
+  rejected('csharp', 'public delegate int Handler(int x);', 'Handler', 0, 'delegate');
+  rejected('csharp', 'public delegate TResult Func<in T, out TResult>(T arg);', 'Func', 0, 'generic delegate');
+  rejected('csharp', 'public class A { ~A() { } }', 'A(', 0, 'destructor');
+  rejected('csharp', 'public class A : IFoo { public int IFoo.Bar(int x) { return x; } }', 'Bar', 0, 'explicit interface implementation');
+  rejected('csharp', 'public class A { void Use() { obj.Foo(1); } }', 'Foo', 0, 'member call is not a declaration');
+  rejected('java', 'class A { void use() { obj.foo(1); } }', 'foo', 0, 'member call is not a declaration');
+  rejected('dart', 'class A { void use() { obj.foo(1); } }', 'foo', 0, 'member call is not a declaration');
+
+  // Normal methods in these languages remain editable.
+  const java = mustAnalyze('public record Point(int x, int y) { public int record(int v) { return v; } }', 'int record', 'java');
+  assert.equal(java.model.name, 'record');
+  assert.equal(java.model.returnType.text, 'int');
+  const csharp = mustAnalyze('public record Point(int X); public class Svc { public int Value(int v) { return v; } }', 'int Value', 'csharp');
+  assert.equal(csharp.model.name, 'Value');
+  assert.equal(csharp.model.returnType.text, 'int');
+});
+
+test('rejects constructor initializer tails, enum constants, assert calls and parenthesised initializers', () => {
+  const rejected = (langId, text, offset, label) => {
+    const analysis = analyzeText(text, offset, langId);
+    assert.equal(analysis.ok, false, `${label}: expected rejection`);
+    assert.equal(analysis.code, 'not-a-function', `${label}: ${analysis.code}`);
+  };
+
+  // C++ constructor initializer list tail and member-initializer pseudo decls.
+  const ctor = 'Foo::Foo(int a) : x(a), y(0) {}';
+  rejected('cpp', ctor, ctor.indexOf('y(0)'), 'constructor initializer tail');
+  const ctorOk = analyzeText(ctor, ctor.indexOf('Foo(int'), 'cpp');
+  assert.equal(ctorOk.ok, true, ctorOk.message);
+  assert.equal(ctorOk.model.name, 'Foo');
+  assert.equal(ctorOk.model.qualifier, 'Foo::');
+  assert.equal(ctorOk.model.syntax, 'constructor');
+  assert.equal(ctorOk.model.returnType.text, '');
+  assert.deepEqual(ctorOk.model.params.map((param) => param.name), ['a']);
+  const nestedCtor = 'ns::Foo::Foo(int a) : x(a) {}';
+  const nestedOk = analyzeText(nestedCtor, nestedCtor.indexOf('Foo(int'), 'cpp');
+  assert.equal(nestedOk.ok, true, nestedOk.message);
+  assert.equal(nestedOk.model.qualifier, 'ns::Foo::');
+  assert.equal(nestedOk.model.syntax, 'constructor');
+
+  // Qualified calls are not constructors when the last segment differs from
+  // the function name; real qualified declarations and calls still resolve.
+  rejected('cpp', 'void use() { Math::add(5, 6); }', 'void use() { Math::add(5, 6); }'.indexOf('add('), 'qualified static call');
+  rejected('cpp', 'void use() { ns::func(5, 6); }', 'void use() { ns::func(5, 6); }'.indexOf('func('), 'qualified ns call');
+  const mathText = [
+    'int Math::add(int a, int b) { return a + b; }',
+    'void use() { int x = Math::add(5, 6); }',
+    '',
+  ].join('\n');
+  const mathDecl = analyzeText(mathText, mathText.indexOf('add('), 'cpp');
+  assert.equal(mathDecl.ok, true, mathDecl.message);
+  assert.equal(mathDecl.model.qualifier, 'Math::');
+  assert.equal(mathDecl.model.returnType.text, 'int');
+  const callOffset = mathText.lastIndexOf('add(');
+  const mathCall = analyzeText(mathText, callOffset, 'cpp');
+  assert.equal(mathCall.ok, true, mathCall.message);
+  assert.equal(mathCall.fromCallSite, true);
+  assert.equal(mathCall.model.qualifier, 'Math::');
+  assert.equal(mathCall.model.nameStart, mathText.indexOf('add('));
+  assert.ok(
+    findCallSites(mathText, mathDecl.mask, mathDecl.info, mathDecl.model, mathDecl.declarations)
+      .some((site) => site.callText === 'add(5, 6)'),
+    'the qualified call is a real call site of the declaration',
+  );
+
+  // Java enum constants (with and without constant bodies) are not functions,
+  // while methods inside the enum remain editable.
+  const javaEnum = 'public enum Size { SMALL(10), LARGE(20); public int code() { return 1; } }';
+  rejected('java', javaEnum, javaEnum.indexOf('LARGE'), 'java enum constant');
+  const javaEnumMethod = analyzeText(javaEnum, javaEnum.indexOf('code('), 'java');
+  assert.equal(javaEnumMethod.ok, true, javaEnumMethod.message);
+  assert.equal(javaEnumMethod.model.name, 'code');
+  const javaOp = 'public enum Op { ADD("+") { int f() { return 1; } }, SUB("-") { int f() { return 2; } }; }';
+  rejected('java', javaOp, javaOp.indexOf('SUB('), 'java enum constant with body');
+
+  // Dart enhanced enum values are not functions either.
+  const dartEnum =
+    'enum Color { red(255, 0, 0), green(0, 255, 0), blue(0, 0, 255); final int r; const Color(this.r, int g, int b); int value() { return r; } }';
+  rejected('dart', dartEnum, dartEnum.indexOf('blue('), 'dart enhanced enum value');
+  const dartEnumMethod = analyzeText(dartEnum, dartEnum.indexOf('value('), 'dart');
+  assert.equal(dartEnumMethod.ok, true, dartEnumMethod.message);
+  assert.equal(dartEnumMethod.model.name, 'value');
+
+  // Java `assert check(1);` must not become a declaration; static_assert in
+  // C++ stays protected by the existing keyword guard and valid methods remain.
+  const javaAssert = 'public class A { void f(boolean x) { assert check(1); } }';
+  rejected('java', javaAssert, javaAssert.indexOf('check('), 'java assert call');
+  assert.equal(analyzeText(javaAssert, javaAssert.indexOf('f('), 'java').ok, true);
+  const cppStaticAssert = 'void f() { static_assert(check(1)); }';
+  rejected('cpp', cppStaticAssert, cppStaticAssert.indexOf('check('), 'static_assert call');
+  const cppAssertName = 'int assertValue(int x) { return x; }';
+  assert.equal(analyzeText(cppAssertName, cppAssertName.indexOf('assertValue'), 'cpp').ok, true);
+
+  // C++ variable brace/paren initializers with literal or expression arguments
+  // are rejected; syntactically ambiguous `Widget w(x)` stays documented.
+  for (const statement of [
+    'ns::Widget w(1, 2);',
+    'Widget w(1, 2);',
+    'Widget w("x");',
+    'Widget w(true);',
+    'Widget w(a + b);',
+    'Widget w(a - b);',
+  ]) {
+    const source = `void use() { ${statement} }`;
+    rejected('cpp', source, source.indexOf('w('), `initializer ${statement}`);
+  }
+  const literalFrom = 'std::vector<int> v(10);';
+  rejected('cpp', `void use() { ${literalFrom} }`, `void use() { ${literalFrom} }`.indexOf('v('), 'vector variable initializer');
+  const ambiguous = 'void use() { Widget w(x); }';
+  assert.equal(
+    analyzeText(ambiguous, ambiguous.indexOf('w('), 'cpp').ok,
+    true,
+    'Widget w(x) is intentionally indistinguishable from a prototype',
+  );
+  // Valid unnamed parameters (function pointers, arrays, template non-type
+  // arguments) are not mistaken for expressions.
+  const validUnnamed = 'void f(int [3]); void g(std::array<int, 1 + 2>); void h(void (*)(int));';
+  assert.equal(analyzeText(validUnnamed, validUnnamed.indexOf('f('), 'cpp').ok, true);
+  assert.equal(analyzeText(validUnnamed, validUnnamed.indexOf('g('), 'cpp').ok, true);
+  assert.equal(analyzeText(validUnnamed, validUnnamed.indexOf('h('), 'cpp').ok, true);
+
+  // listDeclarations / QuickPick candidates exclude the pseudo declarations.
+  const polluted = [
+    '#include <string>',
+    'struct Foo { Foo(int len); const char* desc() const { return ""; } };',
+    'Foo::Foo(int len) : len_(len), b_(0) {}',
+    'ns::Widget w(1, 2);',
+    'std::vector<int> items(10);',
+    'int real(int x) { return x; }',
+    '',
+  ].join('\n');
+  const listed = listDeclarations(polluted, classifyCode(polluted, 'cpp'), langInfo('cpp'));
+  const names = listed.map((decl) => decl.name);
+  assert.ok(names.includes('desc'));
+  assert.ok(names.includes('real'));
+  assert.ok(!names.includes('len_'), `unexpected len_: ${names.join(',')}`);
+  assert.ok(!names.includes('b_'), `unexpected b_: ${names.join(',')}`);
+  assert.ok(!names.includes('w'), `unexpected w: ${names.join(',')}`);
+  assert.ok(!names.includes('items'), `unexpected items: ${names.join(',')}`);
+});
+
+test('template class qualifiers and out-of-line definitions stay editable', () => {
+  const text = [
+    'template <typename T>',
+    'int Box<T>::get(int i) { return i; }',
+    'template <typename T>',
+    'Box<T>::Box(int i) : value(i) {}',
+    'void use() { Box<int> b; int v = b.get(3); }',
+    '',
+  ].join('\n');
+  const getOffset = text.indexOf('get(int');
+  const get = analyzeText(text, getOffset, 'cpp');
+  assert.equal(get.ok, true, get.message);
+  assert.equal(get.model.name, 'get');
+  assert.equal(get.model.qualifier, 'Box<T>::');
+  assert.equal(get.model.returnType.text, 'int');
+  assert.deepEqual(get.model.params.map((param) => param.name), ['i']);
+
+  const nestedTemplate = 'template <typename T> int ns::Box<std::vector<T>>::get(int i) { return i; }';
+  const nested = analyzeText(nestedTemplate, nestedTemplate.indexOf('get(int'), 'cpp');
+  assert.equal(nested.ok, true, nested.message);
+  assert.equal(nested.model.qualifier, 'ns::Box<std::vector<T>>::');
+  assert.equal(nested.model.returnType.text, 'int');
+
+  const ctorOffset = text.indexOf('Box(int') ;
+  const ctor = analyzeText(text, ctorOffset, 'cpp');
+  assert.equal(ctor.ok, true, ctor.message);
+  assert.equal(ctor.model.qualifier, 'Box<T>::');
+  assert.equal(ctor.model.syntax, 'constructor');
+
+  const { plan } = planFor(text, 'int Box<T>::get', 'cpp', (model) =>
+    edited(model, {
+      name: 'valueAt',
+      returnType: 'long',
+      types: { 0: 'long' },
+      names: { 0: 'index' },
+    }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const output = applyEdits(text, plan.edits);
+  assert.ok(output.includes('long Box<T>::valueAt(long index) { return index; }'));
+  assert.ok(output.includes('b.valueAt(3)'));
+});
+
+test('calls inside one overload body resolve to the sibling overload matching arity', () => {
+  const text = [
+    'int log(int x);',
+    'int log(int x, int y) {',
+    '  return log(x);',
+    '}',
+    '',
+  ].join('\n');
+  const callOffset = text.lastIndexOf('log(x)');
+  const call = analyzeText(text, callOffset, 'cpp');
+  assert.equal(call.ok, true, call.message);
+  assert.equal(call.fromCallSite, true);
+  assert.equal(call.model.params.length, 1, 'arity wins over the enclosing body');
+  assert.equal(call.model.nameStart, text.indexOf('log'));
+  assert.equal(call.model.kind, 'declaration');
+
+  // A call that matches no overload arity still falls back to the enclosing
+  // body declaration instead of losing context.
+  const fallback = [
+    'int log(int x);',
+    'int log(int x, int y) {',
+    '  return log(x, y, 1);',
+    '}',
+    '',
+  ].join('\n');
+  const fallbackCall = analyzeText(fallback, fallback.lastIndexOf('log(x, y, 1)'), 'cpp');
+  assert.equal(fallbackCall.ok, true, fallbackCall.message);
+  assert.equal(fallbackCall.fromCallSite, true);
+  assert.equal(fallbackCall.model.params.length, 2);
+});
+
+test('Dart top-level arrows and Java/C# cast prefixes fail closed', () => {
+  const rejected = (langId, text, offset, label) => {
+    const analysis = analyzeText(text, offset, langId);
+    assert.equal(analysis.ok, false, `${label}: expected rejection`);
+    assert.equal(analysis.code, 'not-a-function', `${label}: ${analysis.code}`);
+  };
+
+  // Dart top-level arrow function: the call inside the arrow body must not
+  // inherit `int twice(int x) =>` as a return type.
+  const dartArrowOnly = 'int twice(int x) => helper(x);\n';
+  const pseudoCall = analyzeText(dartArrowOnly, dartArrowOnly.indexOf('helper(x)'), 'dart');
+  assert.equal(pseudoCall.ok, false, 'arrow-body call without a real helper declaration is rejected');
+  assert.equal(pseudoCall.code, 'not-a-function');
+  const dart = 'int twice(int x) => helper(x);\nint helper(int y) { return y * 2; }\n';
+  const dartInfo = langInfo('dart');
+  const dartDecls = listDeclarations(dart, classifyCode(dart, dartInfo.family), dartInfo);
+  assert.deepEqual(
+    dartDecls.map((decl) => [decl.name, decl.returnType.text]),
+    [['helper', 'int']],
+    'the arrow body pseudo declaration is not listed',
+  );
+  const realHelper = analyzeText(dart, dart.indexOf('helper(int y)'), 'dart');
+  assert.equal(realHelper.ok, true, realHelper.message);
+  assert.equal(realHelper.model.name, 'helper');
+  assert.equal(realHelper.model.returnType.text, 'int');
+  // With a real helper declaration present, the call resolves to it through
+  // normal call-site analysis (never to a pseudo `=>` declaration).
+  const resolvedCall = analyzeText(dart, dart.indexOf('helper(x)'), 'dart');
+  assert.equal(resolvedCall.ok, true, resolvedCall.message);
+  assert.equal(resolvedCall.fromCallSite, true);
+  assert.equal(resolvedCall.model.returnType.text, 'int');
+  assert.equal(resolvedCall.model.nameStart, dart.indexOf('helper(int y)'));
+  const dartAsync = 'Future<int> f() async => helper(1);\n';
+  rejected('dart', dartAsync, dartAsync.indexOf('helper(1)'), 'async top-level arrow body');
+
+  // Java cast expressions `(Foo) create()` / `(Foo) make(1)` are not declarations.
+  const javaCasts = [
+    ['public class A { void f() { Foo x = (Foo) create(); } }', 'create('],
+    ['public class A { void f() { (Foo) make(1); } }', 'make('],
+  ];
+  for (const [text, needle] of javaCasts) {
+    rejected('java', text, text.indexOf(needle), `java cast ${needle}`);
+    const javaInfo = langInfo('java');
+    const names = listDeclarations(text, classifyCode(text, javaInfo.family), javaInfo).map(
+      (decl) => decl.name,
+    );
+    assert.ok(names.includes('f'), `normal method stays listed: ${names.join(',')}`);
+    assert.ok(!names.includes(needle.slice(0, -1)), `cast pseudo declaration leaked: ${names.join(',')}`);
+  }
+  const javaValid = 'public class A { @Deprecated @SuppressWarnings("x") @Anno(value = 3) public Foo create(int a) { return null; } }';
+  const javaOk = analyzeText(javaValid, javaValid.indexOf('create('), 'java');
+  assert.equal(javaOk.ok, true, javaOk.message);
+  assert.equal(javaOk.model.returnType.text, 'Foo');
+  assert.equal(javaOk.model.params[0].name, 'a');
+
+  // C# single-group cast prefixes are rejected; tuple return types (which
+  // contain a comma, possibly across lines) and normal methods stay editable.
+  const csCastText = 'public class A { void f() { var x = (Foo)Bar(1); } }';
+  rejected('csharp', csCastText, csCastText.indexOf('Bar('), 'csharp cast');
+  const csharpInfo = langInfo('csharp');
+  const csNames = listDeclarations(
+    csCastText,
+    classifyCode(csCastText, csharpInfo.family),
+    csharpInfo,
+  ).map((decl) => decl.name);
+  assert.ok(csNames.includes('f'));
+  assert.ok(!csNames.includes('Bar'), `cast pseudo declaration leaked: ${csNames.join(',')}`);
+
+  const csTuples = [
+    ['public class A { (int, int) Pair() { return (1, 2); } }', 'Pair(', '(int, int)'],
+    ['public class A { (int, string, bool) Triple() { return (1, "", true); } }', 'Triple(', '(int, string, bool)'],
+    ['public class A { (int X, string Y) Named() { return (1, ""); } }', 'Named(', '(int X, string Y)'],
+    ['public class A { public (int,\n    string) Multi() { return (1, ""); } }', 'Multi(', '(int'],
+  ];
+  for (const [text, needle, expectedReturn] of csTuples) {
+    const analysis = analyzeText(text, text.indexOf(needle), 'csharp');
+    assert.equal(analysis.ok, true, `${needle}: ${analysis.message || analysis.code}`);
+    assert.ok(
+      analysis.model.returnType.text.startsWith(expectedReturn),
+      `${needle}: return type ${JSON.stringify(analysis.model.returnType.text)}`,
+    );
+  }
+  const csValid = 'public class A { [Obsolete("x")] public int Add(int a) { return a; } }';
+  const csOk = analyzeText(csValid, csValid.indexOf('Add('), 'csharp');
+  assert.equal(csOk.ok, true, csOk.message);
+  assert.equal(csOk.model.returnType.text, 'int');
+});
+
+test('Java/C# cast contexts fail structurally while C# tuple return types stay editable', () => {
+  const rejected = (langId, text, offset, label) => {
+    const analysis = analyzeText(text, offset, langId);
+    assert.equal(analysis.ok, false, `${label}: expected rejection`);
+    assert.equal(analysis.code, 'not-a-function', `${label}: ${analysis.code}`);
+  };
+
+  // ---- Java: any parenthesis in the stripped return-type prefix is a cast/expression.
+  for (const [text, needle, label] of [
+    ['public class A { void f() { int x = base + (int) foo(1); } }', 'foo(', 'compound cast'],
+    ['public class A { void f() { Foo x = (Foo) g(); } }', 'g(', 'cast in initializer'],
+    ['public class A { void f() { int x = c ? (Foo) g() : b; } }', 'g(', 'ternary cast'],
+    ['public class A { void f() { Object x = (List<String>) get(1); } }', 'get(', 'generic cast'],
+  ]) {
+    rejected('java', text, text.indexOf(needle), label);
+    const info = langInfo('java');
+    const names = listDeclarations(text, classifyCode(text, info.family), info).map((decl) => decl.name);
+    assert.ok(!names.includes(needle.slice(0, -1)), `${label}: pseudo declaration leaked: ${names.join(',')}`);
+  }
+
+  // With a real `foo` declaration, the same cast-context call resolves to it
+  // through normal call-site analysis and only one `foo` is listed.
+  const javaReal =
+    'public class A { Foo foo(int a) { return null; } void f() { int x = base + (int) foo(1); } }';
+  const javaCall = analyzeText(javaReal, javaReal.lastIndexOf('foo('), 'java');
+  assert.equal(javaCall.ok, true, javaCall.message);
+  assert.equal(javaCall.fromCallSite, true);
+  assert.equal(javaCall.model.returnType.text, 'Foo');
+  assert.equal(javaCall.model.nameStart, javaReal.indexOf('foo(int a)'));
+  const javaInfo = langInfo('java');
+  const javaFooDecls = listDeclarations(javaReal, classifyCode(javaReal, javaInfo.family), javaInfo).filter(
+    (decl) => decl.name === 'foo',
+  );
+  assert.deepEqual(javaFooDecls.map((decl) => decl.returnType.text), ['Foo']);
+
+  // Java ternary cast with a real method `f`: call resolves to f, no pseudo row.
+  const javaTern = 'public class A { void f() { int x = c ? (Foo) f() : b; } }';
+  const ternCall = analyzeText(javaTern, javaTern.lastIndexOf('f('), 'java');
+  assert.equal(ternCall.ok, true, ternCall.message);
+  assert.equal(ternCall.fromCallSite, true);
+  assert.equal(ternCall.model.returnType.text, 'void');
+  const javaTernDecls = listDeclarations(javaTern, classifyCode(javaTern, javaInfo.family), javaInfo);
+  assert.deepEqual(javaTernDecls.map((decl) => [decl.name, decl.returnType.text]), [['f', 'void']]);
+
+  // Java positives: annotations containing parentheses are stripped first.
+  const javaKeep =
+    'public class A { @Anno(x = (1 + 2)) Foo create(int a) { return null; } @Anno(value = 3) public List<String> names(Map<String, Integer> m) { return null; } }';
+  const create = analyzeText(javaKeep, javaKeep.indexOf('create('), 'java');
+  assert.equal(create.ok, true, create.message);
+  assert.equal(create.model.returnType.text, 'Foo');
+  assert.equal(create.model.params[0].name, 'a');
+  const names = analyzeText(javaKeep, javaKeep.indexOf('names('), 'java');
+  assert.equal(names.ok, true, names.message);
+  assert.equal(names.model.returnType.text, 'List<String>');
+
+  // ---- C#: structural tuple vs cast classification.
+  const csCases = [
+    ['public class A { void f() { int x = count + (int)Compute(3); } }', 'Compute(', 'compound cast'],
+    ['public class A { void f() { var x = (Dictionary<int, string>)GetMap(1); } }', 'GetMap(', 'generic cast with comma'],
+    ['public class A { void f() { var x = (ValueTuple<int, int>)Make(1); } }', 'Make(', 'ValueTuple cast'],
+    ['public class A { void f() { var x = ((int, int))Get(1); } }', 'Get(', 'double-parenthesised cast'],
+    ['public class A { void f() { var x = (Foo)Bar(1) + Other(2); } }', 'Bar(', 'cast + call left'],
+    ['public class A { void f() { var x = (Foo)Bar(1) + Other(2); } }', 'Other(', 'cast + call right'],
+    ['public class A { void f() { var x = c ? (Foo)Bar(1) : b; } }', 'Bar(', 'ternary cast'],
+  ];
+  const csInfo = langInfo('csharp');
+  for (const [text, needle, label] of csCases) {
+    rejected('csharp', text, text.indexOf(needle), label);
+    const names = listDeclarations(text, classifyCode(text, csInfo.family), csInfo).map((decl) => decl.name);
+    assert.ok(!names.includes(needle.slice(0, -1)), `${label}: pseudo declaration leaked: ${names.join(',')}`);
+  }
+  const csBadCombined =
+    'public class A { void f() { int x = count + (int)Compute(3); var m = (Dictionary<int, string>)GetMap(1); var v = (ValueTuple<int, int>)Make(1); var t = ((int, int))Get(1); var b = (Foo)Bar(1) + Other(2); var c = c ? (Foo)Bar(1) : d; } }';
+  assert.deepEqual(
+    listDeclarations(csBadCombined, classifyCode(csBadCombined, csInfo.family), csInfo).map(
+      (decl) => decl.name,
+    ),
+    ['f'],
+    'only the real method is listed; no cast pseudo declarations',
+  );
+  const csReal =
+    'public class A { int Compute(int x) { return x; } void f() { int x = count + (int)Compute(3); } }';
+  const csCall = analyzeText(csReal, csReal.lastIndexOf('Compute('), 'csharp');
+  assert.equal(csCall.ok, true, csCall.message);
+  assert.equal(csCall.fromCallSite, true);
+  assert.equal(csCall.model.returnType.text, 'int');
+  assert.equal(csCall.model.nameStart, csReal.indexOf('Compute(int x)'));
+  const csComputeDecls = listDeclarations(csReal, classifyCode(csReal, csInfo.family), csInfo).filter(
+    (decl) => decl.name === 'Compute',
+  );
+  assert.deepEqual(csComputeDecls.map((decl) => decl.returnType.text), ['int']);
+
+  // C# tuple positives: multi-element, named, multiline, nested, generic
+  // elements, and tuples inside generic return types.
+  const csTuples = [
+    ['public class A { (int, int) Pair() { return (1, 2); } }', 'Pair(', '(int, int)'],
+    ['public class A { (int, string, bool) Triple() { return (1, "", true); } }', 'Triple(', '(int, string, bool)'],
+    ['public class A { (int Id, string Name) Named() { return (1, ""); } }', 'Named(', '(int Id, string Name)'],
+    ['public class A {\n (int,\n string) Multi() { return (1, ""); }\n}', 'Multi(', '(int,\n string)'],
+    ['public class A { ((int, int), string) Nested() { return ((1, 2), ""); } }', 'Nested(', '((int, int), string)'],
+    ['public class A { (Dictionary<int, string>, List<int>) Mixed() { return (null, null); } }', 'Mixed(', '(Dictionary<int, string>, List<int>)'],
+    ['public class A { Task<(int, int)> AsyncPair() { return null; } }', 'AsyncPair(', 'Task<(int, int)>'],
+  ];
+  for (const [text, needle, expectedReturn] of csTuples) {
+    const analysis = analyzeText(text, text.indexOf(needle), 'csharp');
+    assert.equal(analysis.ok, true, `${needle}: ${analysis.message || analysis.code}`);
+    assert.equal(analysis.model.returnType.text, expectedReturn, needle);
+  }
+
+  const tupleText =
+    'public class A { public (int, int) Pair(int a) { return (a, a); } public void Use() { var p = Pair(1); } }';
+  const tuplePlan = planFor(tupleText, '(int, int) Pair', 'csharp', (model) =>
+    edited(model, { name: 'MakePair', returnType: '(long, long)', names: { 0: 'v' } }),
+  ).plan;
+  assert.equal(tuplePlan.ok, true, JSON.stringify(tuplePlan.errors));
+  const tupleOutput = applyEdits(tupleText, tuplePlan.edits);
+  assert.ok(tupleOutput.includes('public (long, long) MakePair(int v) { return (v, v); }'));
+  assert.ok(tupleOutput.includes('var p = MakePair(1);'));
+
+  const taskTupleText =
+    'public class A { public Task<(int, int)> PairAsync(int x) { return null; } public void Use() { var t = PairAsync(1); } }';
+  const taskTuplePlan = planFor(taskTupleText, 'Task<(int, int)> PairAsync', 'csharp', (model) =>
+    edited(model, { name: 'MakeAsync', returnType: 'Task<(long, long)>', names: { 0: 'value' } }),
+  ).plan;
+  assert.equal(taskTuplePlan.ok, true, JSON.stringify(taskTuplePlan.errors));
+  const taskTupleOutput = applyEdits(taskTupleText, taskTuplePlan.edits);
+  assert.ok(taskTupleOutput.includes('public Task<(long, long)> MakeAsync(int value) { return null; }'));
+  assert.ok(taskTupleOutput.includes('var t = MakeAsync(1);'));
+
+  const csKeep =
+    'public class A { [Obsolete] public Task<int> AddAsync(int a, int b = 1) { return null; } public Dictionary<int, string> Map(int a) { return null; } }';
+  const addAsync = analyzeText(csKeep, csKeep.indexOf('AddAsync('), 'csharp');
+  assert.equal(addAsync.ok, true, addAsync.message);
+  assert.equal(addAsync.model.returnType.text, 'Task<int>');
+  assert.equal(addAsync.model.params[1].defaultValue, '1');
+  const map = analyzeText(csKeep, csKeep.indexOf('Map('), 'csharp');
+  assert.equal(map.ok, true, map.message);
+  assert.equal(map.model.returnType.text, 'Dictionary<int, string>');
+});
+
+test('listDeclarations enumerates parseable declarations in source order', () => {
+  const source = [
+    'int combine(int a, int b);',
+    'int combine(int a, int b) { return a - b; }',
+    'int combine(int a) { return a; }',
+    'static const char* label() { return "x"; }',
+    '// int fake(int x);',
+    '',
+  ].join('\n');
+  const mask = classifyCode(source, 'cpp');
+  const declarations = listDeclarations(source, mask, langInfo('cpp'));
+  assert.deepEqual(
+    declarations.map((decl) => [decl.name, decl.kind, decl.params.length]),
+    [
+      ['combine', 'declaration', 2],
+      ['combine', 'definition', 2],
+      ['combine', 'definition', 1],
+      ['label', 'definition', 0],
+    ],
+  );
+  assert.deepEqual(
+    declarations.map((decl) => decl.nameStart),
+    [...declarations.map((decl) => decl.nameStart)].sort((a, b) => a - b),
+    'source order',
+  );
+  assert.equal(declarations[3].returnType.text, 'const char*');
+
+  const ts = [
+    'export function alpha(x: number): number { return x; }',
+    'const beta = (y: number): number => y;',
+    'function gamma() {}',
+    'const notFunction = 1;',
+    '',
+  ].join('\n');
+  assert.deepEqual(
+    listDeclarations(ts, classifyCode(ts, 'ts'), langInfo('typescript')).map((decl) => decl.name),
+    ['alpha', 'beta', 'gamma'],
+  );
+
+  const foreign = 'fn add(a: i32, b: i32) -> i32 { a + b }\n';
+  assert.deepEqual(
+    listDeclarations(foreign, classifyCode(foreign, 'generic'), langInfo('rust')),
+    [],
+  );
 });
 

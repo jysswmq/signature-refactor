@@ -3,7 +3,7 @@
 > 在函数名上连按两次 `Ctrl+Shift+R`，像编辑卡片一样改函数名、返回类型和参数，
 > 应用后**声明、函数体引用、当前文件与工作区里的调用处一次改好**，一次 `Ctrl+Z` 全部撤销。
 
-C/C++ 与 TypeScript/JavaScript 一等支持；Java、C#、Rust、Go 等语言走通用启发式解析。
+C/C++ 与 TypeScript/JavaScript 完整支持；Java、C#、Dart 提供已测试的基础支持；未安全支持的语言（Rust、Kotlin、Swift、Go、PHP、Python）不再激活，避免生成错误原型。
 
 安装：[Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=jysswmq.signature-refactor) ·
 [GitHub Releases](https://github.com/jysswmq/signature-refactor/releases) ·
@@ -26,7 +26,7 @@ C/C++ 与 TypeScript/JavaScript 一等支持；Java、C#、Rust、Go 等语言�
   参数顺序、类型、返回类型、改名与增删参数同步到每一处；未显式改名时保留各声明自己的参数名，
   布局与注释不串位。同名但签名不同的声明（如重载）保持原样并在面板中提示。
 - **只改能确定等价的地方**：实参个数对不上、可变参数位置不明确的调用会**保持原样**并在预览里说明原因。
-- **可核对、可控**：函数名上直接出现「编辑函数签名」灯泡入口；应用前可打开**整文件 diff**；每个能安全改写的调用处都能单独勾选，并用语言服务器标注“语义 / 未验证 / 不匹配”置信度（只做提示，绝不自动改变你的勾选）。
+- **可核对、可控**：函数名与调用处都直接提供「编辑函数签名」灯泡入口；应用前可打开**整文件 diff**；每个能安全改写的调用处都能单独勾选，并用语言服务器标注“语义 / 未验证 / 不匹配”置信度。默认 `hint` 模式只做提示、绝不自动改变勾选；可选 `filter` 模式自动取消并锁定“不匹配”的调用处（应用时宿主端强制同一规则）；没有语言服务器时自动退化为不排除。
 - **函数层级结构**：返回函数指针、参数是函数指针或函数指针数组时，额外展示可折叠的层级树；当前文件顶部的 `typedef` 别名会在树中标注并递归展开。返回函数指针的复杂声明仍可改名、改参数，只有返回类型保持只读。
 - **主题与配置**：跟随 VS Code 明暗主题，可单独配置字号、字体、语言、强调色；保存即生效。
 - **键盘可用、窄栏可用**：可见焦点环、`Esc` 统一取消、320px 起无横向滚动。
@@ -49,10 +49,14 @@ C/C++ 与 TypeScript/JavaScript 一等支持；Java、C#、Rust、Go 等语言�
 
 1. 安装扩展（见下方「安装」）。
 2. 把光标放在函数名上，例如 `void function(int a, int b)` 的 `function` 处。
-3. 点击灯泡里的「编辑函数签名…」，或连按两次 `Ctrl+Shift+R`（双段快捷键：第一段按下后 1 秒内再按一次）。
+3. 点击函数名或调用处灯泡里的「编辑函数签名…」，或连按两次 `Ctrl+Shift+R`（双段快捷键：第一段按下后 1 秒内再按一次）。
 4. 在小窗里修改，确认下方调用处预览与「预览 diff」无误后点「应用修改」。
 
 也可以从命令面板执行 `Signature Refactor: 重构函数原型（重命名 / 重排参数）…`，或在编辑器右键菜单中选择。
+当光标不在任何函数声明/调用上时，命令会弹出 QuickPick 列出当前文件里所有可编辑的函数声明供选择；
+文件里没有可解析声明时会给出明确提示。新版本还会在跨文件扫描期间显示状态栏进度，并用
+`Signature Refactor: Show Diagnostics Log` / `Signature Refactor: 查看诊断日志` 命令打开本地诊断日志
+（只记录扫描耗时、文件数、站点数、置信度统计与应用结果摘要，不记录源码内容）。
 
 只想查看嵌套声明时，把光标放在函数名上，连按 `Ctrl+Shift+R`、`Ctrl+Shift+L`（或执行
 `Signature Refactor: 查看函数层级结构…`），小窗会直接展开「函数层级结构」区域。
@@ -68,7 +72,7 @@ C/C++ 与 TypeScript/JavaScript 一等支持；Java、C#、Rust、Go 等语言�
 | 拖动组左侧的 `⋮` 手柄 | 立即进入拖动，不用等长按 |
 | `Alt` + `←` / `→` | 键盘移动当前聚焦的参数组 |
 | 点击「受影响的调用处」标题 / 聚焦后 `Enter` 或空格 | 展开或折叠预览列表 |
-| 勾选 / 取消勾选调用处左侧的复选框 | 决定这一处调用是否参与本次重排；置信度标签只作提示 |
+| 勾选 / 取消勾选调用处左侧的复选框 | 决定这一处调用是否参与本次重排；`hint` 模式置信度标签只作提示，`filter` 模式会自动取消并锁定“不匹配”的调用处 |
 | 点击「预览 diff」 | 在 VS Code 的 diff 编辑器里查看整个文件的修改前后对比（不写入磁盘） |
 | 点击「函数层级结构」标题 / 聚焦后 `Enter` 或空格 | 展开或折叠整棵层级树 |
 | 层级树内 `↑` / `↓` / `Home` / `End` | 在可见节点间移动焦点 |
@@ -85,9 +89,35 @@ C/C++ 与 TypeScript/JavaScript 一等支持；Java、C#、Rust、Go 等语言�
 小窗实时显示：
 
 - **校验结果**：非法标识符、重复参数名、参数名与函数名相同、类型文本括号不配对等；出错时「应用修改」禁用。
-- **受影响的调用处**：逐条列出 `L行号  改前 → 改后`；无法安全改写的调用会标注原因并保持原样；可安全改写的行带复选框和语言服务器置信度标签（`语义` / `未验证` / `不匹配`）。
+- **受影响的调用处**：逐条列出 `L行号  改前 → 改后`；无法安全改写的调用会标注原因并保持原样；可安全改写的行带复选框和语言服务器置信度标签（`语义` / `未验证` / `不匹配`）。`filter` 模式下“不匹配”行会显示“语义不匹配：已按语义过滤排除”，复选框保持禁用状态；若语言服务器对所有可勾选调用处都没有返回定义，会显示“语言服务器未返回定义，未应用语义过滤”的提示。
 - **完整 diff**：应用前可打开只读的整文件前后对比，未勾选的调用处保持原样；关闭 diff 不会修改文档。
 - **加载状态**：应用期间按钮禁用并显示行内 spinner，同时用状态栏提示进度，不会弹出打扰式通知。
+
+## 语义校验模式与诊断
+
+调用处按“函数名 + 实参个数”做文本级匹配，再用语言服务器的 definition provider 只读确认每个调用处实际指向的声明，
+标注 `语义`（指向正在重构的声明，或同文件/配对文件中将同步的同签名声明）、`不匹配`（指向当前文件里的其它声明）或
+`未验证`（没有返回可用定义）。`signatureRefactor.semanticCheck` 提供三种模式：
+
+- `hint`（默认）：只显示置信度标签，绝不自动改变勾选——与 0.6.x 行为一致。
+- `filter`：在标签基础上自动取消勾选并**锁定**所有“不匹配”的调用处（本地与其它文件），行上显示
+  “语义不匹配：已按语义过滤排除”；`语义` 与 `未验证` 行仍可正常勾选。切回 `hint`/`off` 时只释放自动排除项，
+  手动取消勾选的选择保持不变。点击“应用修改”时宿主端会再次强制同一规则：先等待当前状态的语义结果至多
+  `semanticTimeoutMs`，在预算内完成则把全部 `mismatch` 调用处强制并入本次排除；超时则按用户已有勾选继续并在诊断日志记录。
+- `off`：不发送任何 definition 请求、不显示置信度标签，也不做语义过滤。
+
+每个 definition 请求都有 `semanticTimeoutMs` 超时（默认 1500 ms）；连续 8 次超时会触发熔断，剩余调用处立即按
+`未验证` 处理，不会对几百个站点逐个等待超时。本地/远程 resolver 与重叠代共享一个模块级 4 槽并发闸门：
+**同一时刻占槽或被等待的 definition 请求最多 4 个**；等待槽位计入该请求的 `semanticTimeoutMs` 预算并响应取消。
+已超时的底层 `executeDefinitionProvider` 调用无法取消，可能短暂残留（槽位已释放/移交），由连续超时熔断在 8 次后
+停止继续发送。所有可勾选调用处（本地 + 跨文件）都会检查，不受 `maxImpactItems`
+预览条数限制；同文件的原型/定义与 C/C++ 配对头文件中的同签名声明会被识别为同一函数。若语言服务器不可用或所有
+可勾选调用处均为 `未验证`，`filter` 模式不会自动排除任何调用处，只显示“语言服务器未返回定义，未应用语义过滤”的提示。
+
+跨文件扫描期间会在状态栏显示 `$(sync~spin) Signature Refactor: 已完成/总数` 进度，扫描结束、失败或面板关闭时立即
+隐藏并释放。`Signature Refactor: 查看诊断日志` 命令打开本地 Output 通道，记录 `[scan]` / `[confidence]` / `[apply]`
+结构化英文摘要（耗时、候选/扫描文件数、条目数、站点数、置信度计数、超时/熔断、应用结果与原因码），**绝不记录源码、
+参数名、表达式、函数体或文件路径**；日志只在本地内存/输出面板中，不发网络请求、不做遥测。
 
 ## 函数层级结构（函数指针 / typedef / 嵌套声明符）
 
@@ -148,10 +178,13 @@ Function_shift
      相同的规则同步——参数顺序、类型、返回类型、改名与增删参数都会改写，未显式改名时保留目标声明自己的参数名；
      同名但签名不同的声明保持原样并显示为跳过行，只含不同签名声明的配对文件完全不动。
    - TS/JS：通过相对路径 `import`/`export` 解析到的绑定同步改名——无别名且局部名可安全重命名的具名 import
-     直接改导入名与调用点；局部名还被当作值使用时回退为 `新名 as 旧局部名`；`export { ... } from`、
-     本地 `export { ... }` 与 `export *` 链路把改名继续传给下游 importer；显式别名（`as`）只改来源名并保留别名，
-     默认导入与命名空间导入保持局部名，`import type` / `export type` 不参与改写。
+     直接改导入名与调用点；局部名还被当作值使用、或被排除/语义过滤保留的调用处仍引用旧局部名时，回退为
+     `新名 as 旧局部名`（避免生成悬空标识）；`export { ... } from`、本地 `export { ... }` 与 `export *` 链路把改名
+     继续传给下游 importer；显式别名（`as`）只改来源名并保留别名，默认导入与命名空间导入保持局部名，
+     `import type` / `export type` 不参与改写。
    - 应用前逐个核对文件版本与 mtime，任何文件在扫描后发生变化就整体取消并重扫。
+   - `semanticCheck = filter` 时，应用前会等待当前状态的语义置信度任务至多 `semanticTimeoutMs`，并把所有
+     `mismatch` 调用处强制并入本次排除（本地与跨文件）；超时未完成时按用户当前勾选继续并在诊断日志记录。
 
 所有修改（包括跨文件的调用处、配对声明与模块绑定）合成**一次** `WorkspaceEdit`，一次撤销即可整体回退。
 
@@ -160,7 +193,11 @@ Function_shift
 - 打开面板后在后台调用 `workspace.findFiles` 扫描工作区，只读取与当前文件同语言族的源文件；
   活动文件本身与 `node_modules` / `.git` / `.svn` / `dist` / `out` / `build` / `target` 等构建输出目录直接跳过。
 - 打开文件前先用文本预过滤：不含函数名、也不含相关 `#include` / 模块语法的文件不会进入完整解析。
-  文件读取走有界并发池（默认 4、上限 8），结果仍按路径排序，保证输出确定。
+  文件读取走有界并发池（默认 4、上限 8）；候选 URI 会先按归一化路径排序，再应用站点上限与汇总，因此**对同一候选集合**
+  即使 `findFiles` 返回顺序不同，达到 `scanMaxSites` 时保留的完整文件前缀也一致。当工作区匹配文件数超过
+  `fileLimit + 1` 时，`findFiles(pattern, exclude, fileLimit + 1)` 返回哪个子集由 VS Code 决定，本扩展只保证
+  所收到候选集合内的顺序确定，不保证跨不同 `findFiles` 子集相同。
+  扫描期间状态栏显示进度（`已完成/总数`，跳过、读取失败与预过滤的文件也计入完成数），并在完成、失败或取消时释放。
 - 每个候选文件用 `workspace.openTextDocument` 读取（拿到正确的编码与换行），复用同一套
   `classifyCode` + `findCallSites`，再交给**只改调用处**的编辑计划器；只有配对成功的文件才会同时同步声明或模块绑定。
 - **C/C++ 头文件 ↔ 实现文件配对**：解析直接 `#include "..."` / `#include <...>`（忽略注释、字符串与宏 include），
@@ -176,9 +213,9 @@ Function_shift
 - 默认上限：120 个文件、300 处调用、2 MB 文本，可用 `signatureRefactor.scanMaxFiles` /
   `scanMaxSites` / `scanMaxFileSizeKB` 调整；达到上限会停在完整文件边界并在面板里提示
   “部分文件未检查”，不会悄悄截断。应用前等待运行中扫描的最长时间由 `scanTimeoutMs` 控制。
-- 文件按相对路径分组；每个可勾选的调用处对应一个复选框，文件头有全选/半选状态；同步的声明与
-  `import`/`export` 绑定以不可勾选的“声明 / 绑定”行列出改前 → 改后（或跳过原因）。
-  语言服务器的“语义 / 未验证 / 不匹配”标签同样会出现在远程行上，只做提示。
+- 文件按相对路径分组；每个可勾选的调用处对应一个复选框，文件头有全选/半选状态（只统计未被语义过滤自动排除的行）；
+  同步的声明与 `import`/`export` 绑定以不可勾选的“声明 / 绑定”行列出改前 → 改后（或跳过原因）。
+  语言服务器的“语义 / 未验证 / 不匹配”标签同样会出现在远程行上；覆盖全部远程调用处（不受 `maxImpactItems` 或文件数截断影响）。
 - 跨文件计划若出现冲突、重叠或渲染后校验失败，错误会并入面板校验并阻止应用，不会只改当前文件。
 - 应用前重新打开每个受影响文件，比较扫描时的版本、全文与 mtime/size；任一不一致就整体取消，
   面板自动重新扫描，不会出现“先改一半”的中间状态。
@@ -202,11 +239,22 @@ Function_shift
 
 ## 支持范围
 
-| 语言 | 说明 |
-| --- | --- |
-| C / C++ / CUDA / Objective-C(++) | 主要支持：`Class::method`、构造函数初始化列表、`const`/`noexcept`/`override` 等后缀、模板、默认参数、函数指针形参与返回值、函数指针数组、C 风格 `...`；复杂声明细节见下 |
-| TypeScript / JavaScript / TSX / JSX | 完整支持：`function`、类方法、箭头函数（含单参数无括号）、返回类型注解、可选参数、剩余参数、泛型、解构参数（可整体拖动，不单独改名） |
-| 其它语言 | 用 C++ 风格 + 冒号类型回退解析；函数名/参数改名与调用处重排通常可用，语言特有语法可能解析失败并给出提示 |
+| 级别 | 语言 | 说明 |
+| --- | --- | --- |
+| **完整支持** | C / C++ / CUDA / Objective-C(++) | `Class::method`、构造函数初始化列表、`const`/`noexcept`/`override` 等后缀、模板、默认参数、函数指针形参与返回值、函数指针数组、C 风格 `...`；复杂声明见下 |
+| **完整支持** | TypeScript / JavaScript / TSX / JSX | `function`、类方法、箭头函数（含单参数无括号）、返回类型注解、可选参数、剩余参数、泛型、装饰器、类字段箭头函数、解构参数（可整体拖动，不单独改名） |
+| **基础支持（已测试）** | Java | 前导修饰符（`public`/`private`/`protected`/`static`/`final`/`abstract`/`synchronized`/`native`/`strictfp`/`default`/`transient`/`volatile`，可重复任意顺序）、注解（`@Override`、`@SuppressWarnings("...")`、全限定注解，可同行或单独行、可多个；注解参数里的括号先被剥离）、方法级类型参数 `<T, U extends X>`、泛型返回/参数类型（如 `List<String>`、`Map<String,Integer>`）、`throws A, B.C` 后缀、接口/抽象方法声明（`int foo(int a);`）。已知不支持（安全失败为 `not-a-function`，不会生成编辑）：构造器；带括号头的类型声明（`record Point(...)`、`enum E(...)`、`interface I(...)`、`class C(...)`，含嵌套/带注解形式）；`@interface` 注解类型；`new` 表达式；**强转/表达式括号前缀**——剥离修饰符/注解后的返回类型前缀只要包含 `(` 或 `)` 即拒绝（如 `base + (int) foo(1)`、`(Foo) f()`、`c ? (Foo) f() : b`、`(List<String>) get(1)`）。其它 Java 新语法细节（如注解内复杂表达式）未专门验证 |
+| **基础支持（已测试）** | C# | 前导修饰符（`public`/`private`/`protected`/`internal`/`static`/`abstract`/`virtual`/`sealed`/`override`/`async`/`extern`/`unsafe`/`partial`/`new`/`readonly`/`ref` 等）、前导特性 `[Attr]` / `[Attr(...)]`（可多个）、方法名后泛型 `Foo<T>(...)`、泛型返回类型（如 `Task<int>`）、默认参数（`string b = "x"`，遵循“默认参数必须在后”的排序校验）、**元组返回类型**（`(int, int)`、命名元组、多行元组、嵌套元组 `((int, int), string)`、`Task<(int, int)>` 等）。已知不支持（安全失败为 `not-a-function`）：`where T : ...` 泛型约束、表达式体成员（`=> ...`）、构造器与析构器、`record` / `record struct` / `record class`、带参数列表的类型声明（C# 12 主构造器 `class/struct/interface/enum Foo(...)`）、`delegate` 委托声明、显式接口实现（`IFoo.Bar(...)`）、索引器/属性/运算符声明；**括号前缀按结构判定**——尖括号外层（generic 深度 0）不出现圆括号，唯一例外是整个前缀恰好是一个完整的圆括号组且外层组内有顶层逗号（元组）；因此 `(Foo)`、`(Dictionary<int, string>)`、`(ValueTuple<int, int>)`、`((int, int))` 后接调用、`count + (int)Compute(3)`、`(Foo)Bar(1) + Other(2)`、`c ? (Foo)Bar(1) : b` 等强转/表达式均拒绝，而 `Task<(int, int)>`（括号在尖括号内）与 `(Dictionary<int, string>, List<int>)` 等合法元组保留 |
+| **基础支持（已测试）** | Dart | 返回类型在参数前（如 `Future<int>`）、参数列表后的 `async` / `async*` / `sync*` 再进入函数体；普通方法签名改名/重排/改返回类型（含普通 `static` 方法、泛型方法）。已知不支持（均安全失败为 `not-a-function`）：箭头函数体（`=>`，含 `async =>`）；命名参数组 `{...}` 与可选位置参数组 `[...]`（以及内部使用这些括号的函数类型/record 参数）；构造器（`A(...)`、`A.named(...)`、`const`/`factory`/`external` 形式）；新式 `typedef X = ... Function(...)`；getter/setter；带 `@` 注解/metadata 的方法以及 `external`/`abstract` 方法声明；运算符声明 |
+| **暂不支持（已从激活语言移除）** | Rust、Kotlin、Swift、Go、PHP、Python | 不再出现在 `activationEvents`，打开面板会明确提示“暂不支持该语言”，不会用错误的通用解析生成非法原型或改写代码 |
+
+### Java / C# / Dart 边界说明
+
+- 这三种语言共用 C 风格 `Type name` 形参拼写，但方法前导修饰符、注解/特性与 `throws` 均为语言专属处理；
+  C/C++/TS/JS 的既有行为不变（前置词表与后缀分类按语言分派）。
+- 面板只替换返回类型本身：前导修饰符、注解/特性与 `throws` 子句保留在原位；返回类型在参数前的语言支持编辑返回类型。
+- Java / Dart 没有默认参数值（添加参数时必须提供调用处实参）；C# 支持默认参数并会校验默认参数必须排在必填参数之后。
+- 语言服务器语义校验（`semanticCheck`）对这三种语言同样生效，但准确度取决于对应语言服务器是否提供 definition provider。
 
 ### C/C++ 复杂声明
 
@@ -221,6 +269,9 @@ Function_shift
   循环与深度截断带可读标记。
 - 复杂声明支持改名、改参数名、重排参数与普通参数改类型；函数指针形参作为一个完整 chunk 原子移动，
   内部 `(StageCallback, int)` 的逗号绝不会被当成外层分隔符；返回类型只读，编辑后重新解析校验。
+- 模板类外定义限定符：`int Box<T>::get(int i)`、`ns::Box<std::vector<T>>::get(int i)` 与构造器 `Box<T>::Box(int i)`
+  可正常解析并编辑；只有「无返回类型且限定名末段与函数名相同」（如 `Foo::Foo(...)`、`ns::Foo::Foo(...)`）
+  才识别为构造器，`Math::add(5, 6)` 等静态限定调用不再被误判为伪构造器声明。
 - 多层嵌套会递归展开为层级树（最多 12 层 / 240 个节点，超出部分截断）。
 
 没有完整建模、会降级而不是乱改的情况：
@@ -237,13 +288,41 @@ Function_shift
   与唯一路径后缀解析；不解析宏 include、传递 include、`#if` 分支或构建系统包含路径），以及静态、相对路径的
   TS/JS ES `import`/`export`（扩展名/`index` 回退与 `.js` → `.ts/.tsx/.d.ts/.mts/.cts` 映射；不解析 `tsconfig`
   路径别名、裸包名、`require`、动态 `import()`、命名空间导入的值改写与默认再导出链路）。配对文件里同名但签名
-  不同的声明保持原样并提示；跨文件仍按同签名与模块图做文本级匹配，不接入 LSP。
+  不同的声明保持原样并提示；跨文件仍按文本级同签名与模块图匹配，**不会用 LSP 生成编辑或发现新调用处**。
+  语义校验通过 `vscode.executeDefinitionProvider` 只读确认每个已发现的调用处指向的声明，准确度取决于是否存在
+  可用的语言服务器（没有语言服务器时所有站点为“未验证”，`filter` 模式不会自动排除任何调用处）。
+- **语义校验的边界**：只比较 definition provider 返回的位置与“活动声明/同步声明/配对声明”名区间是否重叠；
+  重载或同名方法可能返回多条位置，命中任一接受范围即视为 `语义`；同文件原型+定义与 C/C++ 直接 `#include` 配对
+  头文件声明已纳入接受范围，但更远的头文件转发、构建系统 include 路径仍会显示为 `未验证`。
+  每个请求受 `semanticTimeoutMs` 限制，连续 8 次超时后熔断为 `未验证`；`filter` 模式应用前最多等待
+  `semanticTimeoutMs`，超时则按用户当前勾选继续（不会无限阻塞）并在诊断日志记录。
 - 同文件新增带默认值的参数时不会在多个声明里重复写默认值：默认值写在当前编辑的声明上，其它同签名
   声明以必填形式加入；如果这样会违反它们的默认参数顺序（例如其它声明已有默认值），会报错并拒绝应用，
   不会猜测默认值该分配给哪一处声明。
-- 调用处按「函数名 + 实参个数」匹配；同名重载或另一个类的同名方法可能被一起改写（包括其它文件），
-  应用前请核对预览与置信度。
-- 工作区扫描默认上限 120 个文件 / 300 处调用 / 2 MB（可用 `signatureRefactor.scanMaxFiles` / `scanMaxSites` / `scanMaxFileSizeKB` 调整）；超出时提示“部分文件未检查”，避免打开面板就扫全仓库。
+- 调用处按「函数名 + 实参个数」匹配；同名重载或另一个类的同名方法可能被一起改写（包括其它文件）。
+  语义校验能降低误改风险（默认只提示，`filter` 自动排除 `mismatch`），但 `未验证` 站点仍需结合预览与置信度人工核对。
+- Java / C# / Dart 只解析上表列出的基础函数/方法形态；未列入的声明形态（Java 的 `record` 等带括号头类型声明，
+  C# 的 `record`/主构造器/`delegate`/`where`/表达式体/析构器，Dart 的箭头体/命名与可选参数组/构造器/`factory`/新式
+  `typedef`/getter/setter/注解声明等）在解析层统一安全失败为 `not-a-function`，不会生成非法原型或猜测性编辑。
+  已移除的 Rust / Kotlin / Swift / Go / PHP / Python 不再解析或改写。
+- 解析层会过滤明显的伪声明，使其不进入 `listDeclarations` / QuickPick：C++ 构造初始化列表尾项（`Foo::Foo(int a) : x(a), y(0)`
+  中的 `y(0)`）、Java/Dart 带参枚举常量（`SMALL(10), LARGE(20)`、enhanced enum `blue(...)`）、Java `assert check(1)`、
+  Dart 顶层箭头函数体（`int twice(int x) => helper(x);` 中的 `helper(x)` 不会把 `=>` 前缀当返回类型）、
+  Java 返回类型前缀含任意括号的强转/表达式（`base + (int) foo(1)`、`c ? (Foo) f() : b`、`(List<String>) get(1)`；注解里的
+  括号先剥离）、C# 括号前缀的结构判定：尖括号外层出现括号时，仅整个前缀为带顶层逗号的完整元组组才允许
+  （`(int, int)`、命名/多行/嵌套元组、`Task<(int, int)>` 保留；`(Foo)`、`(Dictionary<int, string>)`、`(ValueTuple<int, int>)`、
+  `((int, int))` 后接调用、`count + (int)Compute(3)`、`(Foo)Bar(1) + Other(2)`、`c ? (Foo)Bar(1) : b` 拒绝）、
+  析构器，以及实参为字面量/表达式的 C++ 变量括号初始化（如 `Widget w(1, 2)`、`Widget w("x")`、`Widget w(a + b)`）。
+  枚举内的普通方法（Java/Dart）仍可正常编辑。**例外**：C++ most vexing parse 形式（如 `Widget w(x);`、
+  `Widget w(a * b);`、`Widget w();`）在语法上无法与函数声明区分，仍可能被当作无名参数原型出现在声明列表/QuickPick 中，
+  使用前请核对原型摘要。
+- 调用处灯泡基于文本名称 + 实参个数定位：`s.foo(1)` / `p->foo(1)` / `this.bar(1)` 等成员调用可能指向同文件同名自由函数
+  （TS/JS 的 `obj.run(1)` / `this.mul(...)` 与 C++ 类方法调用仍有用）；`ns::foo(1)` 会指向命名空间限定声明。
+  应用前请核对灯泡标题与面板原型，必要时改用声明处灯泡或把光标放到声明上；重载调用在另一重载函数体内时，
+  会先按实参个数匹配兄弟重载，再回退到外层函数体。
+- 跨文件扫描默认上限 120 个文件 / 300 处调用 / 2 MB（可用 `signatureRefactor.scanMaxFiles` / `scanMaxSites` /
+  `scanMaxFileSizeKB` 调整）；候选文件先排序再截断，超出时提示“部分文件未检查”，避免打开面板就扫全仓库。
+  截断顺序只对同一候选集合确定；匹配文件超过 `fileLimit + 1` 时由 `findFiles` 决定返回的子集。
 - 跨文件重命名在未配对文件中只重写 `name(...)` 形式的调用 token，不改 `&name`、函数指针赋值等其它出现处；
   配对文件也只同步声明与 `import`/`export` 绑定（命名空间导入、默认导入与 type-only 导入不改）。
 - 文本级实现不会改注释和字符串里的文字，也无法区分 `Other::name(...)` 这类同名但不同类的成员函数。
@@ -259,14 +338,17 @@ Function_shift
 ## 配置项
 
 所有配置都在 `settings.json` 或「设置 → 搜索 `signatureRefactor`」里修改，**保存后立即生效**；
-已打开的小窗会即时刷新字体、配色、文案、长按时间与预览条数，开关跨文件扫描会立即开始或停止扫描。
+已打开的小窗会即时刷新字体、配色、文案、长按时间与预览条数，开关跨文件扫描会立即开始或停止扫描；
+切换 `semanticCheck` 或 `semanticTimeoutMs` 会立即重跑语义校验任务（`off` 时清空标签），而 `maxImpactItems` 只影响预览条数。
 
 ### 行为
 
 | 配置 | 默认 | 说明 |
 | --- | --- | --- |
 | `signatureRefactor.longPressMs` | `200` | 长按多少毫秒后进入拖动状态（120–2000） |
-| `signatureRefactor.maxImpactItems` | `20` | 最多列出多少条调用处预览（`0` = 全部） |
+| `signatureRefactor.maxImpactItems` | `20` | 最多列出多少条调用处**预览**（`0` = 全部）；仅限制预览列表长度，语义置信度检查始终覆盖全部调用处 |
+| `signatureRefactor.semanticCheck` | `"hint"` | 调用处语义校验模式：`off` = 不发定义请求、不显示标签；`hint` = 仅显示“语义 / 未验证 / 不匹配”提示，不改变勾选；`filter` = 自动取消并锁定“不匹配”的调用处，应用时宿主端强制同一规则 |
+| `signatureRefactor.semanticTimeoutMs` | `1500` | 单个语言服务器 definition 请求的超时时间，也是 `filter` 模式应用前等待语义结果的最长时间（毫秒，200–10000） |
 | `signatureRefactor.applyRecursivelyToCalls` | `true` | 关闭后只改函数声明本身，不动调用处 |
 | `signatureRefactor.crossFileCallSites` | `true` | 打开面板后扫描工作区，把其它文件中的调用处以及配对声明、`import`/`export` 绑定也纳入预览/应用；关闭后只改当前文件 |
 | `signatureRefactor.scanMaxFiles` | `120` | 工作区扫描最多打开多少个候选文件（1–2000） |
@@ -334,6 +416,10 @@ VS Code 的**全局**字体、界面语言和全局颜色主题由 VS Code 自�
 - 打开面板时，若未关闭 `signatureRefactor.crossFileCallSites` 且有工作区，会在内存中读取工作区内的
   同语言源文件来查找调用处，并解析 `#include` 配对声明与 `import`/`export` 模块绑定；不写入、不上传，关闭面板即释放。只有点击「应用修改」后，才会通过
   VS Code 的 `WorkspaceEdit` 写入受影响的文件。关闭该设置后只读取当前编辑器。
+- 语义校验模式不是 `off` 时，扩展会通过 VS Code 内置命令 `vscode.executeDefinitionProvider` 向当前语言的
+  语言服务器查询调用处的定义位置（仅本地进程内通信，扩展本身不发网络请求）。`off` 模式完全不发送这些请求。
+- 诊断日志通过 VS Code Output 通道保存在本地，只包含结构化计数与耗时摘要，不包含源码、参数名、函数体或文件路径；
+  扩展不做遥测、不上传日志，也不额外持久化数据。
 - 配置项由 VS Code 的 settings 机制保存在本地，扩展不额外持久化用户数据。
 - **工作区信任**：manifest 显式声明 `capabilities.untrustedWorkspaces.supported = false` 与
   `capabilities.virtualWorkspaces.supported = false`（附中英文说明），在不受信任的工作区或虚拟工作区中
@@ -379,8 +465,8 @@ npm run build         # esbuild → dist/extension.js 与小窗 media/panel.js
 VS Code 自带的扩展宿主进程中，用户不需要安装 Node.js。
 
 ```bash
-npm test              # 237 个 node:test 用例：解析器、嵌套声明符、typedef 展开与提取、按字段编辑安全、注释归属与渲染后校验、删除/新增参数、同文件多声明同步、C/C++ #include 配对、TS/JS import/export 绑定同步、信任层与置信度、跨文件调用计划、并发池/扫描上限/diff 缓存/配置清洗/VSIX 一致性、manifest 语言/能力/Node 版本/打包路径与发布元数据一致性、i18n、宿主端到端
-npm run test:ui       # 先构建小窗，再跑 269 项无头浏览器检查：59 项交互 + 15 项 typedef + 24 项删除 + 49 项跨文件 + 31 项新增参数（C++/Java）+ 42 项 320/400/640px 响应式 + 29 项复杂声明 + 20 项带注释的嵌套参数重排（需要 Edge/Chrome/Chromium 或 UI_BROWSER_PATH）
+npm test              # 281 个 node:test 用例：解析器（含 Java/C#/Dart 基础支持、安全失败栅栏、伪声明过滤、unsupported-language）、嵌套声明符、typedef 展开与提取、按字段编辑安全、注释归属与渲染后校验、删除/新增参数、同文件多声明同步、C/C++ #include 配对、TS/JS import/export 绑定同步与排除别名回退、语义置信度（超时/熔断/全局占槽 ≤4 并发闸门（等待受超时/取消约束，底层超时调用可能残留）/同文件与配对声明接受范围/filter 强制）、QuickPick 回退与 Code Action、重载定位、跨文件调用计划、并发池/同一候选集合内的确定性扫描/进度/上限/diff 缓存/配置清洗/VSIX 一致性、状态栏与诊断日志、manifest 语言/能力/Node 版本/新设置/打包路径与发布元数据一致性、i18n、宿主端到端
+npm run test:ui       # 先构建小窗，再跑 301 项无头浏览器检查：59 项交互 + 15 项 typedef + 24 项删除 + 49 项跨文件 + 31 项新增参数（C++/Java）+ 42 项 320/400/640px 响应式 + 29 项复杂声明 + 20 项带注释的嵌套参数重排 + 32 项语义校验三模式（需要 Edge/Chrome/Chromium 或 UI_BROWSER_PATH）
 npm run typecheck     # tsc --noEmit + checkJs（tsconfig.json）
 npm run lint          # ESLint（eslint.config.mjs，核心/宿主含 @typescript-eslint/no-floating-promises）
 npm run build         # esbuild：dist/extension.js + media/panel.js
@@ -423,15 +509,16 @@ src/
       planner.js       单文件（含同文件多声明同步）/ 跨文件编辑计划总装
       verify.js        渲染后校验、预览与统计
   host/
-    config.js          读取并清洗 signatureRefactor.* 配置（扫描上限、颜色、字体、枚举）
+    config.js          读取并清洗 signatureRefactor.* 配置（扫描上限、语义模式/超时、颜色、字体、枚举）
     session.js         文档 ↔ 计划的会话层（含重新定位函数、按内容指纹缓存 mask）
     task-pool.js       有界并发池（默认 4 / 上限 8，保序 + 协作取消）
-    workspace-calls.js 工作区扫描（预过滤、语言族过滤、C/C++ #include 与 TS/JS 相对模块解析和配对、可配置上限、mtime 快照）
-    confidence.js      调用点置信度（单文件 + 跨文件定义比对，有界并发，纯提示）
+    workspace-calls.js 工作区扫描（预过滤、语言族过滤、确定性排序、进度回调、C/C++ #include 与 TS/JS 相对模块解析和配对、可配置上限、mtime 快照）
+    confidence.js      调用点语义置信度（单文件 + 跨文件 definition 比对；单请求超时 + 连续 8 次超时熔断；模块级全局并发闸门保证跨 resolver/跨代同一时刻占槽或被等待的 definition 请求 ≤ 4，等待槽位也受超时/取消约束；已超时底层调用无法取消、可能短暂残留，受熔断限制；接受同文件/配对声明的同步范围；返回 items + stats）
+    log.js             本地诊断 Output 通道（懒创建、结构化英文摘要、不含源码/路径、无遥测）
     diff.js            虚拟文档整文件 diff（支持多文件拼接，40 条内容缓存淘汰）
-    remote.js          跨文件扫描控制器（扫描、声明/模块绑定配对计划、应用前复核、置信度、取消令牌）
-    code-actions.js    「编辑函数签名」Code Action
-    panel.js           webview 面板、消息处理、应用编辑（本地 + 跨文件原子提交）
+    remote.js          跨文件扫描控制器（状态栏进度、扫描日志、声明/模块绑定配对计划、应用前复核、取消令牌与清理）
+    code-actions.js    声明处与调用处的「编辑函数签名」Code Action（轻量 analyzeAt，调用处精确指向声明）
+    panel.js           webview 面板、QuickPick 回退、语义置信度编排与 filter 应用强制、消息处理、应用编辑（本地 + 跨文件原子提交）
   webview/
     html.js            HTML 外壳（CSP nonce + 内嵌 bootstrap JSON + data-i18n）
     client/            小窗交互源码（ES modules，共享 context/dom）
@@ -453,14 +540,14 @@ media/
 test/
   core.test.js         解析与编辑计划单测
   host.test.js         用假 vscode 模块跑完整「命令 → 面板 → 应用 / 配置热更新」链路
-  p3-units.test.js     并发池、工作区扫描上限/截断/取消、C/C++ include 配对与 TS/JS 模块解析、置信度并发、diff 虚拟文档与缓存、配置清洗、VSIX 与 .vscodeignore 一致性
-  modules.test.js      #include 解析、import/export 解析、模块绑定改名/别名回退/重导出传播、跨文件声明适配
+  p3-units.test.js     并发池、工作区扫描排序/进度/上限/截断/取消、C/C++ include 配对与 TS/JS 模块解析、置信度并发/全局占槽 ≤4 闸门/槽位等待超时与取消/超时熔断/接受范围、diff 虚拟文档与缓存、配置清洗、VSIX 与 .vscodeignore 一致性
+  modules.test.js      #include 解析、import/export 解析、模块绑定改名/别名回退/重导出传播、排除调用处的别名回退、跨文件声明适配
   manifest.test.js     manifest 语言集合与 LANGUAGE_IDS 一致性、capabilities 显式声明与本地化、engines.node、固定版本 vsce 打包/发布路径
   temp.js              测试用系统临时目录创建与退出清理（bundle / 打包产物）
   i18n.test.js         语言解析、字典完整性、核心层消息随语言切换
   fixtures.js          fixture 读取助手
   fixtures/c/          C 复杂声明 / typedef / 注释回归样本（fn-pointer-return、nested-comments、typedef-*）
-  fake-vscode.js       vscode API 的替身（带真实 offset/position 换算）
+  fake-vscode.js       vscode API 的替身（带真实 offset/position 换算、状态栏/Output 通道/QuickPick 记录）
 scripts/
   build.mjs            esbuild 打包扩展与 webview（dist/extension.js + media/panel.js）
   package.mjs          封装本地固定版本的 @vscode/vsce 生成 .vsix（支持 --out）
@@ -475,6 +562,7 @@ scripts/
   test-add-webview.mjs       新增形参草稿与调用处实参 chip（C++/Java）
   test-complex-webview.mjs  复杂声明面板：只读返回类型 + 可编辑名称/参数
   test-comment-webview.mjs  带注释的嵌套形参重排：面板交互 + 宿主渲染代码逐项核对
+  test-semantic-webview.mjs 语义校验三模式：hint 不改勾选、filter 自动取消并锁定 + 载荷含自动排除、切回 hint 释放自动项保留手动项、全未验证提示、off 隐藏标签
   make-icon.py         用 Pillow 生成 256px 图标
 docs/
   release-audit.md     发布前 UI/UX 审计记录
@@ -504,7 +592,7 @@ eslint.config.mjs      ESLint flat config（核心/宿主类型感知校验 + �
 
 1. 在 [Marketplace 发布者管理页](https://marketplace.visualstudio.com/manage) 创建发布者（ID 需与 `package.json` 的 `publisher` 一致）。
 2. 在该发布者的 **Trusted Publishing** 页面创建策略：Repository owner = `jysswmq`，Repository = `signature-refactor`，Workflow = `publish.yml`。
-3. 推送 tag，例如 `git tag v0.6.1 && git push origin v0.6.1`（版本号与 `package.json` 一致）。
+3. 推送 tag，例如 `git tag v0.7.0 && git push origin v0.7.0`（版本号与 `package.json` 一致）。
 4. `.github/workflows/publish.yml` 的 test job（Node 22）会运行 `npm ci` / `npm run typecheck` / `npm run lint` /
    `npm test` / `npm run build` / `npm run test:ui`；release job 用 `npm run vsix`（与本地共用固定版本的
    `@vscode/vsce`）构建并生成 `.vsix` 附加到 GitHub Release，然后用同一个本地 vsce 执行

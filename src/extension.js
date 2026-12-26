@@ -8,6 +8,7 @@ import {
 import { readConfig, CONFIG_SECTION } from './host/config.js';
 import { registerPreviewSupport } from './host/diff.js';
 import { registerSignatureCodeActions } from './host/code-actions.js';
+import { initLogChannel, showLog } from './host/log.js';
 import { resolveLocale, setLocale, t } from './i18n.js';
 
 /**
@@ -16,12 +17,17 @@ import { resolveLocale, setLocale, t } from './i18n.js';
 export function activate(context) {
   const config = readConfig();
   setLocale(resolveLocale(config.language, appLanguage()));
+  initLogChannel(context);
   registerPreviewSupport(context);
   registerSignatureCodeActions(context);
 
-  const command = vscode.commands.registerCommand('signatureRefactor.open', async () => {
+  const command = vscode.commands.registerCommand('signatureRefactor.open', async (arg) => {
     try {
-      await openRefactorPanel(context);
+      const target =
+        arg && typeof arg === 'object' && !Array.isArray(arg)
+          ? { uri: arg.uri, offset: arg.offset }
+          : undefined;
+      await openRefactorPanel(context, target ? { target } : {});
     } catch (error) {
       const message = error && error.message ? error.message : String(error);
       console.error('[signature-refactor]', error);
@@ -55,7 +61,16 @@ export function activate(context) {
     },
   );
 
-  context.subscriptions.push(command, structureCommand, extractCommand);
+  const outputCommand = vscode.commands.registerCommand('signatureRefactor.showOutput', () => {
+    try {
+      showLog(true);
+    } catch (error) {
+      const message = error && error.message ? error.message : String(error);
+      vscode.window.showErrorMessage(t('host.error.unexpected', { message }));
+    }
+  });
+
+  context.subscriptions.push(command, structureCommand, extractCommand, outputCommand);
 
   // Font, language and colour settings are applied live: the webview receives
   // a `settings` message from the panel layer and updates its CSS variables and

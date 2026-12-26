@@ -20,6 +20,9 @@ export const TYPEDEF_EXTRACT_PROMPTS = ['always', 'never'];
 /** Accepted values of `signatureRefactor.typedefPlacement`. */
 export const TYPEDEF_PLACEMENTS = ['top', 'declaration'];
 
+/** Accepted values of `signatureRefactor.semanticCheck`. */
+export const SEMANTIC_CHECKS = ['off', 'hint', 'filter'];
+
 const HEX_COLOR = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
 
 function clampNumber(value, min, max, fallback) {
@@ -54,6 +57,8 @@ function pickEnum(value, allowed, fallback) {
  * @property {number} scanMaxSites     workspace scan call-site cap (1..10000)
  * @property {number} scanMaxFileSizeKB skip files larger than this (64..65536)
  * @property {number} scanTimeoutMs    how long apply waits for a running scan (500..60000)
+ * @property {'off'|'hint'|'filter'} semanticCheck call-site semantic verification mode
+ * @property {number} semanticTimeoutMs per-request and apply-wait semantic timeout (200..10000)
  * @property {string} fontFamily      empty = VS Code UI font
  * @property {number} fontSize        px, 9..32
  * @property {string} codeFontFamily  empty = VS Code editor font
@@ -85,6 +90,10 @@ export function readConfig() {
     ),
     scanTimeoutMs: Math.round(
       clampNumber(settings.get('scanTimeoutMs', 5000), 500, 60000, 5000),
+    ),
+    semanticCheck: pickEnum(settings.get('semanticCheck', 'hint'), SEMANTIC_CHECKS, 'hint'),
+    semanticTimeoutMs: Math.round(
+      clampNumber(settings.get('semanticTimeoutMs', 1500), 200, 10000, 1500),
     ),
     fontFamily: cleanFamily(settings.get('fontFamily', '')),
     fontSize: clampNumber(settings.get('fontSize', 13), 9, 32, 13),

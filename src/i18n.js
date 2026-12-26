@@ -24,6 +24,12 @@ const STRINGS = {
     /* ---------------- host messages ---------------- */
     'host.error.unexpected': 'Signature Refactor failed: {message}',
     'host.warn.noEditor': 'Open a file and place the cursor on a function name first.',
+    'host.warn.noDeclarations': 'No editable function declarations were found in the current file.',
+    'host.quickPick.title': 'Edit a function signature',
+    'host.quickPick.placeholder': 'Select the function declaration to refactor',
+    'host.quickPick.line': 'Line {line}',
+    'host.statusBar.scanning': 'Signature Refactor: scanning workspace…',
+    'host.statusBar.scanningTooltip': 'Scanning workspace files for cross-file call sites',
     'host.error.parse': 'Failed to parse the function signature: {message}',
     'host.warn.relocateFailed': 'The document changed and the function can no longer be located. Reopen the panel.',
     'host.error.noEdit': 'Could not produce an edit',
@@ -63,6 +69,7 @@ const STRINGS = {
     'host.warn.remotePlan':
       'Changes in {count} file(s) could not be planned and were left unchanged. Apply was cancelled.',
     'codeAction.editSignature': 'Edit function signature (rename / reorder parameters)…',
+    'codeAction.editCalledSignature': 'Edit the signature of `{name}`…',
     'host.notice.relocateFailed':
       'The document changed and the function can no longer be located. Close and reopen the panel.',
     'host.warn.linkedDeclarations':
@@ -220,6 +227,11 @@ const STRINGS = {
     'impact.confidence.mismatch': 'mismatch',
     'impact.confidence.mismatch.title':
       'The language server resolved this call to a different declaration. Uncheck it if it is unrelated.',
+    'impact.confidence.autoExcluded': 'Semantic mismatch: excluded by the semantic filter',
+    'impact.confidence.autoExcludedAria':
+      '{call} (line {line}): semantic mismatch, excluded and locked by the semantic filter',
+    'impact.confidence.noServer':
+      'The language server returned no definitions, so semantic filtering was not applied.',
     'impact.more': '{count} more not shown…',
     'impact.remote.title': 'Calls in other files',
     'impact.remote.count': '{files} file(s) · {sites} call(s)',
@@ -265,6 +277,8 @@ const STRINGS = {
       'Place the cursor on the function name, e.g. the `function` in `void function(int a, int b)`.',
     'core.cursor.notFunction':
       'Could not parse “{word}” as a function declaration. Place the cursor on a function declaration or definition.',
+    'core.cursor.unsupportedLanguage':
+      'Language “{lang}” is not supported by Signature Refactor. Supported languages: C/C++, TypeScript/JavaScript, Java, C# and Dart.',
     'core.cursor.memberPointer': 'Pointer-to-member declarators (T C::*) are not supported yet.',
     'core.cursor.decltypeType': 'decltype(...) / typeof(...) types are not supported yet.',
     'core.cursor.unbalancedDeclarator':
@@ -396,6 +410,12 @@ const STRINGS = {
     /* ---------------- host messages ---------------- */
     'host.error.unexpected': 'Signature Refactor 出错了：{message}',
     'host.warn.noEditor': '请先打开一个文件，并把光标放在函数名上。',
+    'host.warn.noDeclarations': '当前文件里没有可编辑的函数声明。',
+    'host.quickPick.title': '选择要重构的函数',
+    'host.quickPick.placeholder': '选择要编辑签名的函数声明',
+    'host.quickPick.line': '第 {line} 行',
+    'host.statusBar.scanning': 'Signature Refactor: 正在扫描工作区…',
+    'host.statusBar.scanningTooltip': '正在扫描工作区中的跨文件调用处',
     'host.error.parse': '解析函数原型时出错：{message}',
     'host.warn.relocateFailed': '文档已被修改，无法再定位到这个函数。请重新打开面板。',
     'host.error.noEdit': '无法生成修改',
@@ -434,6 +454,7 @@ const STRINGS = {
     'host.warn.remotePlan':
       '{count} 个文件中的修改无法生成，已保持原样；本次应用已取消。',
     'codeAction.editSignature': '编辑函数签名（重命名 / 重排参数）…',
+    'codeAction.editCalledSignature': '编辑 `{name}` 的签名…',
     'host.notice.relocateFailed': '文档已被修改，无法再定位到这个函数。请关闭面板后重新打开。',
     'host.warn.linkedDeclarations': '本文件有 {count} 处同签名声明，修改会自动同步到这些声明。',
     'host.warn.multipleDeclarations':
@@ -579,6 +600,10 @@ const STRINGS = {
     'impact.confidence.mismatch': '不匹配',
     'impact.confidence.mismatch.title':
       '语言服务器把此调用指向了其他声明；如果它并不相关，请取消勾选。',
+    'impact.confidence.autoExcluded': '语义不匹配：已按语义过滤排除',
+    'impact.confidence.autoExcludedAria':
+      '{call}（第 {line} 行）：语义不匹配，已按语义过滤排除并锁定',
+    'impact.confidence.noServer': '语言服务器未返回定义，未应用语义过滤。',
     'impact.more': '还有 {count} 处未显示…',
     'impact.remote.title': '其它文件中的调用处',
     'impact.remote.count': '{files} 个文件 · {sites} 处调用',
@@ -623,6 +648,8 @@ const STRINGS = {
     'core.cursor.placeOnName': '请把光标放在函数名上（例如 void function(int a, int b) 中的 function）。',
     'core.cursor.notFunction':
       '没能把 “{word}” 解析成函数声明。请把光标放在函数声明或定义的函数名上。',
+    'core.cursor.unsupportedLanguage':
+      'Signature Refactor 暂不支持 “{lang}” 语言。当前支持：C/C++、TypeScript/JavaScript、Java、C# 与 Dart。',
     'core.cursor.memberPointer': '暂不支持成员指针声明符（T C::*）。',
     'core.cursor.decltypeType': '暂不支持 decltype(...) / typeof(...) 类型。',
     'core.cursor.unbalancedDeclarator': '“{word}” 周围的声明符括号不匹配，无法解析。',

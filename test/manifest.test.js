@@ -82,6 +82,45 @@ test('packaging and release workflow share the pinned local vsce', () => {
   assert.ok(!workflow.includes('actions/setup-node@v5'));
 });
 
+test('manifest exposes semantic settings and the diagnostics command with localized strings', () => {
+  const props = pkg.contributes.configuration.properties;
+  const semantic = props['signatureRefactor.semanticCheck'];
+  assert.deepEqual(semantic.enum, ['off', 'hint', 'filter']);
+  assert.equal(semantic.default, 'hint');
+  assert.equal(semantic.scope, 'window');
+  assert.equal(semantic.enumDescriptions.length, 3);
+  const timeout = props['signatureRefactor.semanticTimeoutMs'];
+  assert.equal(timeout.type, 'number');
+  assert.equal(timeout.default, 1500);
+  assert.equal(timeout.minimum, 200);
+  assert.equal(timeout.maximum, 10000);
+  assert.equal(timeout.scope, 'window');
+  const command = pkg.contributes.commands.find(
+    (entry) => entry.command === 'signatureRefactor.showOutput',
+  );
+  assert.ok(command);
+  assert.equal(command.category, 'Signature Refactor');
+  assert.equal(command.title, '%command.showOutput.title%');
+  assert.ok(!pkg.keywords.includes('python'), 'unsupported languages are not advertised as keywords');
+
+  const placeholders = [
+    semantic.description,
+    ...semantic.enumDescriptions,
+    timeout.description,
+    command.title,
+  ];
+  for (const placeholder of placeholders) {
+    assert.match(placeholder, /^%.+%$/);
+    const key = placeholder.slice(1, -1);
+    for (const [locale, nls] of [['en', nlsEn], ['zh-cn', nlsZh]]) {
+      assert.equal(typeof nls[key], 'string', `${locale} has ${key}`);
+      assert.ok(nls[key].trim().length > 0, `${locale} ${key} is non-empty`);
+    }
+  }
+  assert.ok(nlsEn['config.maxImpactItems.description'].includes('preview'));
+  assert.ok(nlsZh['config.maxImpactItems.description'].includes('预览'));
+});
+
 test('release metadata matches the current package version', () => {
   assert.match(pkg.version, /^\d+\.\d+\.\d+$/);
   assert.equal(lock.version, pkg.version, 'package-lock root version matches package.json');

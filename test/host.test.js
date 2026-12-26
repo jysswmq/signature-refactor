@@ -4,7 +4,7 @@ import { build } from 'esbuild';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { FakeDocument, Range, Uri, fireConfigurationChange, host, resetHost } from './fake-vscode.js';
+import { FakeDocument, Range, StatusBarAlignment, Uri, fireConfigurationChange, host, resetHost } from './fake-vscode.js';
 import { readFixture } from './fixtures.js';
 import { analyzeText, toEdited } from '../src/host/session.js';
 import { createTempDir } from './temp.js';
@@ -138,6 +138,7 @@ test('opens a panel for a C++ function and boots the webview', async () => {
   assert.ok(fake.panel.webview.html.includes('"name":"combine"'), 'bootstrap state embedded');
   assert.ok(fake.panel.webview.html.includes('panel.css'));
   assert.ok(fake.panel.webview.html.includes('nonce-'), 'CSP nonce present');
+  assert.equal(fake.quickPickCalls, undefined, 'QuickPick is not opened when the cursor is on a function');
   assert.equal(fake.disposed, undefined, 'panel stays open');
 });
 
@@ -410,7 +411,7 @@ test('offers the signature refactor as a code action on the declaration', async 
   assert.match(actions[0].title, /编辑函数签名/);
 });
 
-test('no code action on call sites, whitespace, or unrelated identifiers', async () => {
+test('offers a call-site code action that targets its declaration', async () => {
   const { document, host: fake } = openOn(CPP_SOURCE, 'int combine');
   const registration = (fake.codeActionProviders || [])[0];
   const codeActionsAt = (offset) =>
@@ -422,7 +423,19 @@ test('no code action on call sites, whitespace, or unrelated identifiers', async
     );
 
   const callOffset = document.text.indexOf('combine(1, 2)');
-  assert.deepEqual(codeActionsAt(callOffset), [], 'call sites stay unadvertised');
+  const actions = codeActionsAt(callOffset);
+  assert.equal(actions.length, 1, 'call sites advertise the refactor');
+  assert.equal(actions[0].kind.value, 'refactor.rewrite');
+  assert.equal(actions[0].command.command, 'signatureRefactor.open');
+  assert.equal(actions[0].command.title, actions[0].title);
+  assert.match(actions[0].title, /编辑 `combine` 的签名/);
+  assert.equal(actions[0].command.arguments.length, 1);
+  assert.equal(actions[0].command.arguments[0].uri, document.uri.toString());
+  assert.equal(
+    actions[0].command.arguments[0].offset,
+    document.text.indexOf('int combine') + 'int '.length,
+    'arguments point at the declaration name, not the call site',
+  );
 
   const whitespace = document.text.indexOf('  int total');
   assert.deepEqual(codeActionsAt(whitespace), [], 'whitespace has no word');
@@ -437,6 +450,62 @@ test('no code action on call sites, whitespace, or unrelated identifiers', async
     { isCancellationRequested: true },
   );
   assert.deepEqual(cancelled, []);
+});
+
+test('call-site code actions stay precise for same-name overloads and open the right declaration', async () => {
+  const source = [
+    'int combine(int a);',
+    'int combine(int a, int b) {',
+    '  return a + b;',
+    '}',
+    'void use() {',
+    '  int x = combine(1, 2);',
+    '}',
+    '',
+  ].join('\n');
+  const { document, host: fake } = openOn(source, 'combine(1, 2)');
+  const registration = fake.codeActionProviders[0];
+  const callOffset = document.text.indexOf('combine(1, 2)');
+  const actions = registration.provider.provideCodeActions(
+    document,
+    new Range(document.positionAt(callOffset), document.positionAt(callOffset)),
+    {},
+    { isCancellationRequested: false },
+  );
+  assert.equal(actions.length, 1);
+  const declarationOffset = document.text.indexOf('int combine(int a, int b)') + 'int '.length;
+  assert.equal(actions[0].command.arguments[0].offset, declarationOffset);
+
+  await fake.commands.get('signatureRefactor.open')(...actions[0].command.arguments);
+  const boot = bootState(fake);
+  assert.equal(boot.name, 'combine');
+  assert.equal(boot.params.length, 2, 'the overload with two parameters is opened');
+  assert.equal(boot.params[0].name, 'a');
+  assert.equal(boot.params[1].name, 'b');
+});
+
+test('call-site actions and unsupported languages are handled by the Code Action provider', async () => {
+  resetHost();
+  const foreign = new FakeDocument({
+    text: 'fn add(a: i32) -> i32 { a }\n',
+    languageId: 'rust',
+    fileName: '/ws/lib.rs',
+  });
+  host.documents = [foreign];
+  host.activeTextEditor = { document: foreign, selection: { active: foreign.positionAt(0) } };
+  extension.activate(context);
+  const registration = host.codeActionProviders[0];
+  const actions = registration.provider.provideCodeActions(
+    foreign,
+    new Range(foreign.positionAt(0), foreign.positionAt(0)),
+    {},
+    { isCancellationRequested: false },
+  );
+  assert.deepEqual(actions, [], 'unsupported languages expose no refactor action');
+  assert.ok(
+    !registration.selector.some((filter) => filter.language === 'rust'),
+    'rust stays out of the provider selector',
+  );
 });
 
 test('code action title follows the configured locale', async () => {
@@ -545,7 +614,11 @@ test('warns when the cursor is not on a function', async () => {
   await host.commands.get('signatureRefactor.open')();
 
   assert.equal(host.panel, undefined, 'no panel for a non-function');
-  assert.ok((host.warningMessages || []).length > 0);
+  assert.equal(host.quickPickCalls, undefined, 'QuickPick is skipped when the file has no declarations');
+  assert.ok(
+    (host.warningMessages || []).some((message) => /没有可编辑的函数声明/.test(message)),
+    'the warning explains that no editable declaration exists',
+  );
 });
 
 test('works for TypeScript with types, rename and reorder', async () => {
@@ -2009,26 +2082,29 @@ test('maxImpactItems=0 means "all": previews and confidence include every call s
   assert.equal(validation.payload.stats.reorderedCalls, 25);
 });
 
-test('a positive maxImpactItems still caps previews and confidence requests', async () => {
+test('a positive maxImpactItems only caps previews; confidence still covers every call site', async () => {
   const { host: fake } = openWorkspace(MANY_CALLS_SOURCE, [], {
     config: { maxImpactItems: 3 },
   });
   await runCommand();
 
   const boot = bootState(fake);
-  assert.equal(boot.previews.length, 3);
+  assert.equal(boot.previews.length, 3, 'baseline previews respect maxImpactItems');
   const confidence = await waitForPosted(
     fake,
     'confidence',
     (message) => message.payload && message.payload.items.length > 0,
   );
-  assert.equal(confidence.payload.items.length, 3);
+  assert.equal(confidence.payload.items.length, 25, 'confidence is not capped by maxImpactItems');
+  assert.equal(confidence.payload.stats.total, 25);
+  assert.equal(confidence.payload.stats.semantic + confidence.payload.stats.mismatch + confidence.payload.stats.unverified, 25);
+  assert.equal((fake.definitionCalls || []).length, 25);
 
   await fake.messageHandler({ type: 'preview', edited: reorderEdited() });
-  assert.equal(lastValidation().payload.previews.length, 3);
+  assert.equal(lastValidation().payload.previews.length, 3, 'validation previews are capped');
 });
 
-test('changing maxImpactItems to 0 while the panel is open checks every call site', async () => {
+test('changing maxImpactItems only affects previews, not semantic checks', async () => {
   const { host: fake } = openWorkspace(MANY_CALLS_SOURCE, []);
   await runCommand();
   const initial = await waitForPosted(
@@ -2036,15 +2112,25 @@ test('changing maxImpactItems to 0 while the panel is open checks every call sit
     'confidence',
     (message) => message.payload && message.payload.items.length > 0,
   );
-  assert.equal(initial.payload.items.length, 20, 'default cap applies first');
+  assert.equal(initial.payload.items.length, 25, 'default preview cap does not cap confidence');
+  const definitionCalls = (fake.definitionCalls || []).length;
+  assert.equal(definitionCalls, 25);
 
   fireConfigurationChange({ maxImpactItems: 0 });
-  const expanded = await waitForPosted(
+  await flush();
+  const settings = await waitForPosted(
     fake,
-    'confidence',
-    (message) => message.payload && message.payload.items.length === 25,
+    'settings',
+    (message) => message.payload && message.payload.maxImpactItems === 0,
   );
-  assert.equal(expanded.payload.items.length, 25);
+  assert.equal(settings.payload.maxImpactItems, 0);
+  assert.equal((fake.definitionCalls || []).length, definitionCalls, 'no confidence refresh on maxImpactItems');
+  const confidenceMessages = (fake.posted || []).filter((message) => message.type === 'confidence');
+  assert.equal(confidenceMessages.length, 1, 'no extra confidence message');
+
+  await fake.messageHandler({ type: 'preview', edited: reorderEdited() });
+  assert.equal(lastValidation().payload.previews.length, 25);
+  assert.equal(lastValidation().payload.stats.reorderedCalls, 25);
 });
 
 test('refuses apply when the workspace scan failed instead of skipping other files', async () => {
@@ -2063,6 +2149,12 @@ test('refuses apply when the workspace scan failed instead of skipping other fil
     (message) => message.payload && message.payload.status === 'error',
   );
   assert.equal(failed.payload.error, 'search');
+  const localConfidence = await waitForPosted(
+    fake,
+    'confidence',
+    (message) => message.payload && message.payload.items.length === 2,
+  );
+  assert.equal(localConfidence.payload.items.length, 2, 'local confidence still resolves after a scan error');
 
   await fake.messageHandler({ type: 'apply', edited: reorderEdited() });
   assert.equal(document.text, CPP_SOURCE, 'the active file is left untouched');
@@ -2129,4 +2221,905 @@ test('releases the apply lock after a rejected request so a retry can proceed', 
   assert.equal(fake.applyEditCalls, 1, 'the retry is not blocked by a stuck lock');
   assert.match(document.text, /combine\(2, 1\)/);
   assert.equal(fake.disposed, true);
+});
+
+/* ------------------------------------------------------------------ */
+/* v0.7.0: QuickPick fallback and unsupported languages               */
+/* ------------------------------------------------------------------ */
+
+test('open falls back to QuickPick when the cursor is not on a declaration', async () => {
+  const source = [
+    'int combine(int a, int b) {',
+    '  return a - b;',
+    '}',
+    'int other(int value) { return value; }',
+    'int counter = 0;',
+    '',
+  ].join('\n');
+  resetHost();
+  const document = new FakeDocument({ text: source, languageId: 'cpp', fileName: '/ws/demo.cpp' });
+  host.documents = [document];
+  host.activeTextEditor = {
+    document,
+    selection: { active: document.positionAt(source.indexOf('counter')) },
+  };
+  host.quickPickHandler = (items) => items.find((item) => item.label.includes('other('));
+  extension.activate(context);
+  await host.commands.get('signatureRefactor.open')();
+
+  assert.ok(host.lastQuickPick, 'QuickPick opened');
+  assert.equal(host.lastQuickPick.options.matchOnDescription, true);
+  assert.equal(host.lastQuickPick.options.ignoreFocusOut, true);
+  assert.equal(host.lastQuickPick.options.title, '选择要重构的函数');
+  assert.equal(host.lastQuickPick.items.length, 2);
+  assert.ok(host.lastQuickPick.items[0].label.includes('combine'));
+  assert.match(host.lastQuickPick.items[0].label, /int combine\(int a, int b\)/);
+  assert.match(host.lastQuickPick.items[0].description, /第 1 行/);
+  assert.match(host.lastQuickPick.items[1].description, /第 4 行/);
+  const boot = bootState(host);
+  assert.equal(boot.name, 'other');
+  assert.equal(boot.params.length, 1);
+  assert.equal(boot.params[0].name, 'value');
+  assert.equal(host.panel.title, '重构 other()');
+});
+
+test('cancelling the QuickPick opens no panel and shows no warning', async () => {
+  const source = [
+    'int combine(int a, int b) { return a - b; }',
+    'int other(int value) { return value; }',
+    'int counter = 0;',
+    '',
+  ].join('\n');
+  resetHost();
+  const document = new FakeDocument({ text: source, fileName: '/ws/demo.cpp' });
+  host.documents = [document];
+  host.activeTextEditor = {
+    document,
+    selection: { active: document.positionAt(source.indexOf('counter')) },
+  };
+  host.quickPickHandler = () => undefined;
+  extension.activate(context);
+  await host.commands.get('signatureRefactor.open')();
+
+  assert.equal(host.quickPickCalls.length, 1);
+  assert.equal(host.panel, undefined, 'no panel is created on cancel');
+  assert.equal(host.warningMessages, undefined, 'cancel is silent');
+  assert.equal(host.disposed, undefined);
+});
+
+test('QuickPick uses English labels and descriptions when the locale is en', async () => {
+  const source = [
+    'int combine(int a, int b) { return a - b; }',
+    'int other(int value) { return value; }',
+    'int counter = 0;',
+    '',
+  ].join('\n');
+  resetHost();
+  host.language = 'en';
+  host.config = { language: 'en' };
+  const document = new FakeDocument({ text: source, fileName: '/ws/demo.cpp' });
+  host.documents = [document];
+  host.activeTextEditor = {
+    document,
+    selection: { active: document.positionAt(source.indexOf('counter')) },
+  };
+  host.quickPickHandler = (items) => items[0];
+  extension.activate(context);
+  await host.commands.get('signatureRefactor.open')();
+
+  assert.equal(host.lastQuickPick.options.title, 'Edit a function signature');
+  assert.match(host.lastQuickPick.items[0].description, /Line 1/);
+  const boot = bootState(host);
+  assert.equal(boot.name, 'combine');
+});
+
+test('unsupported languages warn without QuickPick or Code Actions', async () => {
+  resetHost();
+  const source = 'pub fn add(a: i32, b: i32) -> i32 { a + b }\n';
+  const document = new FakeDocument({ text: source, languageId: 'rust', fileName: '/ws/lib.rs' });
+  host.documents = [document];
+  host.activeTextEditor = { document, selection: { active: document.positionAt(10) } };
+  extension.activate(context);
+  await host.commands.get('signatureRefactor.open')();
+
+  assert.equal(host.panel, undefined);
+  assert.equal(host.quickPickCalls, undefined, 'QuickPick is not offered for unsupported languages');
+  assert.ok(
+    (host.warningMessages || []).some(
+      (message) => message.includes('rust') && message.includes('暂不支持'),
+    ),
+    `warning mentions the unsupported language: ${JSON.stringify(host.warningMessages)}`,
+  );
+  const registration = host.codeActionProviders[0];
+  const actions = registration.provider.provideCodeActions(
+    document,
+    new Range(document.positionAt(10), document.positionAt(10)),
+    {},
+    { isCancellationRequested: false },
+  );
+  assert.deepEqual(actions, []);
+});
+
+test('a target argument opens the referenced declaration instead of the cursor', async () => {
+  const source = [
+    'int combine(int a, int b) { return a - b; }',
+    'int other(int value) { return value; }',
+    'int counter = 0;',
+    '',
+  ].join('\n');
+  resetHost();
+  const document = new FakeDocument({ text: source, fileName: '/ws/demo.cpp' });
+  host.documents = [document];
+  host.activeTextEditor = {
+    document,
+    selection: { active: document.positionAt(source.indexOf('counter')) },
+  };
+  extension.activate(context);
+  const otherOffset = source.indexOf('other');
+  await host.commands.get('signatureRefactor.open')({
+    uri: document.uri.toString(),
+    offset: otherOffset,
+  });
+  assert.ok(host.panel, 'panel exists');
+  assert.equal(bootState(host).name, 'other');
+
+  // A target for another document is ignored and the cursor is used instead.
+  resetHost();
+  host.documents = [document];
+  host.activeTextEditor = {
+    document,
+    selection: { active: document.positionAt(source.indexOf('combine')) },
+  };
+  extension.activate(context);
+  await host.commands.get('signatureRefactor.open')({
+    uri: 'file:///ws/other.cpp',
+    offset: otherOffset,
+  });
+  assert.ok(host.panel, 'panel opens from the cursor fallback');
+  assert.equal(bootState(host).name, 'combine');
+});
+
+/* ------------------------------------------------------------------ */
+/* v0.7.0: semantic confidence host orchestration                     */
+/* ------------------------------------------------------------------ */
+
+test('semanticCheck=off sends no definition requests and clears badges with empty results', async () => {
+  const { host: fake } = openWorkspace(CPP_SOURCE, [], { config: { semanticCheck: 'off' } });
+  await runCommand();
+  await flush();
+  await flush();
+
+  assert.equal(fake.definitionCalls, undefined, 'no definition requests are sent');
+  const local = (fake.posted || []).filter((message) => message.type === 'confidence');
+  const remote = (fake.posted || []).filter((message) => message.type === 'remoteConfidence');
+  assert.ok(local.length >= 1, 'an empty confidence message is sent');
+  assert.deepEqual(local[local.length - 1].payload.items, []);
+  assert.ok(remote.length >= 1);
+  assert.deepEqual(remote[remote.length - 1].payload.items, []);
+  assert.equal(bootState(fake).semanticCheck, 'off');
+});
+
+test('filter mode enforces mismatch exclusions host-side for local calls', async () => {
+  const { document, host: fake } = openWorkspace(CPP_SOURCE, [], {
+    config: { semanticCheck: 'filter' },
+  });
+  const declarationName = document.text.indexOf('int combine') + 'int '.length;
+  const secondCall = document.text.indexOf('combine(3, 4)');
+  fake.definitionHandler = (uri, position) => {
+    const offset = document.offsetAt(position);
+    if (offset === secondCall) {
+      return [
+        {
+          uri: document.uri,
+          range: new Range(document.positionAt(0), document.positionAt(0)),
+        },
+      ];
+    }
+    return [
+      {
+        uri: document.uri,
+        range: new Range(
+          document.positionAt(declarationName),
+          document.positionAt(declarationName + 'combine'.length),
+        ),
+      },
+    ];
+  };
+  await runCommand();
+  const confidence = await waitForPosted(
+    fake,
+    'confidence',
+    (message) => message.payload && message.payload.stats && message.payload.stats.total === 2,
+  );
+  assert.equal(confidence.payload.stats.mismatch, 1);
+  assert.deepEqual(
+    confidence.payload.items.map((item) => [item.id, item.level]),
+    [
+      [0, 'semantic'],
+      [1, 'mismatch'],
+    ],
+  );
+
+  await fake.messageHandler({ type: 'apply', edited: reorderEdited(), excluded: [] });
+  assert.match(document.text, /combine\(2, 1\)/, 'semantic call is reordered');
+  assert.match(document.text, /combine\(3, 4\)/, 'mismatch call is forced excluded');
+  assert.ok(
+    (fake.warningMessages || []).some((message) => /1 处未勾选/.test(message) || /未勾选/.test(message)),
+    'the apply summary reports the excluded call',
+  );
+  const lines = fake.outputLines || [];
+  assert.ok(
+    lines.some((line) => line.startsWith('[apply] result=ok') && line.includes('excluded=1')),
+    JSON.stringify(lines.filter((line) => line.startsWith('[apply]'))),
+  );
+  assert.equal(fake.disposed, true);
+});
+
+test('hint mode never enforces exclusions; off skips definitions entirely on apply', async () => {
+  const { document, host: fake } = openWorkspace(CPP_SOURCE, [], {
+    config: { semanticCheck: 'hint' },
+  });
+  const declarationName = document.text.indexOf('int combine') + 'int '.length;
+  const secondCall = document.text.indexOf('combine(3, 4)');
+  fake.definitionHandler = (uri, position) => {
+    const offset = document.offsetAt(position);
+    if (offset === secondCall) {
+      return [{ uri: document.uri, range: new Range(document.positionAt(0), document.positionAt(0)) }];
+    }
+    return [
+      {
+        uri: document.uri,
+        range: new Range(
+          document.positionAt(declarationName),
+          document.positionAt(declarationName + 'combine'.length),
+        ),
+      },
+    ];
+  };
+  await runCommand();
+  const confidence = await waitForPosted(
+    fake,
+    'confidence',
+    (message) => message.payload && message.payload.stats && message.payload.stats.mismatch === 1,
+  );
+  assert.equal(confidence.payload.items[1].level, 'mismatch');
+
+  await fake.messageHandler({ type: 'apply', edited: reorderEdited(), excluded: [] });
+  assert.match(document.text, /combine\(2, 1\)/);
+  assert.match(document.text, /combine\(4, 3\)/, 'hint mode leaves the mismatch call selected');
+  assert.ok(
+    (fake.outputLines || []).some((line) => line.startsWith('[apply] result=ok') && line.includes('excluded=0')),
+  );
+
+  // Off mode: no definition calls at all, even for apply.
+  const off = openWorkspace(CPP_SOURCE, [], { config: { semanticCheck: 'off' } });
+  await runCommand();
+  await off.host.messageHandler({ type: 'apply', edited: reorderEdited(), excluded: [] });
+  assert.equal(off.host.definitionCalls, undefined);
+  assert.match(off.document.text, /combine\(4, 3\)/);
+});
+
+test('changing semanticCheck at runtime refreshes confidence tasks and updates the webview', async () => {
+  const { document, host: fake } = openWorkspace(CPP_SOURCE, [], {
+    config: { semanticCheck: 'hint' },
+  });
+  const declarationName = document.text.indexOf('int combine') + 'int '.length;
+  const secondCall = document.text.indexOf('combine(3, 4)');
+  fake.definitionHandler = (uri, position) => {
+    const offset = document.offsetAt(position);
+    if (offset === secondCall) {
+      return [{ uri: document.uri, range: new Range(document.positionAt(0), document.positionAt(0)) }];
+    }
+    return [
+      {
+        uri: document.uri,
+        range: new Range(
+          document.positionAt(declarationName),
+          document.positionAt(declarationName + 'combine'.length),
+        ),
+      },
+    ];
+  };
+  await runCommand();
+  await waitForPosted(
+    fake,
+    'confidence',
+    (message) => message.payload && message.payload.stats && message.payload.stats.total === 2,
+  );
+  const beforeMessages = (fake.posted || []).filter((message) => message.type === 'confidence').length;
+  const beforeCalls = (fake.definitionCalls || []).length;
+
+  fireConfigurationChange({ semanticCheck: 'filter' });
+  const settings = await waitForPosted(
+    fake,
+    'settings',
+    (message) => message.payload && message.payload.semanticCheck === 'filter',
+  );
+  assert.equal(settings.payload.semanticCheck, 'filter');
+  const refreshed = await waitForPosted(
+    fake,
+    'confidence',
+    (message) =>
+      (fake.posted || []).filter((entry) => entry.type === 'confidence').length > beforeMessages &&
+      message.payload &&
+      message.payload.items.length === 2,
+  );
+  assert.equal(
+    (fake.posted || []).filter((entry) => entry.type === 'confidence').length,
+    beforeMessages + 1,
+  );
+  assert.ok((fake.definitionCalls || []).length > beforeCalls, 'semantic task is re-run');
+  assert.equal(refreshed.payload.stats.mismatch, 1);
+
+  await fake.messageHandler({ type: 'apply', edited: reorderEdited(), excluded: [] });
+  assert.match(document.text, /combine\(2, 1\)/);
+  assert.match(document.text, /combine\(3, 4\)/, 'filter mode now forces the mismatch exclusion');
+});
+
+test('turning semanticCheck off at runtime cancels semantic checks and clears badges', async () => {
+  const { host: fake } = openWorkspace(CPP_SOURCE, [], {
+    config: { semanticCheck: 'hint' },
+  });
+  await runCommand();
+  await waitForPosted(
+    fake,
+    'confidence',
+    (message) => message.payload && message.payload.items.length === 2,
+  );
+  const beforeCalls = (fake.definitionCalls || []).length;
+  const beforeMessages = (fake.posted || []).filter((message) => message.type === 'confidence').length;
+
+  fireConfigurationChange({ semanticCheck: 'off' });
+  await waitForPosted(
+    fake,
+    'settings',
+    (message) => message.payload && message.payload.semanticCheck === 'off',
+  );
+  const cleared = await waitForPosted(
+    fake,
+    'confidence',
+    (message) =>
+      (fake.posted || []).filter((entry) => entry.type === 'confidence').length > beforeMessages &&
+      message.payload &&
+      message.payload.items.length === 0,
+  );
+  assert.deepEqual(cleared.payload.items, []);
+  await flush();
+  assert.equal((fake.definitionCalls || []).length, beforeCalls, 'no new definition requests in off mode');
+
+  fireConfigurationChange({ semanticTimeoutMs: 400 });
+  await flush();
+  assert.equal((fake.definitionCalls || []).length, beforeCalls, 'off mode stays silent');
+});
+
+test('filter mode waits at most semanticTimeoutMs for pending semantic results', async () => {
+  const calls = Array.from({ length: 8 }, (_, i) => `  combine(${i}, ${i + 1});`).join('\n');
+  const source = [
+    'int combine(int a, int b) {',
+    '  return a - b;',
+    '}',
+    '',
+    'void use() {',
+    calls,
+    '}',
+    '',
+  ].join('\n');
+  const { document, host: fake } = openWorkspace(source, [], {
+    config: { semanticCheck: 'filter', semanticTimeoutMs: 200 },
+  });
+  fake.definitionHandler = () => new Promise(() => {});
+  const started = Date.now();
+  await runCommand();
+  await fake.messageHandler({ type: 'apply', edited: reorderEdited(), excluded: [] });
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed >= 150, `apply waited for the semantic budget (${elapsed} ms)`);
+  assert.ok(elapsed < 1500, `apply did not hang on the stalled language server (${elapsed} ms)`);
+  assert.ok(
+    (fake.outputLines || []).some((line) =>
+      line.includes('[confidence] apply-wait mode=filter result=timeout'),
+    ),
+    JSON.stringify((fake.outputLines || []).filter((line) => line.includes('apply-wait'))),
+  );
+  assert.ok(
+    (fake.outputLines || []).some((line) => line.startsWith('[apply] result=ok')),
+  );
+  assert.match(document.text, /combine\(1, 0\)/);
+  assert.match(document.text, /combine\(7, 6\)/);
+  assert.equal(fake.disposed, true);
+});
+
+test('TS filter mode excludes a mismatching remote call and falls back to an import alias', async () => {
+  const useText = [
+    "import { combine } from './math';",
+    '',
+    'export function run(): number {',
+    '  const a = combine(1, 2);',
+    '  const b = combine(3, 4);',
+    '  return a + b;',
+    '}',
+    '',
+  ].join('\n');
+  const { document, remotes, host: fake } = openWorkspace(
+    TS_ACTIVE,
+    [{ text: useText, fileName: '/ws/use.ts', languageId: 'typescript' }],
+    {
+      fileName: '/ws/math.ts',
+      languageId: 'typescript',
+      needle: 'function combine',
+      config: { semanticCheck: 'filter' },
+    },
+  );
+  const remote = remotes[0];
+  const activeName = document.text.indexOf('function combine') + 'function '.length;
+  const firstCall = remote.text.indexOf('combine(1, 2)');
+  const secondCall = remote.text.indexOf('combine(3, 4)');
+  fake.definitionHandler = (uri, position) => {
+    if (uri.fsPath === remote.uri.fsPath) {
+      const offset = remote.offsetAt(position);
+      if (offset === firstCall) {
+        return [
+          {
+            uri: document.uri,
+            range: new Range(
+              document.positionAt(activeName),
+              document.positionAt(activeName + 'combine'.length),
+            ),
+          },
+        ];
+      }
+      if (offset === secondCall) {
+        return [
+          {
+            uri: remote.uri,
+            range: new Range(remote.positionAt(0), remote.positionAt(6)),
+          },
+        ];
+      }
+    }
+    return [];
+  };
+
+  await runCommand();
+  const remoteConfidence = await waitForPosted(
+    fake,
+    'remoteConfidence',
+    (message) => message.payload && message.payload.items.length === 2,
+  );
+  assert.deepEqual(
+    remoteConfidence.payload.items.map((item) => [item.id, item.level]),
+    [
+      [0, 'semantic'],
+      [1, 'mismatch'],
+    ],
+  );
+  assert.equal(remoteConfidence.payload.stats.mismatch, 1);
+  const lines = fake.outputLines || [];
+  assert.ok(
+    lines.some((line) => line.startsWith('[confidence] remote total=2') && line.includes('mismatch=1')),
+    JSON.stringify(lines.filter((line) => line.includes('[confidence] remote'))),
+  );
+
+  // Reorder the parameters too so the semantic call shows the reorder.
+  const edited = {
+    name: 'add',
+    returnType: 'number',
+    params: [
+      { id: 1, name: 'b', type: 'number' },
+      { id: 0, name: 'a', type: 'number' },
+    ],
+  };
+  // The webview auto-excludes the mismatch in filter mode; preview it first,
+  // then prove the host enforces the same rule when the payload omits it.
+  await fake.messageHandler({
+    type: 'preview',
+    edited,
+    excludedRemote: [{ file: remote.uri.toString(), id: 1 }],
+  });
+  const validation = lastValidation();
+  assert.deepEqual(validation.payload.errors, []);
+  const remoteFile = validation.payload.remoteFiles.find((file) => file.file === '/ws/use.ts');
+  assert.ok(remoteFile);
+  assert.equal(remoteFile.sync[0].after, "import { add as combine } from './math'");
+  assert.equal(remoteFile.rows[0].status, 'reordered');
+  assert.equal(remoteFile.rows[0].after, 'combine(2, 1)');
+  assert.equal(remoteFile.rows[1].status, 'excluded');
+  assert.equal(remoteFile.rows[1].after, 'combine(3, 4)');
+  assert.equal(validation.payload.remoteStats.excludedCalls, 1);
+  assert.equal(validation.payload.remoteStats.syncedBindings, 1);
+
+  await fake.messageHandler({ type: 'apply', edited, excludedRemote: [] });
+  assert.match(document.text, /export function add\(b: number, a: number\): number/);
+  assert.equal(
+    remote.text,
+    [
+      "import { add as combine } from './math';",
+      '',
+      'export function run(): number {',
+      '  const a = combine(2, 1);',
+      '  const b = combine(3, 4);',
+      '  return a + b;',
+      '}',
+      '',
+    ].join('\n'),
+  );
+  assert.equal(fake.applyEditCalls, 1);
+  assert.ok(
+    (fake.outputLines || []).some((line) =>
+      line.startsWith('[apply] result=ok') && line.includes('excluded=1'),
+    ),
+  );
+  assert.equal(fake.disposed, true);
+});
+
+test('TS remote exclusions requested by the user fall back to an import alias without dangling names', async () => {
+  const useText = [
+    "import { combine } from './math';",
+    '',
+    'export function run(): number {',
+    '  const a = combine(1, 2);',
+    '  const b = combine(3, 4);',
+    '  return a + b;',
+    '}',
+    '',
+  ].join('\n');
+  const { remotes, host: fake } = openWorkspace(
+    TS_ACTIVE,
+    [{ text: useText, fileName: '/ws/use.ts', languageId: 'typescript' }],
+    { fileName: '/ws/math.ts', languageId: 'typescript', needle: 'function combine' },
+  );
+  await runCommand();
+  await waitForPosted(
+    fake,
+    'remote',
+    (message) => message.payload && message.payload.status === 'ready',
+  );
+  const uid = remotes[0].uri.toString();
+  const edited = {
+    name: 'add',
+    returnType: 'number',
+    params: [
+      { id: 1, name: 'b', type: 'number' },
+      { id: 0, name: 'a', type: 'number' },
+    ],
+  };
+  await fake.messageHandler({
+    type: 'apply',
+    edited,
+    excludedRemote: [{ file: uid, id: 1 }],
+  });
+  assert.equal(
+    remotes[0].text,
+    [
+      "import { add as combine } from './math';",
+      '',
+      'export function run(): number {',
+      '  const a = combine(2, 1);',
+      '  const b = combine(3, 4);',
+      '  return a + b;',
+      '}',
+      '',
+    ].join('\n'),
+  );
+  assert.ok(!remotes[0].text.includes('add('), 'no dangling renamed call remains');
+});
+
+test('semantic confidence accepts synchronized same-file and paired declarations', async () => {
+  // Same-file prototype + definition: the prototype is synced, so a call that
+  // resolves to it counts as semantic.
+  const source = [
+    'int combine(int a, int b);',
+    'int combine(int a, int b) {',
+    '  return a - b;',
+    '}',
+    'void use() {',
+    '  combine(1, 2);',
+    '}',
+    '',
+  ].join('\n');
+  const definitionOffset = source.indexOf('int combine(int a, int b) {') + 'int '.length;
+  resetHost();
+  const document = new FakeDocument({ text: source, languageId: 'cpp', fileName: '/ws/demo.cpp' });
+  host.documents = [document];
+  host.activeTextEditor = {
+    document,
+    selection: { active: document.positionAt(definitionOffset) },
+  };
+  host.definitionHandler = () => [
+    {
+      uri: document.uri,
+      range: new Range(document.positionAt(4), document.positionAt(11)),
+    },
+  ];
+  extension.activate(context);
+  await host.commands.get('signatureRefactor.open')();
+  const local = await waitForPosted(
+    host,
+    'confidence',
+    (message) => message.payload && message.payload.items.length === 1,
+  );
+  assert.deepEqual(local.payload.items, [{ id: 0, level: 'semantic' }]);
+  assert.equal(local.payload.stats.semantic, 1);
+  host.panel.dispose();
+
+  // C/C++ paired header: a remote call resolving to the included header
+  // declaration counts as semantic for the active implementation.
+  const useText = [
+    '#include "combine.h"',
+    'void run() {',
+    '  combine(5, 6);',
+    '}',
+    '',
+  ].join('\n');
+  const { document: activeDoc, remotes, host: fake } = openWorkspace(
+    PAIRED_SOURCE,
+    [
+      { text: HEADER_PROTOTYPE, fileName: '/ws/combine.h', languageId: 'cpp' },
+      { text: useText, fileName: '/ws/use.cpp', languageId: 'cpp' },
+    ],
+    { fileName: '/ws/combine.cpp', needle: 'int combine' },
+  );
+  const header = remotes.find((remote) => remote.fileName === '/ws/combine.h');
+  const use = remotes.find((remote) => remote.fileName === '/ws/use.cpp');
+  fake.definitionHandler = (uri, _position) => {
+    if (uri.fsPath === use.uri.fsPath) {
+      return [
+        {
+          uri: header.uri,
+          range: new Range(
+            header.positionAt(HEADER_PROTOTYPE.indexOf('combine')),
+            header.positionAt(HEADER_PROTOTYPE.indexOf('combine') + 'combine'.length),
+          ),
+        },
+      ];
+    }
+    return [
+      {
+        uri: activeDoc.uri,
+        range: new Range(
+          activeDoc.positionAt(activeDoc.text.indexOf('combine')),
+          activeDoc.positionAt(activeDoc.text.indexOf('combine') + 'combine'.length),
+        ),
+      },
+    ];
+  };
+  await runCommand();
+  const remote = await waitForPosted(
+    fake,
+    'remoteConfidence',
+    (message) => message.payload && message.payload.items.length === 1,
+  );
+  assert.deepEqual(remote.payload.items, [
+    { file: use.uri.toString(), id: 0, level: 'semantic' },
+  ]);
+  assert.equal(remote.payload.stats.semantic, 1);
+});
+
+/* ------------------------------------------------------------------ */
+/* v0.7.0: status bar progress and diagnostics log                    */
+/* ------------------------------------------------------------------ */
+
+test('workspace scan shows a status bar item, updates progress and disposes it on ready', async () => {
+  const { host: fake } = openWorkspace(CPP_SOURCE, [
+    { text: REMOTE_USE, fileName: '/ws/use.cpp' },
+  ]);
+  fake.findFilesDelayMs = 40;
+  await runCommand();
+  const items = fake.statusBarItems || [];
+  assert.equal(items.length, 1, 'one status bar item is created');
+  const item = items[0];
+  assert.equal(item.alignment, StatusBarAlignment.Left);
+  assert.equal(item.shown, true, 'item is visible during the scan');
+  assert.match(item.text, /正在扫描工作区|Signature Refactor/);
+  assert.match(item.tooltip, /跨文件调用处/);
+
+  await waitForPosted(
+    fake,
+    'remote',
+    (message) => message.payload && message.payload.status === 'ready',
+  );
+  assert.equal(item.shown, false, 'item is hidden after the scan');
+  assert.equal(item.disposed, true, 'item is disposed after the scan');
+  assert.ok(item.hideCalls >= 1);
+  assert.ok(
+    item.history.some((text) => /^\$\(sync~spin\) Signature Refactor: \d+\/\d+$/.test(text)),
+    `progress text was shown: ${JSON.stringify(item.history)}`,
+  );
+  assert.match(item.history[0], /正在扫描工作区/);
+});
+
+test('disposing the panel during a scan hides and disposes its status bar item', async () => {
+  const { host: fake } = openWorkspace(CPP_SOURCE, [
+    { text: REMOTE_USE, fileName: '/ws/use.cpp' },
+  ]);
+  fake.findFilesDelayMs = 60;
+  await runCommand();
+  const item = (fake.statusBarItems || [])[0];
+  assert.ok(item && item.shown === true);
+  fake.panel.dispose();
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(item.shown, false);
+  assert.equal(item.disposed, true);
+});
+
+test('scan failure hides the status bar item and logs an error summary', async () => {
+  const { host: fake } = openWorkspace(CPP_SOURCE, [
+    { text: REMOTE_USE, fileName: '/ws/use.cpp' },
+  ]);
+  fake.findFilesError = 'permission denied';
+  await runCommand();
+  await waitForPosted(
+    fake,
+    'remote',
+    (message) => message.payload && message.payload.status === 'error',
+  );
+  const item = (fake.statusBarItems || [])[0];
+  assert.ok(item);
+  assert.equal(item.shown, false);
+  assert.equal(item.disposed, true);
+  const lines = fake.outputLines || [];
+  assert.ok(
+    lines.some((line) => line.startsWith('[scan] done ') && line.includes('status=error') && line.includes('error=search')),
+    JSON.stringify(lines),
+  );
+});
+
+test('diagnostics log records structured scan/confidence/apply summaries without source text', async () => {
+  const { document, host: fake } = openWorkspace(CPP_SOURCE, [
+    { text: REMOTE_USE, fileName: '/ws/use.cpp' },
+  ]);
+  await runCommand();
+  await waitForPosted(
+    fake,
+    'remote',
+    (message) => message.payload && message.payload.status === 'ready',
+  );
+  await waitForPosted(
+    fake,
+    'remoteConfidence',
+    (message) => message.payload && message.payload.items.length === 2,
+  );
+  const beforeApply = fake.outputLines || [];
+  assert.ok(beforeApply.some((line) => line.startsWith('[scan] start files=120 maxSites=300')));
+  assert.ok(
+    beforeApply.some(
+      (line) =>
+        line.startsWith('[scan] done ') &&
+        line.includes('status=ready') &&
+        line.includes('entries=1'),
+    ),
+  );
+  assert.ok(
+    beforeApply.some(
+      (line) =>
+        line.startsWith('[confidence] local total=2') &&
+        /semantic=\d+/.test(line) &&
+        /mismatch=\d+/.test(line) &&
+        /unverified=\d+/.test(line) &&
+        /timeouts=0 aborted=false ms=\d+/.test(line),
+    ),
+    JSON.stringify(beforeApply),
+  );
+  assert.ok(
+    beforeApply.some((line) => line.startsWith('[confidence] remote total=2')),
+    JSON.stringify(beforeApply),
+  );
+
+  await fake.messageHandler({ type: 'apply', edited: reorderEdited() });
+  const lines = fake.outputLines || [];
+  const applyLine = lines.find((line) => line.startsWith('[apply] result=ok'));
+  assert.ok(applyLine, JSON.stringify(lines.filter((line) => line.startsWith('[apply]'))));
+  assert.match(applyLine, /localEdits=\d+ remoteFiles=1 excluded=0 skipped=0/);
+
+  const channel = (fake.outputChannels || [])[0];
+  assert.ok(channel);
+  assert.equal(channel.name, 'Signature Refactor');
+  assert.ok(channel.lines.length > 0);
+  const joined = lines.join('\n');
+  assert.ok(!joined.includes('combine('), 'no call-site text is logged');
+  assert.ok(!joined.includes('int combine'), 'no declaration text is logged');
+  assert.ok(!joined.includes('return '), 'no function body text is logged');
+  assert.ok(!joined.includes('/ws/'), 'no file paths are logged');
+
+  await fake.commands.get('signatureRefactor.showOutput')();
+  assert.deepEqual(fake.outputShowCalls[fake.outputShowCalls.length - 1], {
+    name: 'Signature Refactor',
+    preserveFocus: true,
+  });
+  assert.ok(document.text.includes('combine(2, 1)'));
+});
+
+test('showOutput lazily creates and reveals the diagnostics channel', async () => {
+  resetHost();
+  extension.activate(context);
+  assert.equal(host.outputChannels, undefined, 'channel is not created at activation');
+  await host.commands.get('signatureRefactor.showOutput')();
+  assert.ok(host.outputChannels && host.outputChannels.length === 1);
+  assert.equal(host.outputChannels[0].name, 'Signature Refactor');
+  assert.deepEqual(host.outputShowCalls, [{ name: 'Signature Refactor', preserveFocus: true }]);
+});
+
+/* ------------------------------------------------------------------ */
+/* review fixes: overload targeting and QuickPick declaration quality  */
+/* ------------------------------------------------------------------ */
+
+const OVERLOAD_IN_BODY = [
+  'int log(int x);',
+  'int log(int x, int y) {',
+  '  return log(x);',
+  '}',
+  '',
+].join('\n');
+
+test('open and the call-site code action target the sibling overload matching arity inside another overload body', async () => {
+  const callOffset = OVERLOAD_IN_BODY.lastIndexOf('log(x)');
+  const prototypeOffset = OVERLOAD_IN_BODY.indexOf('log(');
+
+  // Direct `open` at the call site.
+  resetHost();
+  const document = new FakeDocument({ text: OVERLOAD_IN_BODY, languageId: 'cpp', fileName: '/ws/overload.cpp' });
+  host.documents = [document];
+  host.activeTextEditor = { document, selection: { active: document.positionAt(callOffset) } };
+  extension.activate(context);
+  await host.commands.get('signatureRefactor.open')();
+  const directBoot = bootState(host);
+  assert.equal(directBoot.name, 'log');
+  assert.equal(directBoot.params.length, 1, 'open resolves log(x) to the one-parameter overload');
+  assert.equal(directBoot.params[0].name, 'x');
+  host.panel.dispose();
+
+  // Code Action at the call site carries the prototype's name offset.
+  resetHost();
+  host.documents = [document];
+  host.activeTextEditor = { document, selection: { active: document.positionAt(callOffset) } };
+  extension.activate(context);
+  const registration = host.codeActionProviders[0];
+  const actions = registration.provider.provideCodeActions(
+    document,
+    new Range(document.positionAt(callOffset), document.positionAt(callOffset)),
+    {},
+    { isCancellationRequested: false },
+  );
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].command.command, 'signatureRefactor.open');
+  assert.equal(actions[0].command.arguments[0].offset, prototypeOffset);
+  assert.equal(actions[0].command.arguments[0].uri, document.uri.toString());
+
+  await host.commands.get('signatureRefactor.open')(...actions[0].command.arguments);
+  const actionBoot = bootState(host);
+  assert.equal(actionBoot.name, 'log');
+  assert.equal(actionBoot.params.length, 1, 'the code action opens the one-parameter overload');
+  assert.equal(actionBoot.params[0].name, 'x');
+});
+
+test('QuickPick omits constructor-initializer and variable-initializer pseudo declarations', async () => {
+  const source = [
+    'struct Foo { Foo(int len); const char* desc() const { return ""; } };',
+    'Foo::Foo(int len) : len_(len), b_(0) {}',
+    'ns::Widget w(1, 2);',
+    'std::vector<int> items(10);',
+    'int real(int x) { return x; }',
+    'int counter = 0;',
+    '',
+  ].join('\n');
+  resetHost();
+  const document = new FakeDocument({ text: source, languageId: 'cpp', fileName: '/ws/polluted.cpp' });
+  host.documents = [document];
+  host.activeTextEditor = {
+    document,
+    selection: { active: document.positionAt(source.indexOf('counter')) },
+  };
+  host.quickPickHandler = () => undefined;
+  extension.activate(context);
+  await host.commands.get('signatureRefactor.open')();
+
+  assert.ok(host.lastQuickPick, 'QuickPick opened');
+  const labels = host.lastQuickPick.items.map((item) => item.label);
+  assert.ok(labels.some((label) => label.includes('real(')), JSON.stringify(labels));
+  for (const pseudo of ['len_', 'b_(', 'w(1, 2)', 'items(']) {
+    assert.ok(
+      !labels.some((label) => label.includes(pseudo)),
+      `pseudo declaration ${pseudo} leaked into QuickPick: ${JSON.stringify(labels)}`,
+    );
+  }
+  assert.equal(host.panel, undefined, 'cancelling QuickPick opens no panel');
 });

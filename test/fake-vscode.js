@@ -71,6 +71,8 @@ export class WorkspaceEdit {
 
 export const ViewColumn = { Active: -1, Beside: -2, One: 1 };
 
+export const StatusBarAlignment = { Left: 1, Right: 2 };
+
 export class CodeAction {
   constructor(title, kind) {
     this.title = title;
@@ -193,6 +195,9 @@ export const workspace = {
     host.findFilesCalls = host.findFilesCalls || [];
     host.findFilesCalls.push({ include, exclude, maxResults });
     if (host.findFilesError) throw new Error(String(host.findFilesError));
+    if (Number(host.findFilesDelayMs) > 0) {
+      await new Promise((resolve) => setTimeout(resolve, Number(host.findFilesDelayMs)));
+    }
     const result = Array.isArray(host.findFilesResult) ? host.findFilesResult : [];
     return typeof maxResults === 'number' ? result.slice(0, maxResults) : result.slice();
   },
@@ -336,6 +341,82 @@ export const window = {
     host.statusBarMessages = host.statusBarMessages || [];
     host.statusBarMessages.push(message);
     return { dispose() {} };
+  },
+  createStatusBarItem(alignment, priority) {
+    const item = {
+      alignment,
+      priority,
+      text: '',
+      tooltip: '',
+      shown: false,
+      showCalls: 0,
+      hideCalls: 0,
+      disposed: false,
+      show() {
+        this.shown = true;
+        this.showCalls += 1;
+        host.statusBarShowCalls = (host.statusBarShowCalls || 0) + 1;
+      },
+      hide() {
+        this.shown = false;
+        this.hideCalls += 1;
+      },
+      dispose() {
+        this.shown = false;
+        this.disposed = true;
+        host.statusBarDisposeCalls = (host.statusBarDisposeCalls || 0) + 1;
+      },
+      /** Test helper: recorded text values at every update. */
+      history: [],
+    };
+    let currentText = '';
+    Object.defineProperty(item, 'text', {
+      get() {
+        return currentText;
+      },
+      set(value) {
+        currentText = String(value);
+        item.history.push(currentText);
+      },
+    });
+    host.statusBarItems = host.statusBarItems || [];
+    host.statusBarItems.push(item);
+    return item;
+  },
+  createOutputChannel(name) {
+    const channel = {
+      name,
+      lines: [],
+      shown: false,
+      showCalls: [],
+      disposed: false,
+      appendLine(line) {
+        channel.lines.push(String(line));
+        host.outputLines = host.outputLines || [];
+        host.outputLines.push(String(line));
+      },
+      append(value) {
+        channel.lines.push(String(value));
+      },
+      show(preserveFocus) {
+        channel.shown = true;
+        channel.showCalls.push(preserveFocus);
+        host.outputShowCalls = host.outputShowCalls || [];
+        host.outputShowCalls.push({ name, preserveFocus });
+      },
+      hide() {
+        channel.shown = false;
+      },
+      clear() {
+        channel.lines = [];
+      },
+      dispose() {
+        channel.disposed = true;
+      },
+    };
+    host.outputChannels = host.outputChannels || [];
+    host.outputChannels.push(channel);
+    return channel;
   },
 };
 

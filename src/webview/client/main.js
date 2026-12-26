@@ -1,5 +1,5 @@
 /* Webview client entry point: wires host messages and DOM events. */
-import { ctx, state, vscode, bootUi } from './context.js';
+import { ctx, state, vscode, bootUi, remoteKey, normalizeSemanticCheck } from './context.js';
 import { h, $, applyUiSettings, applyStaticStrings } from './dom.js';
 import './editor.js';
 import './structure.js';
@@ -15,9 +15,9 @@ const {
   onTreeKeydown,
   renderMessages,
   renderImpact,
-  remoteKey,
   renderRemote,
   maintainRemoteExclusions,
+  refreshAutoExclusions,
   renderSummary,
   renderButtons,
   setBusy,
@@ -74,31 +74,53 @@ const {
         // A new scan invalidates every previous row and checkbox.
         state.excludedRemote.clear();
         state.remoteConfidence.clear();
+        state.autoExcludedRemote.clear();
+      } else if (status !== 'ready') {
+        state.remoteConfidence.clear();
+        state.autoExcludedRemote.clear();
       }
+      renderImpact();
       renderRemote();
       renderSummary();
       renderButtons();
     } else if (message.type === 'remoteConfidence') {
-      const items =
-        message.payload && Array.isArray(message.payload.items)
-          ? message.payload.items
-          : [];
-      state.remoteConfidence = new Map(
-        items
-          .filter((item) => item && typeof item.file === 'string')
-          .map((item) => [remoteKey(item.file, item.id), item.level]),
-      );
-      renderRemote();
+      const payload = message.payload || {};
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      if (state.semanticCheck === 'off') {
+        state.remoteConfidence.clear();
+        state.autoExcludedRemote.clear();
+        renderImpact();
+        renderRemote();
+      } else {
+        state.remoteConfidence = new Map(
+          items
+            .filter((item) => item && typeof item.file === 'string')
+            .map((item) => [remoteKey(item.file, item.id), item.level]),
+        );
+        const autoChanged = refreshAutoExclusions();
+        renderImpact();
+        renderRemote();
+        if (autoChanged) schedulePreview(0);
+      }
     } else if (message.type === 'confidence') {
-      const items = message.payload && Array.isArray(message.payload.items)
-        ? message.payload.items
-        : [];
-      state.callConfidence = new Map(
-        items
-          .map((item) => [Number(item && item.id), item && item.level])
-          .filter((entry) => Number.isInteger(entry[0])),
-      );
-      renderImpact();
+      const payload = message.payload || {};
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      if (state.semanticCheck === 'off') {
+        state.callConfidence.clear();
+        state.autoExcludedCallIds.clear();
+        renderImpact();
+        renderRemote();
+      } else {
+        state.callConfidence = new Map(
+          items
+            .map((item) => [Number(item && item.id), item && item.level])
+            .filter((entry) => Number.isInteger(entry[0])),
+        );
+        const autoChanged = refreshAutoExclusions();
+        renderImpact();
+        renderRemote();
+        if (autoChanged) schedulePreview(0);
+      }
     } else if (message.type === 'busy') {
       setBusy(message.value === true);
     } else if (message.type === 'settings') {
@@ -109,6 +131,15 @@ const {
       if (typeof payload.maxImpactItems === 'number') state.maxImpactItems = payload.maxImpactItems;
       if (typeof payload.showHierarchy === 'boolean') state.structureEnabled = payload.showHierarchy;
       if (payload.expandHierarchy === true) state.structureOpen = true;
+      if (payload.semanticCheck !== undefined) {
+        const nextMode = normalizeSemanticCheck(payload.semanticCheck);
+        state.semanticCheck = nextMode;
+        if (nextMode === 'off') {
+          state.callConfidence.clear();
+          state.remoteConfidence.clear();
+        }
+        refreshAutoExclusions();
+      }
 
       applyUiSettings(payload);
       applyStaticStrings();

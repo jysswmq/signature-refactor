@@ -1,16 +1,13 @@
 /** Webview client module: remote. */
-import { ctx, state, REMOTE_SEP } from './context.js';
+import { ctx, state, REMOTE_SEP, remoteKey } from './context.js';
 import { h, $, L } from './dom.js';
 
   /* ---------------------------------------------------------------- */
   /* project layer: calls in other files                              */
   /* ---------------------------------------------------------------- */
 
-  function remoteKey(uid, id) {
-    return `${uid}${REMOTE_SEP}${Number(id)}`;
-  }
-
   function remoteConfidenceBadge(uid, id) {
+    if (state.semanticCheck === 'off') return null;
     const level = state.remoteConfidence.get(remoteKey(uid, id));
     if (level !== 'semantic' && level !== 'unverified' && level !== 'mismatch') return null;
     return h('span', {
@@ -27,7 +24,10 @@ import { h, $, L } from './dom.js';
     const key = isSync
       ? `${file.uid}${REMOTE_SEP}sync:${row.kind}:${row.line}`
       : remoteKey(file.uid, id);
-    const excluded = selectable && state.excludedRemote.has(key);
+    const autoExcluded =
+      selectable && state.semanticCheck === 'filter' && state.autoExcludedRemote.has(key);
+    const manuallyExcluded = selectable && state.excludedRemote.has(key);
+    const excluded = manuallyExcluded || autoExcluded;
     const status = excluded ? 'excluded' : row.status;
     const statusClass =
       status === 'reordered' || status === 'changed'
@@ -44,7 +44,9 @@ import { h, $, L } from './dom.js';
 
     const lineCell = h('div', { class: 'row-line' });
     if (selectable) {
-      const callAria = L('impact.remote.selectCallAria', { file: file.file, line: row.line });
+      const callAria = autoExcluded
+        ? L('impact.confidence.autoExcludedAria', { call: row.before, line: row.line })
+        : L('impact.remote.selectCallAria', { file: file.file, line: row.line });
       const checkbox = h('input', {
         type: 'checkbox',
         class: 'row-check',
@@ -54,6 +56,7 @@ import { h, $, L } from './dom.js';
         title: callAria,
       });
       checkbox.checked = !excluded;
+      if (autoExcluded) checkbox.disabled = true;
       checkbox.addEventListener('change', () => toggleRemoteRow(file, row, checkbox.checked));
       lineCell.append(checkbox);
     }
@@ -80,14 +83,15 @@ import { h, $, L } from './dom.js';
         bodyCell.append(h('span', { class: 'row-note', text: row.detail }));
       }
     } else if (status === 'skipped' || status === 'excluded') {
+      const detail = autoExcluded
+        ? L('impact.confidence.autoExcluded')
+        : row.detail ||
+          L(status === 'excluded' ? 'impact.excludedFallback' : 'impact.skippedFallback');
       bodyCell.append(
         h('span', { class: 'row-before', text: row.before }),
         h('span', {
           class: 'row-note',
-          text: `⚠ ${
-            row.detail ||
-            L(status === 'excluded' ? 'impact.excludedFallback' : 'impact.skippedFallback')
-          }`,
+          text: `⚠ ${detail}`,
         }),
       );
     } else {
@@ -106,12 +110,20 @@ import { h, $, L } from './dom.js';
     );
   }
 
+  function isRemoteRowSelectable(file, row) {
+    if (row.kind === 'declaration' || row.kind === 'binding') return false;
+    if (row.selectable !== true) return false;
+    const id = Number(row.id);
+    if (!Number.isInteger(id)) return false;
+    const key = remoteKey(file.uid, id);
+    return !(state.semanticCheck === 'filter' && state.autoExcludedRemote.has(key));
+  }
+
   function remoteFileEl(file) {
     const rows = Array.isArray(file.rows) ? file.rows : [];
     const syncRows = Array.isArray(file.sync) ? file.sync : [];
-    const selectable = rows.filter(
-      (row) => row.selectable === true && Number.isInteger(Number(row.id)),
-    );
+    // Select-all boxes only count selectable rows that are not auto-excluded.
+    const selectable = rows.filter((row) => isRemoteRowSelectable(file, row));
     const head = h('div', { class: 'remote-file-head' });
     if (selectable.length > 0) {
       const chosen = selectable.filter(
@@ -245,6 +257,21 @@ import { h, $, L } from './dom.js';
       return;
     }
 
+    const hasSelectable = files.some((file) =>
+      (Array.isArray(file.rows) ? file.rows : []).some(
+        (row) => row.selectable === true && Number.isInteger(Number(row.id)),
+      ),
+    );
+    if (hasSelectable && ctx.semanticUnverifiedNotice()) {
+      body.append(
+        h('div', {
+          class: 'impact-note',
+          'data-sr-note': 'semantic-unverified',
+          role: 'note',
+          text: L('impact.confidence.noServer'),
+        }),
+      );
+    }
     if (remote.truncated === true) {
       body.append(h('div', { class: 'impact-note', text: L('impact.remote.truncated') }));
     }
@@ -255,7 +282,13 @@ import { h, $, L } from './dom.js';
   function toggleRemoteRow(file, row, checked) {
     if (row.selectable !== true) return;
     const id = Number(row.id);
+    if (!Number.isInteger(id)) return;
     const key = remoteKey(file.uid, id);
+    if (state.semanticCheck === 'filter' && state.autoExcludedRemote.has(key)) {
+      state.remoteFocus = { kind: 'row', uid: file.uid, id };
+      renderRemote();
+      return;
+    }
     if (checked) state.excludedRemote.delete(key);
     else state.excludedRemote.add(key);
     row.selected = checked;
@@ -267,7 +300,7 @@ import { h, $, L } from './dom.js';
   function toggleRemoteFile(file, checked) {
     const rows = Array.isArray(file.rows) ? file.rows : [];
     for (const row of rows) {
-      if (row.selectable !== true || !Number.isInteger(Number(row.id))) continue;
+      if (!isRemoteRowSelectable(file, row)) continue;
       const key = remoteKey(file.uid, Number(row.id));
       if (checked) state.excludedRemote.delete(key);
       else state.excludedRemote.add(key);
@@ -280,7 +313,8 @@ import { h, $, L } from './dom.js';
 
   /**
    * The validation payload is authoritative for which remote rows exist. Keep
-   * the local exclusion set in sync, dropping ids that are no longer present.
+   * the manual exclusion set in sync without absorbing auto-excluded rows, and
+   * drop ids that are no longer present.
    */
   function maintainRemoteExclusions() {
     const known = new Set();
@@ -289,8 +323,12 @@ import { h, $, L } from './dom.js';
         if (row.selectable !== true || !Number.isInteger(Number(row.id))) continue;
         const key = remoteKey(file.uid, row.id);
         known.add(key);
-        if (row.selected === false) state.excludedRemote.add(key);
-        else state.excludedRemote.delete(key);
+        const auto = state.autoExcludedRemote.has(key);
+        if (row.selected === false) {
+          if (!auto) state.excludedRemote.add(key);
+        } else if (!auto) {
+          state.excludedRemote.delete(key);
+        }
       }
     }
     for (const key of Array.from(state.excludedRemote)) {
@@ -352,4 +390,4 @@ import { h, $, L } from './dom.js';
       : L('summary.none');
   }
 
-Object.assign(ctx, { remoteKey, remoteConfidenceBadge, remoteRowEl, remoteFileEl, restoreRemoteFocus, renderRemote, toggleRemoteRow, toggleRemoteFile, maintainRemoteExclusions, summaryParts, remoteChanged, renderSummary });
+Object.assign(ctx, { remoteConfidenceBadge, remoteRowEl, remoteFileEl, restoreRemoteFocus, renderRemote, toggleRemoteRow, toggleRemoteFile, maintainRemoteExclusions, summaryParts, remoteChanged, renderSummary });

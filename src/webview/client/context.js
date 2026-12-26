@@ -10,6 +10,18 @@ export const bootUi = boot.ui || {};
 
 export const clone = (value) => JSON.parse(JSON.stringify(value));
 
+/** Missing/unknown semantic modes fall back to `hint` (0.6.x behaviour). */
+export function normalizeSemanticCheck(value) {
+  return value === 'off' || value === 'filter' ? value : 'hint';
+}
+
+export const REMOTE_SEP = '\u0000';
+
+/** Key used for remote confidence and remote exclusion sets. */
+export function remoteKey(uid, id) {
+  return `${uid}${REMOTE_SEP}${Number(id)}`;
+}
+
 /** Preview limit: `0` (and any non-positive value) means "show all rows". */
 export function limitOf(value) {
   const number = Number(value);
@@ -52,8 +64,14 @@ export const state = {
   warnings: boot.warnings || [],
   previews: boot.previews || [],
   stats: null,
-  /** Call-site ids the user unchecked (advisory confidence is never auto-applied). */
+  /** Call-site ids the user unchecked manually. */
   excludedCallIds: new Set(),
+  /** Call-site ids excluded automatically (and locked) by `filter` mode. */
+  autoExcludedCallIds: new Set(),
+  /** Semantic verification mode: off | hint | filter. */
+  semanticCheck: normalizeSemanticCheck(
+    boot.semanticCheck !== undefined ? boot.semanticCheck : bootUi.semanticCheck,
+  ),
   /** Parameter ids the user deleted locally; the host confirms usages first. */
   removedParamIds: new Set(),
   /** Locally added parameters. Negative ids mark them as additions. */
@@ -67,8 +85,10 @@ export const state = {
   remote: boot.remote || { status: 'off' },
   remoteFiles: [],
   remoteStats: null,
-  /** `${uid}\u0000${id}` keys the user unchecked in other files. */
+  /** `${uid}\u0000${id}` keys the user unchecked manually in other files. */
   excludedRemote: new Set(),
+  /** Remote keys excluded automatically (and locked) by `filter` mode. */
+  autoExcludedRemote: new Set(),
   remoteConfidence: new Map(),
   remoteOpen: true,
   remoteFocus: null,
@@ -93,4 +113,3 @@ export const state = {
 };
 
 export const ctx = {};
-export const REMOTE_SEP = '\u0000';

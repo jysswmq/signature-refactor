@@ -705,11 +705,29 @@ function defaultBindingLocal(binding) {
  *   newName: string,
  *   activeModule: any,
  *   files: Map<string, any>,
+ *   excludedByFile?: Map<string, Set<number>|number[]>,
  * }} input
+ *   `excludedByFile` lists call-site ids per file uid that the user chose to
+ *   leave untouched (or that semantic filtering excluded). An excluded call
+ *   still references the old local name, so the import binding falls back to
+ *   an explicit alias (`new as old`) instead of a bare local rename.
  */
 export function planModuleBindings(input) {
   const { activeUid, oldName, newName, activeModule } = input;
   const files = input.files instanceof Map ? input.files : new Map();
+  /** @type {Map<string, Set<number>>} */
+  const excludedByFile = new Map();
+  if (input.excludedByFile instanceof Map) {
+    for (const [uid, raw] of input.excludedByFile) {
+      if (typeof uid !== 'string') continue;
+      const set = new Set();
+      for (const value of raw instanceof Set ? raw : Array.isArray(raw) ? raw : []) {
+        const id = Number(value);
+        if (Number.isInteger(id) && id >= 0) set.add(id);
+      }
+      if (set.size > 0) excludedByFile.set(uid, set);
+    }
+  }
   /** @type {Map<string, any>} */
   const byFile = new Map();
   /** @type {Set<string>} */
@@ -873,7 +891,12 @@ export function planModuleBindings(input) {
         allowedSpans.push({ start: binding.exportedStart, end: binding.exportedEnd });
       }
     }
+    const excluded = excludedByFile.get(entry.uid) || null;
     for (const site of entry.sites || []) {
+      // Excluded call sites keep the old local identifier in the file; treating
+      // them as renameable would leave a dangling reference after the import
+      // is renamed, so they must fall through to the alias fallback below.
+      if (excluded && excluded.has(Number(site.index))) continue;
       allowedSpans.push({ start: site.nameStart, end: site.nameEnd });
     }
     for (const occurrence of identifierOccurrences(entry.text, entry.mask, oldLocal)) {

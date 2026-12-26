@@ -19,7 +19,7 @@
  */
 
 import { KIND, classifyCode } from './lex.js';
-import { langInfo } from './lang.js';
+import { isSupportedLanguage, langInfo } from './lang.js';
 import { t as m } from '../i18n.js';
 import {
   findWordAt,
@@ -28,6 +28,7 @@ import {
   skipSpaceBackward,
   skipSpaceForward,
   splitParamListChunks,
+  splitTopLevel,
   trimRange,
 } from './text.js';
 import {
@@ -48,6 +49,31 @@ const CPP_TYPE_WORDS = new Set([
 
 const CPP_PREFIX_SPECIFIERS =
   /^(?:\s*(?:static|inline|virtual|explicit|constexpr|consteval|constinit|extern|friend|thread_local|mutable|register|__inline|__forceinline|__declspec\s*\([^()]*\)|__attribute__\s*\(\((?:[^()]|\([^()]*\))*\)\))(?![A-Za-z0-9_$]))+/;
+
+/**
+ * Method modifiers that may precede a Java / C# return type. They are stripped
+ * from the editable return-type range but stay in the source untouched.
+ */
+const JAVA_METHOD_MODIFIERS = new Set([
+  'public', 'private', 'protected', 'static', 'final', 'abstract',
+  'synchronized', 'native', 'strictfp', 'default', 'transient', 'volatile',
+]);
+
+const CSHARP_METHOD_MODIFIERS = new Set([
+  'public', 'private', 'protected', 'internal', 'static', 'abstract', 'virtual',
+  'sealed', 'override', 'async', 'extern', 'unsafe', 'partial', 'new', 'readonly', 'ref',
+]);
+
+/**
+ * Language-specific declaration heads that look like `return name(params)`
+ * but are type/constructor/accessor declarations we cannot rewrite safely.
+ * Matching these prefixes makes the parser fail closed (`not-a-function`)
+ * instead of exposing a bogus editable signature.
+ */
+const JAVA_TYPE_DECLARATION_HEAD = /\b(?:class|interface|enum|record)\b/;
+const CSHARP_TYPE_DECLARATION_HEAD = /\b(?:class|struct|interface|enum|record|delegate)\b/;
+const DART_UNSUPPORTED_HEAD =
+  /@|\b(?:class|mixin|extension|enum|typedef|factory|const|final|var|late|covariant|external|abstract|get|set|operator|required)\b/;
 
 const TS_KEYWORDS_BEFORE_NAME = new Set([
   'type', 'interface', 'class', 'enum', 'namespace', 'module', 'import', 'declare', 'extends',
@@ -487,7 +513,86 @@ function parseTrailingReturn(text, mask, start) {
 
 const CPP_POST_MODIFIERS = ['const', 'volatile', 'override', 'final', 'noexcept', 'throw'];
 
-function classifyAfterParamsCpp(text, mask, index) {
+function wordEndAt(text, start) {
+  let end = start;
+  while (end < text.length && isWordChar(text[end])) end++;
+  return end;
+}
+
+/** End of a simple or dot-qualified identifier (`B.C`, `java.io.IOException`), or -1. */
+function qualifiedNameEnd(text, mask, start) {
+  let i = nextSignificant(text, mask, start);
+  if (i < 0 || !/[A-Za-z_$]/.test(text[i] || '')) return -1;
+  let end = wordEndAt(text, i + 1);
+  for (;;) {
+    let p = skipSpaceForward(text, end);
+    if (text[p] !== '.' || text[p + 1] === '.') break;
+    const next = skipSpaceForward(text, p + 1);
+    if (!/[A-Za-z_$]/.test(text[next] || '')) return -1;
+    end = wordEndAt(text, next + 1);
+  }
+  return end;
+}
+
+/** Skip a Java annotation (`@Override`, `@a.b.Foo("x")`) starting at `@`. */
+function skipJavaAnnotation(text, mask, start) {
+  if (text[start] !== '@') return -1;
+  let i = nextSignificant(text, mask, start + 1);
+  if (i < 0 || !/[A-Za-z_$]/.test(text[i] || '')) return -1;
+  let end = wordEndAt(text, i + 1);
+  for (;;) {
+    const p = skipSpaceForward(text, end);
+    if (text[p] !== '.' || text[p + 1] === '.') break;
+    const next = skipSpaceForward(text, p + 1);
+    if (!/[A-Za-z_$]/.test(text[next] || '')) return -1;
+    end = wordEndAt(text, next + 1);
+  }
+  const p = skipSpaceForward(text, end);
+  if (text[p] === '(') {
+    const close = matchClose(text, p, mask);
+    if (close < 0) return -1;
+    end = close + 1;
+  }
+  return end;
+}
+
+/**
+ * Java: optional `throws A, B.C` clause after the parameter list, then `{` or
+ * `;`. Anything else stays a call / unsupported declaration.
+ */
+function classifyAfterParamsJava(text, mask, index) {
+  let i = index;
+  let sawThrows = false;
+  for (let guard = 0; guard < 8; guard++) {
+    const p = nextSignificant(text, mask, i);
+    if (p < 0) return null;
+    const ch = text[p];
+    if (ch === ';') return { kind: 'declaration', returnType: null, end: p + 1 };
+    if (ch === '{') return { kind: 'definition', returnType: null, bodyOpen: p };
+    if (!sawThrows && text.startsWith('throws', p) && !isWordChar(text[p + 6])) {
+      let end = qualifiedNameEnd(text, mask, p + 6);
+      if (end < 0) return null;
+      for (;;) {
+        const comma = nextSignificant(text, mask, end);
+        if (comma < 0) return null;
+        if (text[comma] !== ',') {
+          end = comma;
+          break;
+        }
+        const next = qualifiedNameEnd(text, mask, comma + 1);
+        if (next < 0) return null;
+        end = next;
+      }
+      sawThrows = true;
+      i = end;
+      continue;
+    }
+    return null;
+  }
+  return null;
+}
+
+function classifyAfterParamsCppGeneric(text, mask, index) {
   let i = index;
   for (let guard = 0; guard < 64; guard++) {
     const p = nextSignificant(text, mask, i);
@@ -496,7 +601,12 @@ function classifyAfterParamsCpp(text, mask, index) {
 
     if (ch === ';') return { kind: 'declaration', returnType: null, end: p + 1 };
     if (ch === '{') return { kind: 'definition', returnType: null, bodyOpen: p };
-    if (ch === '=') return { kind: 'declaration', returnType: null, end: p + 1 };
+    if (ch === '=') {
+      // `=>` is an arrow/expression body (Dart `=>`, C# expression body), not
+      // a declaration terminator; never treat it as an editable declaration.
+      if (text[p + 1] === '>') return null;
+      return { kind: 'declaration', returnType: null, end: p + 1 };
+    }
     if (ch === ':') {
       const bodyOpen = scanToBody(text, mask, p + 1);
       return bodyOpen < 0
@@ -542,6 +652,52 @@ function classifyAfterParamsCpp(text, mask, index) {
     return null;
   }
   return null;
+}
+
+/**
+ * Post-parameter classification for C-family style languages.
+ *
+ * Java adds `throws ...` and Dart adds `async` / `async*` / `sync*` before the
+ * body. C# `where` constraints and expression bodies remain unsupported: they
+ * are not recognised below and fail safely as `not-a-function`.
+ */
+function classifyAfterParamsCpp(text, mask, index, info) {
+  const langId = info && info.id;
+  if (langId === 'java') return classifyAfterParamsJava(text, mask, index);
+  if (langId === 'csharp') {
+    const p = nextSignificant(text, mask, index);
+    // Expression-bodied members and `where` constraints stay unsupported
+    // instead of being mistaken for a declaration ending at `=` / `where`.
+    if (p >= 0 && text.startsWith('=>', p)) return null;
+    return classifyAfterParamsCppGeneric(text, mask, index);
+  }
+  if (langId === 'dart') {
+    let i = index;
+    let sawModifier = false;
+    for (let guard = 0; guard < 8; guard++) {
+      const p = nextSignificant(text, mask, i);
+      if (p < 0) return null;
+      if (!sawModifier && text.startsWith('async', p) && !isWordChar(text[p + 5])) {
+        let q = skipSpaceForward(text, p + 5);
+        if (text[q] === '*') q = skipSpaceForward(text, q + 1);
+        i = q;
+        sawModifier = true;
+        continue;
+      }
+      if (!sawModifier && text.startsWith('sync', p) && !isWordChar(text[p + 4])) {
+        const q = skipSpaceForward(text, p + 4);
+        if (text[q] === '*') {
+          i = skipSpaceForward(text, q + 1);
+          sawModifier = true;
+          continue;
+        }
+        return null;
+      }
+      return classifyAfterParamsCppGeneric(text, mask, p);
+    }
+    return null;
+  }
+  return classifyAfterParamsCppGeneric(text, mask, index);
 }
 
 /**
@@ -655,7 +811,69 @@ function codeOnlyText(text, mask, start, end) {
   return out;
 }
 
-function stripPrefixSpecifiers(text, mask, start, end) {
+function stripPrefixSpecifiers(text, mask, start, end, info) {
+  const langId = info && info.id;
+  if (langId === 'java') {
+    let cursor = start;
+    for (let guard = 0; guard < 64; guard++) {
+      cursor = nextSignificant(text, mask, cursor, end);
+      if (cursor < 0 || cursor >= end) {
+        cursor = end;
+        break;
+      }
+      const ch = text[cursor];
+      if (ch === '@') {
+        const after = skipJavaAnnotation(text, mask, cursor);
+        if (after <= cursor) break;
+        cursor = after;
+        continue;
+      }
+      if (ch === '<') {
+        const close = matchClose(text, cursor, mask, '<', '>');
+        if (close < 0 || close >= end) break;
+        cursor = close + 1;
+        continue;
+      }
+      const word = /^[A-Za-z_$][A-Za-z0-9_$]*/.exec(text.slice(cursor, end));
+      if (word && JAVA_METHOD_MODIFIERS.has(word[0])) {
+        cursor += word[0].length;
+        continue;
+      }
+      break;
+    }
+    return trimRange(text, cursor, end);
+  }
+  if (langId === 'csharp') {
+    let cursor = start;
+    for (let guard = 0; guard < 64; guard++) {
+      cursor = nextSignificant(text, mask, cursor, end);
+      if (cursor < 0 || cursor >= end) {
+        cursor = end;
+        break;
+      }
+      const ch = text[cursor];
+      if (ch === '[') {
+        const close = matchClose(text, cursor, mask, '[', ']');
+        if (close < 0 || close >= end) break;
+        cursor = close + 1;
+        continue;
+      }
+      if (ch === '<') {
+        const close = matchClose(text, cursor, mask, '<', '>');
+        if (close < 0 || close >= end) break;
+        cursor = close + 1;
+        continue;
+      }
+      const word = /^[A-Za-z_$][A-Za-z0-9_$]*/.exec(text.slice(cursor, end));
+      if (word && CSHARP_METHOD_MODIFIERS.has(word[0])) {
+        cursor += word[0].length;
+        continue;
+      }
+      break;
+    }
+    return trimRange(text, cursor, end);
+  }
+
   let cursor = start;
   for (let guard = 0; guard < 16; guard++) {
     // Skip whitespace and comments between specifiers/types. Using `nextCode`
@@ -722,6 +940,273 @@ function hasFunctionKeyword(text, mask, nameStart) {
   return /\bfunction\s*$/.test(before.replace(/\s+$/, '')) || /\bfunction\s+$/.test(before);
 }
 
+/** Nearest significant code character before `index` (skips whitespace/comments). */
+function previousCodeChar(text, mask, index) {
+  for (let i = index - 1; i >= 0; i--) {
+    if (mask[i] !== KIND.CODE) continue;
+    if (/\s/.test(text[i])) continue;
+    return { char: text[i], index: i };
+  }
+  return null;
+}
+
+/** Is this prefix a declaration head we only know how to display, not edit? */
+function hasUnsupportedDeclarationHead(langId, prefixType) {
+  if (langId === 'java') return JAVA_TYPE_DECLARATION_HEAD.test(prefixType);
+  if (langId === 'csharp') {
+    return CSHARP_TYPE_DECLARATION_HEAD.test(prefixType) || prefixType.includes('~');
+  }
+  if (langId === 'dart') return DART_UNSUPPORTED_HEAD.test(prefixType);
+  return false;
+}
+
+/**
+ * Comma-separated initializer-list tails (`: x(a), y(0)`), enum constants
+ * (`SMALL(10), LARGE(20)`) and stray statement punctuation are not return
+ * types. A type never ends with `,` or contains `{}` / `;`.
+ */
+function hasUnsafeCppStylePrefix(prefixType) {
+  const value = String(prefixType || '').trim();
+  if (!value) return false;
+  if (value.endsWith(',')) return true;
+  return /[{};]/.test(value);
+}
+
+/**
+ * Index of the `>` closing a plausible generic-argument list at `openIndex`,
+ * or -1 when the `<` is a comparison operator / unterminated. Parentheses and
+ * nested angles inside the list are allowed; statement/expression operators
+ * mean this is not a generic list.
+ */
+function genericAngleClose(text, openIndex) {
+  let depth = 0;
+  let paren = 0;
+  let bracket = 0;
+  for (let i = openIndex; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '(') paren++;
+    else if (ch === ')') {
+      if (paren > 0) paren--;
+    } else if (ch === '[') bracket++;
+    else if (ch === ']') {
+      if (bracket > 0) bracket--;
+    } else if (ch === '<') depth++;
+    else if (ch === '>') {
+      depth--;
+      if (depth === 0) return i;
+    } else if (ch === ';' || ch === '{' || ch === '}' || ch === '=') {
+      return -1;
+    } else if ('+/%!&|^'.includes(ch)) {
+      return -1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * C# return-type prefixes may contain parentheses only as a generic argument
+ * (`Task<(int, int)>`, angle depth > 0). At angle depth 0 the sole legal form
+ * is one complete tuple type spanning the whole prefix (`(int, int)`,
+ * `(int Id, string Name)`, `((int, int), string)`), whose outer group must
+ * contain a top-level comma. Anything else — casts `(Foo)`, generic casts
+ * `(Dictionary<int, string>)`, double-parenthesised casts `((int, int))`, or
+ * expression prefixes like `count + (int)` / `c ? (Foo)` — is rejected.
+ */
+function hasUnsafeCsharpPrefixParens(prefixType) {
+  const value = String(prefixType || '').trim();
+  if (!value || (!value.includes('(') && !value.includes(')'))) return false;
+
+  let parenOutsideGeneric = false;
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i];
+    if (ch === '<') {
+      const close = genericAngleClose(value, i);
+      if (close > i) {
+        i = close;
+        continue;
+      }
+    }
+    if (ch === '(' || ch === ')') {
+      parenOutsideGeneric = true;
+      break;
+    }
+  }
+  if (!parenOutsideGeneric) return false;
+
+  if (value[0] !== '(') return true;
+  let depth = 0;
+  let close = -1;
+  let topLevelComma = false;
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i];
+    if (ch === '<') {
+      const end = genericAngleClose(value, i);
+      if (end > i) {
+        i = end;
+        continue;
+      }
+    }
+    if (ch === '(') {
+      depth++;
+    } else if (ch === ')') {
+      depth--;
+      if (depth === 0) {
+        close = i;
+        break;
+      }
+    } else if (ch === ',' && depth === 1) {
+      topLevelComma = true;
+    }
+  }
+  if (close !== value.length - 1) return true;
+  return !topLevelComma;
+}
+
+/**
+ * Reject parameters that are obviously call arguments of a variable's
+ * parenthesised initializer (`Widget w(1, 2)`, `Foo f("x")`, `Bar b(a + c)`).
+ * Type names cannot start with a literal/operator, and expressions cannot be
+ * unnamed parameter types. Syntactically ambiguous forms such as `Widget w(x)`
+ * (`x` looks like a type name) stay intentionally indistinguishable; README's
+ * known limitations document this C++ most-vexing-parse boundary.
+ */
+function isLiteralOrExpressionParameter(param) {
+  if (!param || param.variadic) return false;
+  const type = String(param.type || '').trim();
+  if (!type) return false;
+  if (/^(?:\d|\.\d)/.test(type)) return true;
+  if (/^(?:(?:u8|u|U|L)?['"`])/.test(type)) return true;
+  if (/^(?:true|false|nullptr|NULL|this|new|sizeof|alignof|throw)$/.test(type)) return true;
+  if (/^[!&*+\-/%~?|,;{}]/.test(type)) return true;
+  if (type.startsWith('(')) return true;
+
+  // Look for binary/ternary operators outside nested brackets and template
+  // argument lists; `*` and `&` are intentionally allowed (pointer/reference
+  // types), while `+ - / % ! ? |` are not part of a C-family type spelling.
+  let depth = 0;
+  let angle = 0;
+  let quote = '';
+  for (let i = 0; i < type.length; i++) {
+    const ch = type[i];
+    if (quote) {
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') {
+      depth++;
+      continue;
+    }
+    if (ch === ')' || ch === ']' || ch === '}') {
+      if (depth > 0) depth--;
+      continue;
+    }
+    if (ch === '<' && depth === 0 && angle === 0) {
+      const prev = type[i - 1] || '';
+      const next = type[i + 1] || '';
+      if (/[\w>:$]/.test(prev) && /[\w:$]/.test(next)) {
+        angle++;
+        continue;
+      }
+    }
+    if (ch === '>' && angle > 0) {
+      angle--;
+      continue;
+    }
+    if (depth === 0 && angle === 0 && '+-/%!?=|'.includes(ch)) return true;
+  }
+  return false;
+}
+
+/**
+ * Start offset of a C++ qualified declarator prefix (`Foo::`, `ns::Box<T>::`)
+ * immediately before `nameStart`, or -1. Template argument lists may nest.
+ */
+function qualifierStartBefore(text, mask, nameStart) {
+  const skipTrivia = (index) => {
+    let i = index;
+    while (i >= 0 && (mask[i] !== KIND.CODE || /\s/.test(text[i]))) i--;
+    return i;
+  };
+  let pos = nameStart;
+  let start = -1;
+  for (let guard = 0; guard < 16; guard++) {
+    const colon = skipTrivia(pos - 1);
+    if (colon < 1 || text[colon] !== ':' || text[colon - 1] !== ':' || mask[colon - 1] !== KIND.CODE) {
+      break;
+    }
+    let before = skipTrivia(colon - 2);
+    if (before < 0) break;
+    if (text[before] === '>') {
+      let depth = 0;
+      let open = -1;
+      for (let i = before; i >= 0; i--) {
+        if (mask[i] !== KIND.CODE) continue;
+        const ch = text[i];
+        if (ch === '>') depth++;
+        else if (ch === '<') {
+          depth--;
+          if (depth === 0) {
+            open = i;
+            break;
+          }
+        } else if (depth === 0 && (ch === ';' || ch === '{' || ch === '}' || ch === '=')) {
+          break;
+        }
+      }
+      if (open < 0) break;
+      before = skipTrivia(open - 1);
+      if (before < 0) break;
+    }
+    if (!isWordChar(text[before])) break;
+    let idStart = before;
+    while (idStart > 0 && isWordChar(text[idStart - 1])) idStart--;
+    if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(text.slice(idStart, before + 1))) break;
+    start = idStart;
+    pos = idStart;
+  }
+  return start;
+}
+
+/** Base identifier of the last qualifier segment (`ns::Box<T>::` -> `Box`). */
+function qualifierBaseName(qualifier) {
+  const base = String(qualifier || '').trim().replace(/::\s*$/, '');
+  let depth = 0;
+  let cut = -1;
+  for (let i = 0; i < base.length - 1; i++) {
+    const ch = base[i];
+    if (ch === '<') depth++;
+    else if (ch === '>' && depth > 0) depth--;
+    else if (depth === 0 && ch === ':' && base[i + 1] === ':') {
+      cut = i;
+      i++;
+    }
+  }
+  let segment = (cut >= 0 ? base.slice(cut + 2) : base).trim();
+  const lt = segment.indexOf('<');
+  if (lt >= 0) segment = segment.slice(0, lt).trim();
+  return segment;
+}
+
+/**
+ * Dart optional/named parameter groups (`{...}`, `[...]`) and nested function
+ * / record types using those brackets are not modelled by the C-style
+ * parameter parser. Rejecting the whole declaration is safer than emitting an
+ * invalid signature. C/C++/TS/JS never reach this check.
+ */
+function hasUnsupportedDartParameters(text, mask, openParen, closeParen) {
+  for (let i = openParen + 1; i < closeParen; i++) {
+    if (mask[i] !== KIND.CODE) continue;
+    const ch = text[i];
+    if (ch === '{' || ch === '[') return true;
+  }
+  return false;
+}
+
 /**
  * Try to read a declaration whose name occupies [nameStart, nameEnd).
  * @returns {FunctionModel|null}
@@ -736,6 +1221,25 @@ export function parseDeclaration(text, mask, info, nameStart, nameEnd) {
   // TS: `const x = ...` is not a declaration of a function called x.
   const beforeWord = previousWord(text, mask, nameStart);
   if (style === 'ts' && TS_KEYWORDS_BEFORE_NAME.has(beforeWord)) return null;
+
+  // Member calls / member access (`obj.foo(...)`, `p->foo(...)`) and Dart
+  // named constructors (`A.named(...)`) are never free-function declarations.
+  // Rejecting them keeps call statements out of `findDeclarations` and makes
+  // C# explicit interface implementations (`int IFoo.Bar(...)`) fail closed.
+  if (style === 'cpp') {
+    const previous = previousCodeChar(text, mask, nameStart);
+    if (previous && previous.char === '.') return null;
+    if (previous && previous.char === '~') return null;
+    if (
+      previous &&
+      previous.char === '>' &&
+      previous.index > 0 &&
+      mask[previous.index - 1] === KIND.CODE &&
+      text[previous.index - 1] === '-'
+    ) {
+      return null;
+    }
+  }
 
   let p = skipSpaceForward(text, nameEnd);
 
@@ -953,10 +1457,13 @@ function parseNestedDeclarator(text, mask, info, { name, nameStart, nameEnd }) {
 function parseParenDeclaration(text, mask, info, { name, nameStart, nameEnd, openParen, style }) {
   const close = matchClose(text, openParen, mask);
   if (close < 0) return null;
+  if (info.id === 'dart' && hasUnsupportedDartParameters(text, mask, openParen, close)) {
+    return null;
+  }
 
   const after =
     style === 'cpp'
-      ? classifyAfterParamsCpp(text, mask, close + 1)
+      ? classifyAfterParamsCpp(text, mask, close + 1, info)
       : classifyAfterParamsTs(text, mask, close + 1);
   if (!after) return null;
 
@@ -967,30 +1474,54 @@ function parseParenDeclaration(text, mask, info, { name, nameStart, nameEnd, ope
   let isMethod = false;
 
   if (style === 'cpp') {
-    const qualifierMatch = text
-      .slice(Math.max(0, nameStart - 240), nameStart)
-      .match(/(?:[A-Za-z_$][\w$]*\s*::\s*)+$/);
-    if (qualifierMatch) {
-      qualifier = qualifierMatch[0].trim();
-      headStart = nameStart - qualifierMatch[0].length;
+    const qualifierStart = qualifierStartBefore(text, mask, headStart);
+    if (qualifierStart >= 0) {
+      qualifier = text.slice(qualifierStart, nameStart).trim();
+      headStart = qualifierStart;
     }
     const prefixStart = declarationHeadStart(text, mask, headStart);
-    const typeRange = stripPrefixSpecifiers(text, mask, prefixStart, headStart);
+    if (info.id === 'dart') {
+      // `typedef Name = ... Function(...)` (new-style Dart typedef) and
+      // assignment expressions are not function declarations.
+      const beforeHead = previousCodeChar(text, mask, prefixStart);
+      if (beforeHead && beforeHead.char === '=') return null;
+    }
+    const typeRange = stripPrefixSpecifiers(text, mask, prefixStart, headStart, info);
     // `else f(x);` / `return f(x);`: what precedes the name is a statement
     // keyword, not a type, so this is a call and not a declaration. Comments
     // between the type and the name must not count as type text.
-    if (NOT_A_TYPE_WORD.test(codeOnlyText(text, mask, typeRange.start, typeRange.end))) {
+    const prefixType = codeOnlyText(text, mask, typeRange.start, typeRange.end);
+    const trimmedPrefix = prefixType.trim();
+    const expressionPrefix =
+      ((info.id === 'dart' || info.id === 'csharp' || info.id === 'java') &&
+        /\b(?:await|yield|async)\b/.test(prefixType)) ||
+      ((info.id === 'java' || info.id === 'dart') && /\bassert\b/.test(prefixType)) ||
+      // Dart top-level arrow bodies: `int twice(int x) => helper(x);` makes a
+      // later call look like `returnType = "int twice(int x) =>"`.
+      (info.id === 'dart' && prefixType.includes('=>')) ||
+      // Java/C# cast expressions: a Java return type never contains
+      // parentheses after annotations/modifiers are stripped; a C# prefix may
+      // only contain them as a generic argument or one complete tuple type.
+      (info.id === 'java' && (prefixType.includes('(') || prefixType.includes(')'))) ||
+      (info.id === 'csharp' && hasUnsafeCsharpPrefixParens(trimmedPrefix));
+    if (
+      NOT_A_TYPE_WORD.test(prefixType) ||
+      expressionPrefix ||
+      hasUnsafeCppStylePrefix(prefixType) ||
+      hasUnsupportedDeclarationHead(info.id, prefixType)
+    ) {
       return null;
     }
     returnType = { text: typeRange.text, start: typeRange.start, end: typeRange.end };
     headStart = trimRange(text, prefixStart, headStart).start;
 
     const hasPrefixType = returnType.text.length > 0;
-    if (!hasPrefixType && !qualifier) return null;
-    if (!hasPrefixType && qualifier) {
-      // constructor: `Foo::Foo(...)`
-    } else if (!hasPrefixType) {
-      return null;
+    if (!hasPrefixType) {
+      if (!qualifier) return null;
+      // Without a return type only a real constructor (`Foo::Foo(...)`,
+      // `ns::Foo::Foo(...)`, `Box<T>::Box(...)`) is a declaration. Qualified
+      // static calls such as `Math::add(5, 6)` are not.
+      if (qualifierBaseName(qualifier) !== name) return null;
     }
   } else {
     if (after.returnType) {
@@ -1015,6 +1546,13 @@ function parseParenDeclaration(text, mask, info, { name, nameStart, nameEnd, ope
   }
 
   const { params, chunks } = parseParamList(text, mask, style, openParen, close);
+  if (
+    style === 'cpp' &&
+    info.family === 'cpp' &&
+    params.some((param) => isLiteralOrExpressionParameter(param))
+  ) {
+    return null;
+  }
 
   let bodyStart = -1;
   let bodyEnd = -1;
@@ -1203,6 +1741,31 @@ function dedupeModels(models) {
 }
 
 /**
+ * Enumerate every parseable function declaration in source order. Same-name
+ * overloads and prototype/definition pairs are all listed separately; tokens
+ * that do not parse as declarations are skipped.
+ *
+ * @param {string} text
+ * @param {Uint8Array} mask
+ * @param {{id?: string}} info
+ * @returns {FunctionModel[]}
+ */
+export function listDeclarations(text, mask, info) {
+  if (typeof text !== 'string' || !mask || !info) return [];
+  if (!isSupportedLanguage(info.id)) return [];
+  const models = [];
+  const pattern = /[A-Za-z_$][A-Za-z0-9_$]*/g;
+  let match;
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > 0 && isWordChar(text[match.index - 1])) continue;
+    if (mask[match.index] !== KIND.CODE) continue;
+    const model = parseDeclaration(text, mask, info, match.index, match.index + match[0].length);
+    if (model) models.push(model);
+  }
+  return dedupeModels(models).sort((left, right) => left.nameStart - right.nameStart);
+}
+
+/**
  * @typedef {Object} Analysis
  * @property {boolean} ok
  * @property {string} [code] machine-readable failure code
@@ -1281,6 +1844,19 @@ export function analyzeAt(text, offset, langId, cachedMask) {
 }
 
 function analyzeAtCore(text, offset, langId, cachedMask) {
+  if (!isSupportedLanguage(langId)) {
+    return {
+      ok: false,
+      code: 'unsupported-language',
+      message: m('core.cursor.unsupportedLanguage', { lang: langId || 'plaintext' }),
+      langId,
+      text,
+      mask: cachedMask || null,
+      declarations: [],
+      multipleDeclarations: false,
+      typedefs: new Map(),
+    };
+  }
   const info = langInfo(langId);
   const mask = cachedMask || classifyCode(text, info.family);
   const { table: typedefs } = collectTypedefs(text, mask, info, text.length);
@@ -1314,7 +1890,7 @@ function analyzeAtCore(text, offset, langId, cachedMask) {
         message: m('core.cursor.notFunction', { word: word.word }),
       };
     }
-    model = pickDeclarationByCursor(text, mask, declarations, offset);
+    model = pickCallSiteDeclaration(text, mask, declarations, offset, word);
     return {
       ...base,
       ok: true,
@@ -1336,11 +1912,38 @@ function analyzeAtCore(text, offset, langId, cachedMask) {
   };
 }
 
-/** Prefer the overload whose parenthesis range contains the cursor. */
-function pickDeclarationByCursor(text, mask, declarations, offset) {
+/**
+ * Prefer a declaration whose parenthesis range contains the cursor, then a
+ * true call site with same-name overloads prefers the overload whose parameter
+ * count matches the call's argument count, then a body that contains the
+ * cursor, and finally the first declaration. The body check is a fallback for
+ * calls that live inside a function body but do not match any overload arity.
+ */
+function pickCallSiteDeclaration(text, mask, declarations, offset, word) {
   for (const decl of declarations) {
     if (decl.paramListOpen < 0) continue;
     if (offset > decl.paramListOpen && offset <= decl.paramListClose) return decl;
+  }
+  if (declarations.length > 1 && word) {
+    let p = skipSpaceForward(text, word.end);
+    if (text[p] === '<') {
+      const close = matchClose(text, p, mask, '<', '>');
+      if (close > p) p = skipSpaceForward(text, close + 1);
+    }
+    if (text[p] === '(') {
+      const close = matchClose(text, p, mask);
+      if (close > p) {
+        let argCount = 0;
+        for (const chunk of splitTopLevel(text, p + 1, close, mask, { angles: false })) {
+          const trimmed = trimRange(text, chunk.start, chunk.end);
+          if (trimmed.start < trimmed.end) argCount++;
+        }
+        const exact = declarations.filter(
+          (decl) => Array.isArray(decl.params) && decl.params.length === argCount,
+        );
+        if (exact.length > 0) return exact[0];
+      }
+    }
   }
   for (const decl of declarations) {
     if (decl.bodyStart >= 0 && offset > decl.bodyStart && offset <= decl.bodyEnd) return decl;

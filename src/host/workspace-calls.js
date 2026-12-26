@@ -69,11 +69,6 @@ const TS_EXTENSIONS = ['ts', 'tsx', 'mts', 'cts', 'js', 'jsx', 'mjs', 'cjs'];
 const GENERIC_EXTENSIONS = {
   java: ['java'],
   csharp: ['cs'],
-  rust: ['rs'],
-  go: ['go'],
-  swift: ['swift'],
-  kotlin: ['kt', 'kts'],
-  php: ['php'],
   dart: ['dart'],
 };
 
@@ -313,8 +308,12 @@ function emptyResult(extra = {}) {
  *   maxFiles?: number,
  *   maxSites?: number,
  *   maxChars?: number,
- *   concurrency?: number
+ *   concurrency?: number,
+ *   onProgress?: (progress: {done:number, total:number}) => void
  * }} input
+ *   `onProgress` is called once for every finished candidate file (including
+ *   skipped, unreadable and prefiltered ones). `total` is fixed after
+ *   `findFiles` is sorted and truncated to `maxFiles`.
  * @returns {Promise<{
  *   files: any[],
  *   scannedFiles: number,
@@ -335,6 +334,7 @@ export async function scanWorkspaceCallSites({
   maxSites,
   maxChars,
   concurrency,
+  onProgress,
 }) {
   const info = analysis && analysis.info;
   const model = analysis && analysis.model;
@@ -358,11 +358,33 @@ export async function scanWorkspaceCallSites({
   }
   if (!Array.isArray(uris)) return emptyResult({ error: 'search' });
 
+  const pathOfUri = (uri) => normalizePath(uri && (uri.fsPath || uri.path || uri.toString()));
+  // Deterministic candidate order: sort by normalized path *before* applying
+  // the file cap and before scanning, so different `findFiles` orders yield the
+  // same scanned files and the same whole-file prefix at the site cap.
+  uris = uris
+    .slice()
+    .sort((left, right) => {
+      const a = pathOfUri(left);
+      const b = pathOfUri(right);
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
+
   const candidates = uris.length;
   const truncatedCandidates = candidates > fileLimit;
   if (truncatedCandidates) uris = uris.slice(0, fileLimit);
+  const progressTotal = uris.length;
+  let progressDone = 0;
+  const reportProgress = () => {
+    progressDone++;
+    if (typeof onProgress !== 'function') return;
+    try {
+      onProgress({ done: progressDone, total: progressTotal });
+    } catch {
+      /* progress reporting is best-effort */
+    }
+  };
 
-  const pathOfUri = (uri) => normalizePath(uri && (uri.fsPath || uri.path || uri.toString()));
   const activeUid = document.uri.toString();
   const activePath = pathOfUri(document.uri);
   const workspaceRoots = workspaceRootPaths();
@@ -413,7 +435,7 @@ export async function scanWorkspaceCallSites({
    * or `{ scanned: true, entry?, moduleMeta? }` so the caller can keep
    * deterministic order.
    */
-  const scanOne = async (uri) => {
+  const scanOneCandidate = async (uri) => {
     if (!uri) return null;
     if (sameFile(uri, document.uri)) return null;
 
@@ -516,6 +538,16 @@ export async function scanWorkspaceCallSites({
         module,
       },
     };
+  };
+
+  const scanOne = async (uri) => {
+    try {
+      return await scanOneCandidate(uri);
+    } catch {
+      return null;
+    } finally {
+      reportProgress();
+    }
   };
 
   const { results, cancelled: poolCancelled } = await mapLimit(

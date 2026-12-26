@@ -1,18 +1,19 @@
 /**
  * "Edit function signature" lightbulb.
  *
- * The Code Action mirrors the command semantics exactly: the cursor must sit on
- * the identifier that starts a declaration (normally the function name). Doing
- * so keeps the lightbulb off every call site — the refactor is advertised once,
- * on the declaration itself, instead of decorating the whole file.
+ * The declaration itself advertises the refactor through the same review panel
+ * as the keyboard shortcut. Call sites also offer a lightweight action that
+ * points the panel directly at the declaration they resolve to (the model comes
+ * from the parser's call-site analysis, so overloads stay precise).
  *
  * The provider never edits anything: it returns a command that opens the same
- * review panel as the keyboard shortcut, so every safety rule (preview, diff,
- * atomic WorkspaceEdit) applies unchanged.
+ * review panel, so every safety rule (preview, diff, atomic WorkspaceEdit)
+ * applies unchanged.
  */
 
 import * as vscode from 'vscode';
-import { analyzeText, maskForDocument } from './session.js';
+import { maskForDocument } from './session.js';
+import { analyzeAt } from '../core/signature.js';
 import { LANGUAGE_IDS } from '../core/lang.js';
 import { t } from '../i18n.js';
 
@@ -27,16 +28,35 @@ import { t } from '../i18n.js';
 export function signatureCodeActionsAt(document, range) {
   if (!document || typeof document.getText !== 'function') return [];
   if (!range || !range.start || typeof document.offsetAt !== 'function') return [];
+  if (!LANGUAGE_IDS.includes(document.languageId)) return [];
 
   let analysis;
   try {
     const offset = document.offsetAt(range.start);
     const text = document.getText();
-    analysis = analyzeText(text, offset, document.languageId, maskForDocument(document, text));
+    // Lightweight parse only: no call-site scan, editability probe or typedef
+    // collection is needed to decide whether an action belongs here.
+    analysis = analyzeAt(text, offset, document.languageId, maskForDocument(document, text));
   } catch {
     return [];
   }
-  if (!analysis || analysis.ok !== true || analysis.fromCallSite) return [];
+  if (!analysis || analysis.ok !== true || !analysis.model) return [];
+
+  if (analysis.fromCallSite) {
+    const title = t('codeAction.editCalledSignature', { name: analysis.model.name });
+    const action = new vscode.CodeAction(title, vscode.CodeActionKind.RefactorRewrite);
+    action.command = {
+      command: 'signatureRefactor.open',
+      title,
+      arguments: [
+        {
+          uri: document.uri.toString(),
+          offset: analysis.model.nameStart,
+        },
+      ],
+    };
+    return [action];
+  }
 
   const title = t('codeAction.editSignature');
   const action = new vscode.CodeAction(title, vscode.CodeActionKind.RefactorRewrite);

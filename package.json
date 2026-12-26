@@ -2,7 +2,7 @@
   "name": "signature-refactor",
   "displayName": "%displayName%",
   "description": "%description%",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "publisher": "Goldfishjysswmq",
   "license": "MIT",
   "repository": {
@@ -43,7 +43,6 @@
     "java",
     "typescript",
     "javascript",
-    "python",
     "webview"
   ],
   "galleryBanner": {
@@ -64,11 +63,6 @@
     "onLanguage:javascriptreact",
     "onLanguage:java",
     "onLanguage:csharp",
-    "onLanguage:rust",
-    "onLanguage:go",
-    "onLanguage:swift",
-    "onLanguage:kotlin",
-    "onLanguage:php",
     "onLanguage:dart"
   ],
   "contributes": {
@@ -86,6 +80,11 @@
       {
         "command": "signatureRefactor.extractTypedef",
         "title": "%command.extractTypedef.title%",
+        "category": "Signature Refactor"
+      },
+      {
+        "command": "signatureRefactor.showOutput",
+        "title": "%command.showOutput.title%",
         "category": "Signature Refactor"
       }
     ],
@@ -133,6 +132,30 @@
           "maximum": 200,
           "scope": "window",
           "description": "%config.maxImpactItems.description%"
+        },
+        "signatureRefactor.semanticCheck": {
+          "type": "string",
+          "enum": [
+            "off",
+            "hint",
+            "filter"
+          ],
+          "enumDescriptions": [
+            "%config.semanticCheck.off%",
+            "%config.semanticCheck.hint%",
+            "%config.semanticCheck.filter%"
+          ],
+          "default": "hint",
+          "scope": "window",
+          "description": "%config.semanticCheck.description%"
+        },
+        "signatureRefactor.semanticTimeoutMs": {
+          "type": "number",
+          "default": 1500,
+          "minimum": 200,
+          "maximum": 10000,
+          "scope": "window",
+          "description": "%config.semanticTimeoutMs.description%"
         },
         "signatureRefactor.applyRecursivelyToCalls": {
           "type": "boolean",
@@ -336,7 +359,7 @@
     "preview": "node scripts/build.mjs && node scripts/preview-panel.mjs",
     "icon": "py -3 scripts/make-icon.py",
     "vsix": "node scripts/build.mjs && node scripts/package.mjs",
-    "test:ui": "node scripts/build.mjs && node scripts/test-webview.mjs && node scripts/test-typedef-webview.mjs && node scripts/test-delete-webview.mjs && node scripts/test-remote-webview.mjs && node scripts/test-add-webview.mjs && node scripts/test-responsive.mjs && node scripts/test-complex-webview.mjs && node scripts/test-comment-webview.mjs",
+    "test:ui": "node scripts/build.mjs && node scripts/test-webview.mjs && node scripts/test-typedef-webview.mjs && node scripts/test-delete-webview.mjs && node scripts/test-remote-webview.mjs && node scripts/test-add-webview.mjs && node scripts/test-responsive.mjs && node scripts/test-complex-webview.mjs && node scripts/test-comment-webview.mjs && node scripts/test-semantic-webview.mjs",
     "smoke": "node scripts/smoke.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint .",

@@ -17,10 +17,12 @@ import {
 import {
   canAddParameter,
   canDeleteParameter,
+  declarationsHaveSameSignature,
   describeEditable,
   findLinkedDeclarations,
   previewSignature,
 } from '../core/plan.js';
+import { listDeclarations } from '../core/signature.js';
 import { buildHierarchy } from '../core/hierarchy.js';
 import { supportsParameterDefaults } from '../core/lang.js';
 import { findParameterUsages } from '../core/usage.js';
@@ -31,11 +33,17 @@ import {
 } from '../core/typedef-extract.js';
 import { renderHtml } from '../webview/html.js';
 import { readConfig } from './config.js';
-import { resolveCallSiteConfidence } from './confidence.js';
+import {
+  DEFAULT_SEMANTIC_TIMEOUT_MS,
+  resolveCallSiteConfidence,
+  resolveRemoteCallSiteConfidence,
+} from './confidence.js';
 import { showSignatureDiff } from './diff.js';
+import { logLine } from './log.js';
 import { canScanWorkspace } from './workspace-calls.js';
 import { createRemoteController } from './remote.js';
 import { getStrings, resolveLocale, setLocale, translate } from '../i18n.js';
+import { lineAt, lineStarts } from '../core/text.js';
 
 const VIEW_TYPE = 'signatureRefactor.panel';
 
@@ -47,7 +55,7 @@ const VIEW_TYPE = 'signatureRefactor.panel';
  * @property {string} locale
  * @property {boolean} [applying]
  * @property {any} [remote]
- * @property {() => void} [refreshConfidence]
+ * @property {(options?: {force?: boolean}) => Promise<void>} [refreshSemanticConfidence]
  * @property {() => void} [rescanRemoteIfNeeded]
  * @property {() => void} [startRemoteScan]
  * @property {(paramId:any) => Promise<void>} [extractTypedef]
@@ -98,6 +106,8 @@ function uiPayload(locale, settings) {
     groupBorderColor: settings.groupBorderColor,
     longPressMs: settings.longPressMs,
     maxImpactItems: settings.maxImpactItems,
+    semanticCheck: settings.semanticCheck,
+    semanticTimeoutMs: settings.semanticTimeoutMs,
     showHierarchy: settings.showHierarchy,
     expandHierarchy: settings.expandHierarchy,
   };
@@ -194,6 +204,8 @@ function buildBootState(document, analysis, settings, locale, options = {}) {
     })),
     longPressMs: settings.longPressMs,
     maxImpactItems: settings.maxImpactItems,
+    semanticCheck: settings.semanticCheck,
+    semanticTimeoutMs: settings.semanticTimeoutMs,
     canAddParam: canAddParameter(model, documentText, analysis.mask, editable, info),
     defaultsEnabled: supportsParameterDefaults(info),
     fileLine: `${file}:${line}`,
@@ -235,7 +247,7 @@ function extractableParamItems(analysis, locale, placement) {
 
 /**
  * @param {vscode.ExtensionContext} context
- * @param {{focusStructure?: boolean}} [options]
+ * @param {{focusStructure?: boolean, target?: {uri?: string, offset?: number}}} [options]
  */
 export async function openRefactorPanel(context, options = {}) {
   const settings = readConfig();
@@ -249,8 +261,21 @@ export async function openRefactorPanel(context, options = {}) {
   }
 
   const document = editor.document;
-  const offset = document.offsetAt(editor.selection.active);
-  const text = document.getText();
+  let text = document.getText();
+  let offset = document.offsetAt(editor.selection.active);
+  const target = options && options.target;
+  if (target && typeof target === 'object') {
+    const targetOffset = Number(target.offset);
+    if (
+      typeof target.uri === 'string' &&
+      target.uri === document.uri.toString() &&
+      Number.isInteger(targetOffset) &&
+      targetOffset >= 0 &&
+      targetOffset <= text.length
+    ) {
+      offset = targetOffset;
+    }
+  }
 
   let analysis;
   try {
@@ -262,8 +287,62 @@ export async function openRefactorPanel(context, options = {}) {
   }
 
   if (!analysis.ok) {
-    vscode.window.showWarningMessage(analysis.message);
-    return;
+    const canPick =
+      analysis.code === 'no-identifier' || analysis.code === 'not-a-function';
+    if (!canPick) {
+      vscode.window.showWarningMessage(analysis.message);
+      return;
+    }
+    if (typeof vscode.window.showQuickPick !== 'function') {
+      vscode.window.showWarningMessage(analysis.message);
+      return;
+    }
+    const mask = analysis.mask || maskForDocument(document, text);
+    const declarations = listDeclarations(text, mask, analysis.info);
+    if (declarations.length === 0) {
+      vscode.window.showWarningMessage(translate(locale, 'host.warn.noDeclarations'));
+      return;
+    }
+    const starts = lineStarts(text);
+    const items = declarations.map((decl) => ({
+      label: previewSignature(decl, identityEditFor(decl)),
+      description: translate(locale, 'host.quickPick.line', {
+        line: lineAt(starts, decl.nameStart) + 1,
+      }),
+      offset: decl.nameStart,
+    }));
+    let picked;
+    try {
+      picked = await vscode.window.showQuickPick(items, {
+        title: translate(locale, 'host.quickPick.title'),
+        placeHolder: translate(locale, 'host.quickPick.placeholder'),
+        matchOnDescription: true,
+        ignoreFocusOut: true,
+      });
+    } catch {
+      return;
+    }
+    if (!picked || !Number.isInteger(picked.offset)) return;
+    const currentEditor = vscode.window.activeTextEditor;
+    if (!currentEditor || currentEditor.document !== document) return;
+    text = document.getText();
+    if (picked.offset < 0 || picked.offset > text.length) return;
+    try {
+      analysis = analyzeText(
+        text,
+        picked.offset,
+        document.languageId,
+        maskForDocument(document, text),
+      );
+    } catch (error) {
+      const message = error && error.message ? error.message : String(error);
+      vscode.window.showErrorMessage(translate(locale, 'host.error.parse', { message }));
+      return;
+    }
+    if (!analysis.ok) {
+      vscode.window.showWarningMessage(analysis.message);
+      return;
+    }
   }
 
   if (active) {
@@ -346,6 +425,16 @@ export async function openRefactorPanel(context, options = {}) {
     locale,
     confidenceToken: 0,
     applying: false,
+    semantic: {
+      generation: 0,
+      key: '',
+      done: false,
+      task: Promise.resolve(),
+      localToken: 0,
+      localPending: null,
+      local: { key: '', items: [], stats: null },
+      remote: { key: '', items: [], stats: null },
+    },
     remote: {
       enabled: remoteEnabled,
       status: !settings.crossFileCallSites
@@ -397,28 +486,293 @@ export async function openRefactorPanel(context, options = {}) {
     });
   };
 
-  /**
-   * Ask the language server which declaration each visible call site resolves
-   * to. This is deliberately fire-and-forget: no provider means every row stays
-   * `unverified`, and the panel remains fully usable.
-   */
-  const postConfidence = () => {
+  const emptySemanticStats = () => ({
+    total: 0,
+    semantic: 0,
+    mismatch: 0,
+    unverified: 0,
+    timeouts: 0,
+    aborted: false,
+  });
+
+  const postConfidenceItems = (items, stats) => {
     if (active !== instance) return;
-    const token = ++instance.confidenceToken;
-    const analysis = session.analysis;
-    resolveCallSiteConfidence(document, analysis, {
-      limit: limitOf(instance.settings.maxImpactItems),
-      isCancelled: () => active !== instance || token !== instance.confidenceToken,
-    })
-      .then((items) => {
-        if (active !== instance || token !== instance.confidenceToken) return;
-        void panel.webview.postMessage({ type: 'confidence', payload: { items } });
-      })
-      .catch(() => {
-        /* confidence is optional */
-      });
+    void panel.webview.postMessage({
+      type: 'confidence',
+      payload: { items, stats: stats || null },
+    });
   };
-  instance.refreshConfidence = postConfidence;
+
+  const postRemoteConfidenceItems = (items, stats) => {
+    if (active !== instance) return;
+    void panel.webview.postMessage({
+      type: 'remoteConfidence',
+      payload: { items, stats: stats || null },
+    });
+  };
+
+  /**
+   * Validity key of the semantic confidence state: document version, function
+   * name, parameter count and the current remote scan token/status.
+   */
+  const semanticStateKey = () =>
+    [
+      session.version,
+      session.analysis.model.name,
+      session.analysis.model.params.length,
+      instance.remote.scanToken,
+      instance.remote.status,
+    ].join('|');
+
+  const localSemanticKey = () =>
+    [session.version, session.analysis.model.name, session.analysis.model.params.length].join('|');
+
+  const remoteSemanticEligible = () => {
+    const remote = instance.remote;
+    return Boolean(
+      remote.enabled &&
+        remote.status === 'ready' &&
+        remote.files.length > 0 &&
+        remote.modelName === session.analysis.model.name &&
+        remote.paramCount === session.analysis.model.params.length,
+    );
+  };
+
+  /** Name ranges of the active declaration plus same-signature siblings. */
+  const activeDeclarationRanges = (analysis) => {
+    const model = analysis.model;
+    const ranges = [];
+    const push = (decl) => {
+      if (
+        decl &&
+        Number.isInteger(decl.nameStart) &&
+        Number.isInteger(decl.nameEnd) &&
+        decl.nameEnd > decl.nameStart
+      ) {
+        ranges.push({ start: decl.nameStart, end: decl.nameEnd });
+      }
+    };
+    push(model);
+    const { linked } = findLinkedDeclarations(model, analysis.declarations || []);
+    for (const decl of linked) push(decl);
+    return ranges;
+  };
+
+  /** Accepted definition ranges for remote calls: active file + paired files. */
+  const acceptedForRemoteCalls = (analysis) => {
+    const model = analysis.model;
+    const entries = [{ document, ranges: activeDeclarationRanges(analysis) }];
+    for (const file of instance.remote.files || []) {
+      if (!file || file.paired !== true || !file.document || !Array.isArray(file.declarations)) {
+        continue;
+      }
+      const ranges = [];
+      for (const decl of file.declarations) {
+        if (!decl || decl.name !== model.name) continue;
+        if (!declarationsHaveSameSignature(model, decl)) continue;
+        if (
+          Number.isInteger(decl.nameStart) &&
+          Number.isInteger(decl.nameEnd) &&
+          decl.nameEnd > decl.nameStart
+        ) {
+          ranges.push({ start: decl.nameStart, end: decl.nameEnd });
+        }
+      }
+      if (ranges.length > 0) entries.push({ document: file.document, ranges });
+    }
+    return entries;
+  };
+
+  /**
+   * Start (or reuse) the single semantic confidence task covering every local
+   * and remote call site. Local and remote resolver pools are bounded to four
+   * workers and run one after another; a module-wide gate in `confidence.js`
+   * keeps at most four definition requests holding/waiting for a slot across
+   * overlapping resolver generations. Already timed-out underlying provider
+   * calls cannot be cancelled and may linger briefly; the consecutive-timeout
+   * breaker stops further work.
+   *
+   * @param {{force?: boolean}} [options]
+   */
+  const startSemanticConfidence = (options = {}) => {
+    if (active !== instance) return Promise.resolve();
+    const semantic = instance.semantic;
+    const force = options && options.force === true;
+    const mode = instance.settings.semanticCheck;
+
+    if (mode === 'off') {
+      semantic.generation++;
+      semantic.localToken++;
+      semantic.localPending = null;
+      semantic.key = semanticStateKey();
+      semantic.done = true;
+      semantic.task = Promise.resolve();
+      semantic.local = { key: '', items: [], stats: null };
+      semantic.remote = { key: '', items: [], stats: null };
+      postConfidenceItems([], null);
+      postRemoteConfidenceItems([], null);
+      return semantic.task;
+    }
+
+    const key = semanticStateKey();
+    if (!force && semantic.key === key && semantic.task) return semantic.task;
+    semantic.generation++;
+    const generation = semantic.generation;
+    semantic.key = key;
+    semantic.done = false;
+    if (force) {
+      semantic.local = { key: '', items: [], stats: null };
+      semantic.remote = { key: '', items: [], stats: null };
+    }
+
+    const analysis = session.analysis;
+    const localKey = localSemanticKey();
+    const remoteEligible = remoteSemanticEligible();
+    const remoteKey = remoteEligible
+      ? [
+          localKey,
+          instance.remote.scanToken,
+          instance.remote.modelName,
+          instance.remote.paramCount,
+        ].join('|')
+      : '';
+    if (!remoteEligible) {
+      semantic.remote = { key: '', items: [], stats: null };
+    }
+    const timeoutMs = instance.settings.semanticTimeoutMs;
+    const stale = () =>
+      active !== instance || generation !== semantic.generation || key !== semanticStateKey();
+
+    const task = (async () => {
+      let localItems;
+      let localStats;
+      if (!force && semantic.local.key === localKey) {
+        localItems = semantic.local.items;
+        localStats = semantic.local.stats;
+      } else {
+        // Local resolution is keyed only by document state, so a scan finishing
+        // (which changes the remote key) reuses a pending local request
+        // instead of issuing duplicate definition calls.
+        let pending =
+          !force && semantic.localPending && semantic.localPending.key === localKey
+            ? semantic.localPending
+            : null;
+        if (!pending) {
+          const localToken = ++semantic.localToken;
+          const promise = resolveCallSiteConfidence(document, analysis, {
+            acceptedRanges: activeDeclarationRanges(analysis),
+            timeoutMs,
+            isCancelled: () =>
+              active !== instance ||
+              semantic.localToken !== localToken ||
+              localSemanticKey() !== localKey,
+          }).catch(() => null);
+          const entry = { key: localKey, promise, startedAt: Date.now(), logged: false };
+          pending = entry;
+          semantic.localPending = entry;
+          void promise.then(() => {
+            if (semantic.localPending === entry) semantic.localPending = null;
+          });
+        }
+        const result = await pending.promise;
+        if (!result || stale()) return;
+        localItems = result.items;
+        localStats = result.stats;
+        semantic.local = { key: localKey, items: localItems, stats: localStats };
+        if (!pending.logged) {
+          pending.logged = true;
+          logLine(
+            `[confidence] local total=${localStats.total} semantic=${localStats.semantic} mismatch=${localStats.mismatch} unverified=${localStats.unverified} timeouts=${localStats.timeouts} aborted=${localStats.aborted} ms=${Date.now() - pending.startedAt}`,
+          );
+        }
+      }
+      if (stale()) return;
+      postConfidenceItems(localItems, localStats);
+
+      if (remoteEligible) {
+        let remoteItems;
+        let remoteStats;
+        if (!force && semantic.remote.key === remoteKey) {
+          remoteItems = semantic.remote.items;
+          remoteStats = semantic.remote.stats;
+        } else {
+          const started = Date.now();
+          const result = await resolveRemoteCallSiteConfidence(
+            instance.remote.files,
+            document,
+            analysis,
+            {
+              accepted: acceptedForRemoteCalls(analysis),
+              timeoutMs,
+              isCancelled: stale,
+            },
+          );
+          if (stale()) return;
+          remoteItems = result.items;
+          remoteStats = result.stats;
+          semantic.remote = { key: remoteKey, items: remoteItems, stats: remoteStats };
+          logLine(
+            `[confidence] remote total=${remoteStats.total} semantic=${remoteStats.semantic} mismatch=${remoteStats.mismatch} unverified=${remoteStats.unverified} timeouts=${remoteStats.timeouts} aborted=${remoteStats.aborted} ms=${Date.now() - started}`,
+          );
+        }
+        if (stale()) return;
+        postRemoteConfidenceItems(remoteItems, remoteStats);
+      } else if (instance.remote.enabled && instance.remote.status === 'ready') {
+        postRemoteConfidenceItems([], emptySemanticStats());
+      }
+
+      if (stale()) return;
+      semantic.done = true;
+    })().catch(() => {
+      if (active === instance && generation === semantic.generation && semantic.key === key) {
+        semantic.done = true;
+      }
+    });
+
+    semantic.task = task;
+    return task;
+  };
+  instance.refreshSemanticConfidence = (options = {}) => startSemanticConfidence(options);
+
+  /**
+   * `filter` mode applies only after waiting at most `semanticTimeoutMs` for
+   * the semantic task of the current state to finish. A timeout falls back to
+   * the user's own selection; it never waits indefinitely.
+   */
+  const waitForSemanticBudget = async (timeoutMs) => {
+    const semantic = instance.semantic;
+    const budget =
+      Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+        ? Math.floor(Number(timeoutMs))
+        : DEFAULT_SEMANTIC_TIMEOUT_MS;
+    const key = semanticStateKey();
+    if (!(semantic.key === key && semantic.task)) void startSemanticConfidence();
+    if (semantic.key === key && semantic.done) {
+      logLine('[confidence] apply-wait mode=filter result=ready ms=0');
+      return { ready: true, key };
+    }
+    const started = Date.now();
+    let timedOut = false;
+    let timer = null;
+    try {
+      await Promise.race([
+        semantic.task || Promise.resolve(),
+        new Promise((resolve) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            resolve(undefined);
+          }, budget);
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+    const ready = !timedOut && semantic.key === key && semantic.done === true;
+    logLine(
+      `[confidence] apply-wait mode=filter result=${ready ? 'ready' : 'timeout'} ms=${Date.now() - started}`,
+    );
+    return { ready, key };
+  };
 
   /* ----- project layer: calls in other workspace files -------------- */
 
@@ -429,6 +783,9 @@ export async function openRefactorPanel(context, options = {}) {
     session,
     identityEditFor,
     isActive: () => active === instance,
+    onRemoteReady: () => {
+      void startSemanticConfidence();
+    },
   });
   const {
     computeRemoteView,
@@ -437,6 +794,7 @@ export async function openRefactorPanel(context, options = {}) {
     waitForRemoteScan,
     verifyRemoteFiles,
     rescanRemoteIfNeeded,
+    dispose: disposeRemoteController,
   } = remoteController;
   const statusMessage = (message, timeout = 5000) => {
     if (typeof vscode.window.setStatusBarMessage === 'function') {
@@ -484,12 +842,22 @@ export async function openRefactorPanel(context, options = {}) {
     if (active !== instance || instance.applying) return;
     instance.applying = true;
     postBusy(true);
+    const logApply = (result, reason = '', extra = {}) => {
+      logLine(
+        `[apply] result=${result} localEdits=${extra.localEdits || 0} remoteFiles=${
+          extra.remoteFiles || 0
+        } excluded=${extra.excluded || 0} skipped=${extra.skipped || 0}${
+          reason ? ` reason=${reason}` : ''
+        }`,
+      );
+    };
     try {
       // A project-layer apply must include the scanned remote calls. Waiting a
       // few seconds is better than silently applying the declaration alone.
       await waitForRemoteScan();
       if (active !== instance) return;
       if (instance.remote.enabled && instance.remote.status === 'scanning') {
+        logApply('rejected', 'scan-incomplete');
         postBusy(false);
         vscode.window.showWarningMessage(tr('host.warn.remoteScanIncomplete'));
         return;
@@ -497,28 +865,59 @@ export async function openRefactorPanel(context, options = {}) {
       // A failed scan is not the same as "no other files": refuse the whole
       // apply instead of silently touching only the active declaration.
       if (instance.remote.enabled && instance.remote.status === 'error') {
+        logApply('rejected', 'scan-error');
         postBusy(false);
         vscode.window.showWarningMessage(tr('host.warn.remoteScanFailed'));
         return;
       }
 
       if (!session.refresh()) {
+        logApply('rejected', 'relocate-failed');
         postBusy(false);
         vscode.window.showWarningMessage(tr('host.warn.relocateFailed'));
         return;
       }
       if (session.analysis.editable && session.analysis.editable.structureOnly) {
+        logApply('rejected', 'structure-only');
         postBusy(false);
         vscode.window.showErrorMessage(tr('core.plan.structuredReadOnly'));
         return;
       }
-      const excluded = normalizeExcluded(session.analysis, rawExcluded);
+
+      // `filter` mode enforces the semantic rule host-side: wait at most
+      // `semanticTimeoutMs` for the current semantic task, then force every
+      // `mismatch` site of the active state into this apply's exclusions.
+      let semanticReady = false;
+      if (instance.settings.semanticCheck === 'filter') {
+        const waited = await waitForSemanticBudget(instance.settings.semanticTimeoutMs);
+        if (active !== instance) return;
+        semanticReady = waited.ready === true;
+      }
+
+      const rawLocal = Array.isArray(rawExcluded) ? rawExcluded.slice() : [];
+      const rawRemote = Array.isArray(rawExcludedRemote) ? rawExcludedRemote.slice() : [];
+      if (semanticReady) {
+        for (const item of instance.semantic.local.items) {
+          if (item && item.level === 'mismatch') rawLocal.push(item.id);
+        }
+        if (remoteSemanticEligible()) {
+          for (const item of instance.semantic.remote.items) {
+            if (item && item.level === 'mismatch') rawRemote.push({ file: item.file, id: item.id });
+          }
+        }
+      }
+      const excluded = normalizeExcluded(session.analysis, rawLocal);
       const edited = toEdited(session.analysis.model, editedPayload);
       const plan = session.plan(edited, excluded);
-      const remoteExcluded = normalizeExcludedRemote(rawExcludedRemote);
+      const remoteExcluded = normalizeExcludedRemote(rawRemote);
       const remoteView = computeRemoteView(edited, remoteExcluded);
 
       if (!plan.ok) {
+        logApply('rejected', 'plan-invalid', {
+          remoteFiles: remoteView.plans.length,
+          excluded: (plan.stats.excludedCalls || 0) + (remoteView.stats.excludedCalls || 0),
+          skipped: (plan.stats.skippedCalls || 0) + (remoteView.stats.skippedCalls || 0),
+        });
         postValidation(plan, excluded, remoteView);
         postBusy(false);
         const first = plan.errors[0];
@@ -526,11 +925,17 @@ export async function openRefactorPanel(context, options = {}) {
         return;
       }
       if (!plan.stats.changed && !remoteView.stats.changed) {
+        logApply('rejected', 'no-changes');
         panel.dispose();
         statusMessage(tr('host.status.noChanges'));
         return;
       }
       if (remoteView.stats.failedFiles > 0) {
+        logApply('rejected', 'remote-plan', {
+          localEdits: plan.edits.length,
+          excluded: (plan.stats.excludedCalls || 0) + (remoteView.stats.excludedCalls || 0),
+          skipped: (plan.stats.skippedCalls || 0) + (remoteView.stats.skippedCalls || 0),
+        });
         postBusy(false);
         vscode.window.showWarningMessage(
           tr('host.warn.remotePlan', { count: remoteView.stats.failedFiles }),
@@ -542,6 +947,10 @@ export async function openRefactorPanel(context, options = {}) {
         const unchanged = await verifyRemoteFiles(remoteView.plans);
         if (active !== instance) return;
         if (!unchanged) {
+          logApply('rejected', 'remote-changed', {
+            localEdits: plan.edits.length,
+            remoteFiles: remoteView.plans.length,
+          });
           postBusy(false);
           vscode.window.showWarningMessage(tr('host.warn.remoteChanged'));
           if (instance.remote.enabled) startRemoteScan();
@@ -549,12 +958,26 @@ export async function openRefactorPanel(context, options = {}) {
         }
       }
 
+      const excludedCalls = (plan.stats.excludedCalls || 0) + (remoteView.stats.excludedCalls || 0);
+      const skippedCalls = (plan.stats.skippedCalls || 0) + (remoteView.stats.skippedCalls || 0);
       const applied = await commitEdits(plan.edits, remoteView.plans);
       if (!applied) {
+        logApply('failed', 'apply-failed', {
+          localEdits: plan.edits.length,
+          remoteFiles: remoteView.plans.length,
+          excluded: excludedCalls,
+          skipped: skippedCalls,
+        });
         postBusy(false);
         vscode.window.showErrorMessage(tr('host.error.applyFailed'));
         return;
       }
+      logApply('ok', '', {
+        localEdits: plan.edits.length,
+        remoteFiles: remoteView.plans.length,
+        excluded: excludedCalls,
+        skipped: skippedCalls,
+      });
 
       const stats = plan.stats;
       const parts = [];
@@ -583,8 +1006,6 @@ export async function openRefactorPanel(context, options = {}) {
       }
       const summary = parts.length ? parts.join(tr('host.summary.separator')) : tr('host.summary.declaration');
 
-      const excludedCalls = (stats.excludedCalls || 0) + (remoteView.stats.excludedCalls || 0);
-      const skippedCalls = (stats.skippedCalls || 0) + (remoteView.stats.skippedCalls || 0);
       if (excludedCalls > 0 && skippedCalls > 0) {
         vscode.window.showWarningMessage(
           tr('host.warn.appliedWithExcludedAndSkipped', {
@@ -785,10 +1206,10 @@ export async function openRefactorPanel(context, options = {}) {
   instance.deleteParam = beginParamDeletion;
   instance.startRemoteScan = startRemoteScan;
 
-  // Start resolving call-site definitions as soon as the panel opens; the
-  // result only decorates the impact list. The workspace scan runs in parallel.
-  void postConfidence();
+  // Start the workspace scan first so the semantic confidence task settles on
+  // a stable scan token; the scan's ready callback refreshes remote confidence.
   if (instance.remote.enabled) startRemoteScan();
+  void startSemanticConfidence();
 
   // Re-evaluate the setting when `signatureRefactor.crossFileCallSites` changes
   // while the panel is open.
@@ -815,8 +1236,8 @@ export async function openRefactorPanel(context, options = {}) {
         const remoteView = computeRemoteView(edited, normalizeExcludedRemote(message.excludedRemote));
         postValidation(session.plan(edited, excluded), excluded, remoteView);
         if (session.version !== previousVersion) {
-          postConfidence();
           if (instance.remote.enabled) startRemoteScan();
+          void startSemanticConfidence();
         }
         break;
       }
@@ -834,8 +1255,8 @@ export async function openRefactorPanel(context, options = {}) {
           return;
         }
         if (session.version !== previousVersion) {
-          postConfidence();
           if (instance.remote.enabled) startRemoteScan();
+          void startSemanticConfidence();
         }
         const excluded = normalizeExcluded(session.analysis, message.excluded);
         const edited = toEdited(session.analysis.model, message.edited);
@@ -884,6 +1305,10 @@ export async function openRefactorPanel(context, options = {}) {
   const disposeSubscription = panel.onDidDispose(() => {
     messageSubscription.dispose();
     disposeSubscription.dispose();
+    instance.semantic.generation++;
+    instance.semantic.localToken++;
+    instance.semantic.localPending = null;
+    if (typeof disposeRemoteController === 'function') disposeRemoteController();
     instance.applying = false;
     if (active === instance) active = null;
   });
@@ -899,12 +1324,15 @@ export function applyConfigurationChange() {
   const settings = readConfig();
   const locale = resolveLocale(settings.language, appLanguage());
 
-  const previousMaxImpactItems = active.settings.maxImpactItems;
   const previousScan = {
     maxFiles: active.settings.scanMaxFiles,
     maxSites: active.settings.scanMaxSites,
     maxFileSizeKB: active.settings.scanMaxFileSizeKB,
     scanTimeoutMs: active.settings.scanTimeoutMs,
+  };
+  const previousSemantic = {
+    check: active.settings.semanticCheck,
+    timeoutMs: active.settings.semanticTimeoutMs,
   };
   Object.assign(active.settings, settings);
   active.locale = locale;
@@ -931,11 +1359,11 @@ export function applyConfigurationChange() {
   ) {
     active.startRemoteScan();
   }
-  if (
-    active.settings.maxImpactItems !== previousMaxImpactItems &&
-    typeof active.refreshConfidence === 'function'
-  ) {
-    active.refreshConfidence();
+  const semanticChanged =
+    active.settings.semanticCheck !== previousSemantic.check ||
+    active.settings.semanticTimeoutMs !== previousSemantic.timeoutMs;
+  if (semanticChanged && typeof active.refreshSemanticConfidence === 'function') {
+    void active.refreshSemanticConfidence({ force: true });
   }
 }
 

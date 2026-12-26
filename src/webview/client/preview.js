@@ -36,15 +36,20 @@ import { $ } from './dom.js';
   }
 
   function currentExcluded() {
-    return Array.from(state.excludedCallIds)
-      .map((value) => Number(value))
+    const ids = new Set();
+    for (const value of state.excludedCallIds) ids.add(Number(value));
+    for (const value of state.autoExcludedCallIds) ids.add(Number(value));
+    return Array.from(ids)
       .filter((value) => Number.isInteger(value))
       .sort((a, b) => a - b);
   }
 
   function currentExcludedRemote() {
     const out = [];
-    for (const key of state.excludedRemote) {
+    const keys = new Set();
+    for (const key of state.excludedRemote) keys.add(key);
+    for (const key of state.autoExcludedRemote) keys.add(key);
+    for (const key of keys) {
       const sep = key.lastIndexOf(REMOTE_SEP);
       if (sep < 0) continue;
       const file = key.slice(0, sep);

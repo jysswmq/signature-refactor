@@ -1,5 +1,102 @@
 # Changelog
 
+## 0.7.0
+
+LSP 语义校验升级（`off` / `hint` / `filter` 三模式）、交互入口与可观测性增强、Java / C# / Dart 基础支持，以及语言支持如实化与正确性修复。
+
+- **语义校验升级**：
+  - 新增 `signatureRefactor.semanticCheck`（`off` / `hint` / `filter`，默认 `hint`）与 `signatureRefactor.semanticTimeoutMs`
+    （默认 1500，范围 200–10000，`scope: window`）。`off` 不发送任何 definition 请求、不显示标签；`hint` 只显示
+    `语义 / 未验证 / 不匹配` 标签，绝不改变勾选；`filter` 自动取消勾选并锁定所有 `不匹配` 调用处（本地 + 跨文件），
+    行上显示“语义不匹配：已按语义过滤排除”并带可读 `aria-label`/`title`，`语义` 与 `未验证` 仍可勾选。
+  - 自动排除与用户手动取消勾选分开记录：切回 `hint`/`off` 时只释放自动排除项，手动选择保持不变；自动排除变化会
+    重新触发 preview，实际发送给宿主的 `excluded` / `excludedRemote`（preview/diff/apply）始终包含自动排除项；
+    文件级全选只统计非自动排除的可勾选行，`indeterminate` 状态正确。全部可勾选调用处均为 `未验证` 时显示
+    “语言服务器未返回定义，未应用语义过滤”提示；只要有 `semantic` 或 `mismatch` 结果即隐藏。
+  - 宿主端 `filter` 强制：`applyEdit` 在等待扫描、状态检查与 `session.refresh()` 之后，等待当前状态的语义置信度任务
+    至多 `semanticTimeoutMs`；预算内完成且 key（文档版本 + 函数名 + 参数个数 + 远程扫描 token/status）一致时，把所有
+    `mismatch` 的本地 id 与远程 `{file, id}` 强制并入本次排除（远程 TS/JS 绑定因此自动走别名回退）；超时则按用户已有
+    勾选继续并在诊断日志记录。`hint`/`off` 不等待也不强制。配置热更新切换 `semanticCheck` / `semanticTimeoutMs` 会
+    立即重跑语义任务（`off` 清空标签），`maxImpactItems` 变化不再触发置信度刷新。
+  - 置信度引擎（`confidence.js`）：每个 definition 请求增加 `timeoutMs` 超时（`Promise.race` + `finally` 清理计时器，
+    超时记为 `unverified`）；连续 8 次超时触发熔断，其余目标立即按 `unverified` 返回，非超时结果重置连续计数；
+    两个 resolver 返回 `{ items, stats }`，`stats = { total, semantic, mismatch, unverified, timeouts, aborted }`。
+  - 同步声明感知：本地 resolver 接受 `acceptedRanges`（活动声明 + 同文件同签名声明名区间），远程 resolver 接受
+    `accepted` 文档/区间列表（活动文件同签名声明 + 每个 `paired` 远程文件的同签名声明）；命中任一接受范围即
+    `semantic`，落在活动/远程文件但不匹配为 `mismatch`，其它位置保持 `unverified`（省略 `accepted` 时向后兼容）。
+  - `maxImpactItems` 语义统一：仅限制预览列表长度（`0` = 全部），本地与远程语义检查始终覆盖全部调用处（移除远程
+    硬编码上限 120 与本地按预览截断的旧行为），同步更新设置文案与文档。
+- **交互入口与可观测性**：
+  - `signatureRefactor.open` 的 QuickPick 回退：光标不在声明/调用上（`no-identifier` / `not-a-function`）时枚举当前
+    文件可解析函数声明（含重载/原型与定义，新增 core `listDeclarations`）并弹出 QuickPick；选中后打开对应函数，
+    取消不做事，无声明时给出本地化提示；显式 `options.target = { uri, offset }` 可精确打开指定声明。
+  - 调用处 Code Action「编辑 `name` 的签名…」：调用处灯泡返回指向被调用声明名偏移的 `signatureRefactor.open`
+    命令参数（重载时按实参个数选择对应声明）；声明处 action 保持不变；provider 改用轻量 `analyzeAt` 分析，
+    不支持语言返回 `[]`。
+  - 跨文件扫描状态栏进度：`scanWorkspaceCallSites` 新增 `onProgress({done,total})`（每个候选文件完成时回调，含跳过、
+    读取失败与预过滤）；扫描期间显示 `$(sync~spin) Signature Refactor: 已完成/总数`（未收到进度前显示本地化进行中文案），
+    扫描 ready/error/cancel/停止或面板关闭时隐藏并释放。
+  - 诊断日志：新增 `src/host/log.js` 懒创建 `Signature Refactor` Output 通道，记录 `[scan]` / `[confidence]` /
+    `[apply]` 结构化英文摘要（耗时、候选/扫描文件数、条目数、站点数、置信度计数、超时/熔断、应用结果与原因码，
+    `filter` 等待超时也记录），不含源码、参数名、表达式、函数体或文件路径，无遥测/网络；新增命令
+    `signatureRefactor.showOutput`（查看诊断日志 / Show Diagnostics Log）调用 `channel.show(true)`。
+  - 扫描顺序确定性：对**同一候选集合**，候选 URI 先按归一化路径排序再应用文件上限与扫描/汇总，因此不同 `findFiles`
+    返回顺序会得到相同的文件顺序与达到 `scanMaxSites` 时保留的完整文件前缀；当匹配文件数超过 `fileLimit + 1` 时，
+    `findFiles` 返回哪个子集由 VS Code 决定，本扩展不保证跨不同子集的结果相同。修复 `waitForRemoteScan` 超时计时器
+    未清理的潜在悬挂计时器。
+- **语言支持**：
+  - Java：支持前导修饰符、注解（`@Override`、`@SuppressWarnings("...")`、全限定注解，可同行/单独行/多个）、方法级
+    类型参数、泛型返回/参数类型、`throws A, B.C` 后缀与接口声明；返回类型只替换类型部分，修饰符/注解/throws 保留。
+  - C#：支持前导修饰符、前导特性 `[Attr]` / `[Attr(...)]`（可多个）、方法名后泛型与泛型返回类型、默认参数
+    （并启用默认参数顺序校验）；`where` 约束与表达式体成员安全失败为 `not-a-function`。
+  - Dart：支持参数列表后 `async` / `async*` / `sync*` 再进入函数体，并避免把 `await f(...)` 误判为声明。
+  - 安全失败栅栏（返回 `not-a-function`，不生成非法原型）：`=>` 箭头/表达式体在 C 风格参数后分类中直接拒绝；
+    Dart 箭头函数体（含 `async =>`）、命名参数组 `{...}` / 可选位置参数组 `[...]`（含嵌套函数类型中的括号）、
+    各类构造器（`A(...)`、`A.named(...)`、`const`/`factory`/`external`）、新式 `typedef X = ... Function(...)`、
+    getter/setter、带 `@` 注解的方法、`external`/`abstract` 声明；Java 带括号头的类型声明（`record`/`enum`/
+    `interface`/`class`）、`@interface` 与 `new` 表达式；C# `record`/`record struct`/`record class`、C# 12 主构造器
+    （`class`/`struct`/`interface`/`enum Foo(...)`）、`delegate`、显式接口实现（`IFoo.Bar(...)`）、析构器、`where`
+    约束与表达式体成员；点号/箭头限定的成员调用（`obj.foo(...)`、`p->foo(...)`）不再被误判为函数声明。
+  - 移除未安全支持的语言：`LANGUAGE_TABLE`、`activationEvents` 与扫描扩展名只保留 12 个语言 id（C/C++/CUDA/
+    Objective-C(++)/TS/JS/TSX/JSX/Java/C#/Dart），移除 Rust/Kotlin/Swift/Go/PHP/Python 激活与 `python` 关键词；
+    未知/不支持语言由 `analyzeAt` 返回 `unsupported-language`（本地化提示含语言 id），Code Action 返回 `[]`，`open` 命令
+    走警告路径、不弹 QuickPick。README 支持范围改为“完整支持 / 基础支持（已测试）/ 暂不支持”三档。
+- **正确性修复**：
+  - 解析安全栅栏扩展（均为 `not-a-function`，不进入 QuickPick/声明列表）：C 风格声明前缀以 `,` 结尾或包含 `{`/`}`/`;`
+    时拒绝（C++ 构造初始化列表尾项 `: x(a), y(0)`、Java/Dart 带参枚举常量）；Java/Dart 表达式前缀加入 `assert`
+    （`static_assert` 仍由既有保护处理）；Dart 返回类型前缀含 `=>`（顶层箭头函数体内的调用不再继承箭头前缀）；
+    Java 剥离注解后的返回类型前缀只要包含 `(` 或 `)` 即拒绝（覆盖 `base + (int) foo(1)`、`c ? (Foo) f() : b`、
+    `(List<String>) get(1)`，`@Anno(x = (1 + 2))` 注解括号先剥离）；C# 对前缀做结构判定——尖括号外层不出现圆括号，
+    唯一例外是整个前缀恰好是一个带顶层逗号的完整元组组（保留 `(int, int)`、命名/多行/嵌套元组、`Task<(int, int)>`，
+    拒绝 `(Foo)`、`(Dictionary<int, string>)`、`(ValueTuple<int, int>)`、`((int, int))` 后接调用、`count + (int)Compute(3)`、
+    `(Foo)Bar(1) + Other(2)`、`c ? (Foo)Bar(1) : b`）；C++ 仅当无返回类型的限定名末段与函数名相同（`Foo::Foo(...)`、
+    `ns::Foo::Foo(...)`、`Box<T>::Box(...)`）才识别为构造器，`Math::add(5, 6)` 等静态限定调用不再误判；实参为字面量/
+    表达式的 C++ 变量括号初始化（`Widget w(1, 2)`、`w("x")`、`w(a + b)`）被过滤；析构器与成员调用不再误判为声明。
+    模板类外定义限定符 `Box<T>::get(...)` / `ns::Box<std::vector<T>>::get(...)` 现可正常解析编辑。
+  - 重载调用处定位：`pickCallSiteDeclaration` 顺序调整为「参数列表包含 → 实参个数匹配 → 函数体包含兜底」，
+    位于另一重载函数体内的 `log(x)` 会正确指向单参数重载（Code Action 与 `open` 一致）。
+  - 置信度全局并发闸门：`host/confidence.js` 增加模块级 4 槽信号量包裹 `executeDefinitionProvider` 调用，跨 resolver、
+    跨代重叠时**同一时刻占槽或被等待的 definition 请求峰值 ≤ 4**；等待槽位受请求剩余 `timeoutMs` 与取消轮询约束
+    （超时按 `unverified` 并计超时，取消不计超时），`finally` 幂等释放槽位，无死锁或槽位泄漏。已超时的底层
+    `executeDefinitionProvider` 调用无法取消，槽位释放/移交后可能短暂残留，由连续超时熔断在 8 次后停止继续发送。
+  - 文档收窄：README/CHANGELOG 明确扫描排序只对同一候选集合确定、`findFiles` 超限子集由 VS Code 决定；补充成员调用
+    调用处灯泡的文本启发式局限与 C++ most vexing parse（`Widget w(x)` / `w(a * b)` / `w()`）例外说明。
+  - 修复 TS/JS 排除远程调用处 + import 本地改名生成悬空标识：`planModuleBindings` 新增按文件排除信息
+    `excludedByFile`，`canRenameLocal` 不再把被排除调用处的名字区间视为可改名；存在被排除调用时 import/本地再导出
+    自动回退为别名 `新名 as 旧名`（`add as combine`），被排除与未排除调用都保持合法；`host/remote.js` 的
+    `computeRemoteView` 传入归一化排除集合。`filter` 模式自动排除的远程 `mismatch` 同样触发该回退。
+  - 修复 C#/Dart 等语言中 `await f(...)` 被误识别为函数声明的问题；C# 默认参数重排遵循“必填参数在前，默认参数在后”。
+  - `package.json` / `package-lock.json` / `CHANGELOG.md` 版本同步为 `0.7.0`。
+- **测试**：`node:test` 用例扩到 **281** 个（新增 Java/C#/Dart 解析与计划、Dart 箭头体/参数组/构造器/typedef、
+  Dart 顶层箭头与 Java/C# 强转上下文矩阵（复合表达式、三元、泛型/ValueTuple/双括号强转；C# 元组正例与
+  `Task<(int, int)>` 计划保留）的安全失败、构造初始化列表/枚举常量/assert/变量括号初始化/限定构造成员等伪声明过滤、
+  模板类限定符、重载体内调用定位、QuickPick 过滤伪声明与回退/取消/英文/目标偏移、调用处 Code Action 与重载定位、
+  置信度超时/熔断/计数重置/全局占槽 ≤4 并发闸门/槽位等待超时与取消/同文件与配对声明接受范围、`filter` 本地与远程
+  强制、别名回退端到端、运行期语义模式切换、apply 等待超时、扫描确定性/进度/取消、状态栏、诊断日志与 `showOutput`、
+  配置与 manifest 校验等）；无头 UI 新增 `scripts/test-semantic-webview.mjs` 32 项检查（hint 不改勾选、filter 自动取消
+  并锁定与原因可见、载荷包含自动排除、切回 hint 释放自动项保留手动项、全未验证提示、off 隐藏标签、文件级不确定态等），
+  无头 UI 检查共 **301** 项。
+
 ## 0.6.1
 
 同文件多声明同步，以及 C/C++ `#include` 与 TS/JS `import`/`export` 跨文件配对同步。

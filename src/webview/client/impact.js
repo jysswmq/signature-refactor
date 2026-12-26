@@ -1,5 +1,5 @@
 /** Webview client module: impact. */
-import { ctx, state, limitOf } from './context.js';
+import { ctx, state, limitOf, remoteKey } from './context.js';
 import { h, $, L } from './dom.js';
 
   /* ---------------------------------------------------------------- */
@@ -32,7 +32,12 @@ import { h, $, L } from './dom.js';
     }
   }
 
+  function isSelectableCallRow(row) {
+    return Boolean(row && row.selectable === true && Number.isInteger(Number(row.id)));
+  }
+
   function confidenceBadge(id) {
+    if (state.semanticCheck === 'off') return null;
     const level = state.callConfidence.get(Number(id));
     if (level !== 'semantic' && level !== 'unverified' && level !== 'mismatch') return null;
     return h('span', {
@@ -40,6 +45,76 @@ import { h, $, L } from './dom.js';
       text: L(`impact.confidence.${level}`),
       title: L(`impact.confidence.${level}.title`),
     });
+  }
+
+  function sameSet(left, right) {
+    if (left.size !== right.size) return false;
+    for (const value of left) if (!right.has(value)) return false;
+    return true;
+  }
+
+  /**
+   * Recompute the auto-excluded sets from the stored confidence maps and the
+   * active semantic mode. Manual exclusions live in separate sets, so leaving
+   * `filter` releases only automatic exclusions.
+   * @returns {boolean} whether the effective auto-exclusion sets changed
+   */
+  function refreshAutoExclusions() {
+    const nextLocal = new Set();
+    const nextRemote = new Set();
+    if (state.semanticCheck === 'filter') {
+      for (const [id, level] of state.callConfidence) {
+        const numeric = Number(id);
+        if (level === 'mismatch' && Number.isInteger(numeric)) nextLocal.add(numeric);
+      }
+      for (const [key, level] of state.remoteConfidence) {
+        if (level === 'mismatch') nextRemote.add(key);
+      }
+    }
+    const changed =
+      !sameSet(state.autoExcludedCallIds, nextLocal) ||
+      !sameSet(state.autoExcludedRemote, nextRemote);
+    state.autoExcludedCallIds = nextLocal;
+    state.autoExcludedRemote = nextRemote;
+    return changed;
+  }
+
+  /**
+   * Every selectable call site (local + remote) came back `unverified` from the
+   * language server. Returns false while results are missing or while a remote
+   * scan is still running.
+   */
+  function semanticUnverifiedNotice() {
+    if (state.semanticCheck !== 'filter') return false;
+    if (state.remote && state.remote.status === 'scanning') return false;
+    const localSelectable = (state.previews || []).some((row) => isSelectableCallRow(row));
+    for (const row of state.previews || []) {
+      if (!isSelectableCallRow(row)) continue;
+      if (!state.callConfidence.has(Number(row.id))) return false;
+    }
+    let remoteSelectable = false;
+    for (const file of state.remoteFiles || []) {
+      for (const row of Array.isArray(file.rows) ? file.rows : []) {
+        if (row.kind === 'declaration' || row.kind === 'binding') continue;
+        if (!isSelectableCallRow(row)) continue;
+        remoteSelectable = true;
+        if (!state.remoteConfidence.has(remoteKey(file.uid, row.id))) return false;
+      }
+    }
+    if (!localSelectable && !remoteSelectable) return false;
+    const totalCalls =
+      state.stats && typeof state.stats.totalCalls === 'number' ? state.stats.totalCalls : 0;
+    if (totalCalls > 0 && state.callConfidence.size === 0) return false;
+    if (totalCalls > 0 && state.callConfidence.size < totalCalls) return false;
+    const levels = [];
+    for (const level of state.callConfidence.values()) levels.push(level);
+    for (const level of state.remoteConfidence.values()) levels.push(level);
+    if (levels.length === 0) return false;
+    return levels.every((level) => level === 'unverified');
+  }
+
+  function hasLocalSelectableRow(rows) {
+    return rows.some((row) => isSelectableCallRow(row));
   }
 
   function renderImpact() {
@@ -79,62 +154,79 @@ import { h, $, L } from './dom.js';
       return;
     }
 
+    if (hasLocalSelectableRow(rows) && semanticUnverifiedNotice()) {
+      body.append(
+        h('div', {
+          class: 'impact-note',
+          'data-sr-note': 'semantic-unverified',
+          role: 'note',
+          text: L('impact.confidence.noServer'),
+        }),
+      );
+    }
+
     const limit = limitOf(state.maxImpactItems);
     for (const row of rows.slice(0, limit)) {
+      const selectable = isSelectableCallRow(row);
+      const id = selectable ? Number(row.id) : -1;
+      const autoExcluded =
+        selectable && state.semanticCheck === 'filter' && state.autoExcludedCallIds.has(id);
+      const manuallyExcluded = selectable && state.excludedCallIds.has(id);
+      const effectiveStatus =
+        autoExcluded || manuallyExcluded ? 'excluded' : row.status;
       const statusClass =
-        row.status === 'reordered'
+        effectiveStatus === 'reordered'
           ? ''
-          : row.status === 'skipped'
+          : effectiveStatus === 'skipped'
             ? ' is-skipped'
-            : row.status === 'renamed'
+            : effectiveStatus === 'renamed'
               ? ' is-renamed'
-              : row.status === 'excluded'
+              : effectiveStatus === 'excluded'
                 ? ' is-excluded'
                 : ' is-unchanged';
       const bodyCell = h('div', { class: 'row-body' });
       const badge = confidenceBadge(row.id);
       if (badge) bodyCell.append(badge);
-      if (row.status === 'reordered' || row.status === 'renamed') {
+      if (effectiveStatus === 'reordered' || effectiveStatus === 'renamed') {
         bodyCell.append(
           h('span', { class: 'row-before', text: row.before }),
           h('span', { class: 'row-arrow', text: '→' }),
           h('span', { class: 'row-after', text: row.after }),
         );
-        if (row.status === 'renamed' && row.detail) {
+        if (effectiveStatus === 'renamed' && row.detail) {
           bodyCell.append(h('span', { class: 'row-note', text: row.detail }));
         }
-      } else if (row.status === 'skipped' || row.status === 'excluded') {
+      } else if (effectiveStatus === 'skipped' || effectiveStatus === 'excluded') {
+        const detail = autoExcluded
+          ? L('impact.confidence.autoExcluded')
+          : row.detail ||
+            L(
+              effectiveStatus === 'excluded'
+                ? 'impact.excludedFallback'
+                : 'impact.skippedFallback',
+            );
         bodyCell.append(
           h('span', { class: 'row-before', text: row.before }),
-          h('span', {
-            class: 'row-note',
-            text: `⚠ ${
-              row.detail ||
-              L(row.status === 'excluded' ? 'impact.excludedFallback' : 'impact.skippedFallback')
-            }`,
-          }),
+          h('span', { class: 'row-note', text: `⚠ ${detail}` }),
         );
       } else {
         bodyCell.append(h('span', { class: 'row-before', text: row.before }));
       }
 
       const lineCell = h('div', { class: 'row-line' });
-      const rowSelectable = row.selectable === true && Number.isInteger(Number(row.id));
-      if (rowSelectable) {
+      if (selectable) {
+        const aria = autoExcluded
+          ? L('impact.confidence.autoExcludedAria', { call: row.before, line: row.line })
+          : L('impact.selectCallAria', { call: row.before, line: row.line });
         const checkbox = h('input', {
           type: 'checkbox',
           class: 'row-check',
           'data-call-id': String(row.id),
-          'aria-label': L('impact.selectCallAria', {
-            call: row.before,
-            line: row.line,
-          }),
-          title: L('impact.selectCallAria', {
-            call: row.before,
-            line: row.line,
-          }),
+          'aria-label': aria,
+          title: aria,
         });
-        checkbox.checked = row.selected !== false;
+        checkbox.checked = !autoExcluded && !manuallyExcluded;
+        if (autoExcluded) checkbox.disabled = true;
         checkbox.addEventListener('change', () => toggleCallSite(row, checkbox));
         lineCell.append(checkbox);
       }
@@ -161,8 +253,13 @@ import { h, $, L } from './dom.js';
   }
 
   function toggleCallSite(row, checkbox) {
-    if (!row.selectable) return;
+    if (!row || row.selectable !== true) return;
     const id = Number(row.id);
+    if (!Number.isInteger(id)) return;
+    if (state.semanticCheck === 'filter' && state.autoExcludedCallIds.has(id)) {
+      checkbox.checked = false;
+      return;
+    }
     if (checkbox.checked) state.excludedCallIds.delete(id);
     else state.excludedCallIds.add(id);
     row.selected = checkbox.checked;
@@ -171,4 +268,11 @@ import { h, $, L } from './dom.js';
     ctx.schedulePreview(0);
   }
 
-Object.assign(ctx, { renderMessages, confidenceBadge, renderImpact, toggleCallSite });
+Object.assign(ctx, {
+  renderMessages,
+  confidenceBadge,
+  renderImpact,
+  toggleCallSite,
+  refreshAutoExclusions,
+  semanticUnverifiedNotice,
+});

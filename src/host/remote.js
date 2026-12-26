@@ -16,7 +16,7 @@ import { planModuleBindings } from '../core/modules.js';
 import { langInfo } from '../core/lang.js';
 import { applyEdits, assertDisjoint, lineAt, lineStarts } from '../core/text.js';
 import { t as m } from '../i18n.js';
-import { resolveRemoteCallSiteConfidence } from './confidence.js';
+import { logLine } from './log.js';
 import { canScanWorkspace, scanWorkspaceCallSites } from './workspace-calls.js';
 
 /**
@@ -27,8 +27,17 @@ import { canScanWorkspace, scanWorkspaceCallSites } from './workspace-calls.js';
  * @param {any} deps.session
  * @param {(model:any)=>any} deps.identityEditFor
  * @param {() => boolean} deps.isActive
+ * @param {() => void} [deps.onRemoteReady]
  */
-export function createRemoteController({ panel, document, instance, session, identityEditFor, isActive }) {
+export function createRemoteController({
+  panel,
+  document,
+  instance,
+  session,
+  identityEditFor,
+  isActive,
+  onRemoteReady,
+}) {
   const emptyRemoteStats = () => ({
     files: 0,
     filesWithEdits: 0,
@@ -113,6 +122,7 @@ export function createRemoteController({ panel, document, instance, session, ide
           newName: edited.name,
           activeModule: remote.activeModule,
           files: filesMap,
+          excludedByFile: excludedMap instanceof Map ? excludedMap : new Map(),
         });
       } catch {
         bindingPlan = null;
@@ -403,22 +413,60 @@ export function createRemoteController({ panel, document, instance, session, ide
     });
   };
 
-  const postRemoteConfidence = () => {
+  /** @type {any} */
+  let scanStatusItem = null;
+
+  const disposeScanStatus = () => {
+    const item = scanStatusItem;
+    scanStatusItem = null;
+    if (!item) return;
+    try {
+      if (typeof item.hide === 'function') item.hide();
+    } catch {
+      /* status bar item may already be gone */
+    }
+    try {
+      if (typeof item.dispose === 'function') item.dispose();
+    } catch {
+      /* best-effort cleanup */
+    }
+  };
+
+  const showScanStatus = () => {
+    disposeScanStatus();
     if (!isActive()) return;
-    const remote = instance.remote;
-    if (!remote.enabled || remote.status !== 'ready' || remote.files.length === 0) return;
-    const token = ++remote.confidenceToken;
-    resolveRemoteCallSiteConfidence(remote.files, document, session.analysis, {
-      limit: 120,
-      isCancelled: () => !isActive() || token !== remote.confidenceToken,
-    })
-      .then((items) => {
-        if (!isActive() || token !== remote.confidenceToken) return;
-        void panel.webview.postMessage({ type: 'remoteConfidence', payload: { items } });
-      })
-      .catch(() => {
-        /* confidence is optional */
-      });
+    if (
+      !vscode.window ||
+      typeof vscode.window.createStatusBarItem !== 'function' ||
+      !vscode.StatusBarAlignment
+    ) {
+      return;
+    }
+    try {
+      const item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
+      if (!item) return;
+      item.text = `$(sync~spin) ${m('host.statusBar.scanning')}`;
+      item.tooltip = m('host.statusBar.scanningTooltip');
+      if (typeof item.show === 'function') item.show();
+      scanStatusItem = item;
+    } catch {
+      scanStatusItem = null;
+    }
+  };
+
+  const updateScanStatus = (progress) => {
+    if (!scanStatusItem) return;
+    const done = Math.max(0, Number(progress && progress.done) || 0);
+    const total = Math.max(0, Number(progress && progress.total) || 0);
+    scanStatusItem.text = `$(sync~spin) Signature Refactor: ${done}/${total}`;
+    scanStatusItem.tooltip = m('host.statusBar.scanningTooltip');
+  };
+
+  const scanStatusLabel = (result) => {
+    const entries = Array.isArray(result && result.files) ? result.files.length : 0;
+    if (result && result.error) return 'error';
+    if (entries === 0) return 'empty';
+    return 'ready';
   };
 
   /**
@@ -435,6 +483,12 @@ export function createRemoteController({ panel, document, instance, session, ide
     remote.moduleMeta = new Map();
     remote.activeModule = null;
     remote.confidenceToken++;
+    disposeScanStatus();
+    showScanStatus();
+    const startedAt = Date.now();
+    logLine(
+      `[scan] start files=${instance.settings.scanMaxFiles} maxSites=${instance.settings.scanMaxSites}`,
+    );
     postRemoteState();
 
     remote.ready = (async () => {
@@ -447,12 +501,23 @@ export function createRemoteController({ panel, document, instance, session, ide
           maxFiles: instance.settings.scanMaxFiles,
           maxSites: instance.settings.scanMaxSites,
           maxChars: instance.settings.scanMaxFileSizeKB * 1024,
+          onProgress: (progress) => {
+            if (!isActive() || token !== remote.scanToken) return;
+            updateScanStatus(progress);
+          },
         });
       } catch {
         result = { error: 'scan' };
       }
       if (!isActive() || token !== remote.scanToken) return;
-      if (result.cancelled) return;
+      if (result.cancelled) {
+        disposeScanStatus();
+        logLine(
+          `[scan] done ms=${Date.now() - startedAt} candidates=0 scanned=0 entries=0 sites=0 truncated=false status=cancelled`,
+        );
+        return;
+      }
+      disposeScanStatus();
 
       if (result.error) {
         remote.status = 'error';
@@ -472,8 +537,25 @@ export function createRemoteController({ panel, document, instance, session, ide
         remote.modelName = session.analysis.model.name;
         remote.paramCount = session.analysis.model.params.length;
       }
+      logLine(
+        `[scan] done ms=${Date.now() - startedAt} candidates=${result.candidateFiles || 0} scanned=${result.scannedFiles || 0} entries=${
+          Array.isArray(result.files) ? result.files.length : 0
+        } sites=${result.totalSites || 0} truncated=${Boolean(result.truncated)} status=${scanStatusLabel(result)}${
+          result.error ? ` error=${result.error}` : ''
+        }`,
+      );
       postRemoteState();
-      if (remote.status === 'ready') postRemoteConfidence();
+      // Ready: refresh remote confidence. Error: the key still changed, so a
+      // fresh semantic task keeps local labels available for the failed scan.
+      if (remote.status === 'ready' || remote.status === 'error') {
+        if (typeof onRemoteReady === 'function') {
+          try {
+            onRemoteReady();
+          } catch {
+            /* confidence refresh is best-effort */
+          }
+        }
+      }
     })();
   };
 
@@ -483,10 +565,17 @@ export function createRemoteController({ panel, document, instance, session, ide
   ) => {
     const remote = instance.remote;
     if (!remote.enabled || remote.status !== 'scanning') return;
-    await Promise.race([
-      remote.ready,
-      new Promise((resolve) => setTimeout(resolve, timeoutMs)),
-    ]);
+    let timer = null;
+    try {
+      await Promise.race([
+        remote.ready,
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
   };
 
   /**
@@ -537,6 +626,7 @@ export function createRemoteController({ panel, document, instance, session, ide
     remote.enabled = false;
     remote.scanToken++;
     remote.confidenceToken++;
+    disposeScanStatus();
     remote.files = [];
     remote.moduleMeta = new Map();
     remote.activeModule = null;
@@ -544,14 +634,23 @@ export function createRemoteController({ panel, document, instance, session, ide
     postRemoteState();
   };
 
+  /** Panel disposal: cancel in-flight work and remove the status bar item. */
+  const dispose = () => {
+    const remote = instance.remote;
+    if (!remote) return;
+    remote.scanToken++;
+    remote.confidenceToken++;
+    disposeScanStatus();
+  };
+
   return {
     computeRemoteView,
     normalizeExcludedRemote,
     postRemoteState,
-    postRemoteConfidence,
     startRemoteScan,
     waitForRemoteScan,
     verifyRemoteFiles,
     rescanRemoteIfNeeded,
+    dispose,
   };
 }

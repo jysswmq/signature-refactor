@@ -329,6 +329,88 @@ function consumerResult(plan, uid, text) {
   return applyEdits(text, result.edits);
 }
 
+test('planModuleBindings falls back to an alias when a call site is excluded', () => {
+  const activeText = 'export function foo(a: number, b: number): number {\n  return a + b;\n}\n';
+  const active = analyze(activeText, 'function foo', 'typescript');
+  const activeUid = 'file:///a.ts';
+  const activeMask = classifyCode(activeText, 'ts');
+  const activeEntry = {
+    uid: activeUid,
+    text: activeText,
+    mask: activeMask,
+    module: parseModuleSyntax(activeText, activeMask),
+    sites: [],
+    info: active.info,
+  };
+
+  const useText = "import { foo } from './a';\nfoo(1, 2);\nfoo(3, 4);\n";
+  const use = tsEntry('file:///use.ts', useText, active.model);
+  link(use, './a', activeUid);
+  assert.deepEqual(use.sites.map((site) => site.callText), ['foo(1, 2)', 'foo(3, 4)']);
+
+  const files = new Map([
+    [activeUid, activeEntry],
+    [use.uid, use],
+  ]);
+  const baseInput = {
+    activeUid,
+    oldName: 'foo',
+    newName: 'bar',
+    activeModule: activeEntry.module,
+    files,
+  };
+
+  // Without exclusions the import is renamed locally (no regression).
+  const plain = planModuleBindings(baseInput);
+  const plainResult = plain.byFile.get(use.uid);
+  assert.equal(plainResult.conflict, false);
+  assert.equal(plainResult.localName, null);
+  assert.equal(
+    applyEdits(useText, plainResult.edits),
+    "import { bar } from './a';\nfoo(1, 2);\nfoo(3, 4);\n",
+  );
+
+  // Excluding one call must keep the old local binding alive via an alias.
+  for (const excluded of [new Set([1]), [1]]) {
+    const plan = planModuleBindings({
+      ...baseInput,
+      excludedByFile: new Map([[use.uid, excluded]]),
+    });
+    const result = plan.byFile.get(use.uid);
+    assert.equal(result.conflict, false);
+    assert.equal(result.localName, 'foo');
+    assert.equal(
+      applyEdits(useText, result.edits),
+      "import { bar as foo } from './a';\nfoo(1, 2);\nfoo(3, 4);\n",
+      'the excluded call still resolves through the alias',
+    );
+    assert.equal(result.rows[0].after, "import { bar as foo } from './a'");
+  }
+
+  // A local re-export of the same binding also keeps the alias instead of
+  // turning into a dangling identifier.
+  const localText = "import { foo } from './a';\nexport { foo };\nfoo(1, 2);\nfoo(3, 4);\n";
+  const local = tsEntry('file:///local.ts', localText, active.model);
+  link(local, './a', activeUid);
+  const localPlan = planModuleBindings({
+    activeUid,
+    oldName: 'foo',
+    newName: 'bar',
+    activeModule: activeEntry.module,
+    files: new Map([
+      [activeUid, activeEntry],
+      [local.uid, local],
+    ]),
+    excludedByFile: new Map([[local.uid, [1]]]),
+  });
+  const localResult = localPlan.byFile.get(local.uid);
+  assert.equal(localResult.localName, 'foo');
+  assert.equal(
+    applyEdits(localText, localResult.edits),
+    "import { bar as foo } from './a';\nexport { foo };\nfoo(1, 2);\nfoo(3, 4);\n",
+  );
+});
+
 test('planModuleBindings leaves unchanged identity rows and keeps default imports local', () => {
   const normalText = "import { foo } from './a';\nfoo(1);\n";
   const normal = tsEntry('file:///normal.ts', normalText);

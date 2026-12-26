@@ -7,7 +7,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { inflateRawSync } from 'node:zlib';
 
-import { FakeDocument, Uri, host, resetHost } from './fake-vscode.js';
+import { FakeDocument, Range, Uri, host, resetHost } from './fake-vscode.js';
 import { createTempDir } from './temp.js';
 
 const root = resolve(import.meta.dirname, '..');
@@ -550,9 +550,18 @@ test('confidence resolver uses the bounded pool, preserves site order and honour
     active--;
     return [];
   };
-  const results = await units.confidence.resolveCallSiteConfidence(document, analysis, {
+  const resolved = await units.confidence.resolveCallSiteConfidence(document, analysis, {
     concurrency: 2,
   });
+  assert.deepEqual(resolved.stats, {
+    total: siteCount,
+    semantic: 0,
+    mismatch: 0,
+    unverified: siteCount,
+    timeouts: 0,
+    aborted: false,
+  });
+  const results = resolved.items;
   assert.equal(results.length, siteCount);
   assert.deepEqual(results.map((item) => item.id), analysis.sites.map((site) => site.index));
   assert.deepEqual(results.map((item) => item.level), Array(siteCount).fill('unverified'));
@@ -568,8 +577,9 @@ test('confidence resolver uses the bounded pool, preserves site order and honour
     limit: 2,
     concurrency: 2,
   });
-  assert.equal(limited.length, 2);
-  assert.deepEqual(limited.map((item) => item.id), [0, 1]);
+  assert.equal(limited.items.length, 2);
+  assert.deepEqual(limited.items.map((item) => item.id), [0, 1]);
+  assert.equal(limited.stats.total, 2);
   assert.equal(host.definitionCalls.length, 2);
 
   resetHost();
@@ -585,9 +595,565 @@ test('confidence resolver uses the bounded pool, preserves site order and honour
     isCancelled: () => cancelled,
   });
   assert.equal(calls, 1);
-  assert.equal(stopped.length, siteCount);
-  assert.ok(stopped.every((item) => item.level === 'unverified'));
-  assert.deepEqual(stopped.map((item) => item.id), analysis.sites.map((site) => site.index));
+  assert.equal(stopped.items.length, siteCount);
+  assert.ok(stopped.items.every((item) => item.level === 'unverified'));
+  assert.deepEqual(stopped.items.map((item) => item.id), analysis.sites.map((site) => site.index));
+  assert.equal(stopped.stats.unverified, siteCount);
+});
+
+test('confidence requests time out, abort after eight consecutive timeouts and stay bounded', async () => {
+  const { resolveCallSiteConfidence, SEMANTIC_TIMEOUT_ABORT_THRESHOLD, DEFAULT_SEMANTIC_TIMEOUT_MS } =
+    units.confidence;
+  assert.equal(SEMANTIC_TIMEOUT_ABORT_THRESHOLD, 8);
+  assert.equal(DEFAULT_SEMANTIC_TIMEOUT_MS, 1500);
+
+  const text = `int combine(int a, int b) { return a + b; }\n${callsText(30)}`;
+  resetHost();
+  const document = new FakeDocument({ text, languageId: 'cpp', fileName: '/ws/demo.cpp' });
+  const analysis = units.analyzeText(text, text.indexOf('combine'), 'cpp');
+  assert.equal(analysis.sites.length, 30);
+
+  host.definitionHandler = () => new Promise(() => {});
+  const started = Date.now();
+  const aborted = await resolveCallSiteConfidence(document, analysis, {
+    timeoutMs: 10,
+    concurrency: 1,
+  });
+  const elapsed = Date.now() - started;
+  assert.equal(aborted.items.length, 30);
+  assert.ok(aborted.items.every((item) => item.level === 'unverified'));
+  assert.deepEqual(aborted.stats, {
+    total: 30,
+    semantic: 0,
+    mismatch: 0,
+    unverified: 30,
+    timeouts: 8,
+    aborted: true,
+  });
+  assert.equal(host.definitionCalls.length, 8, 'no requests are sent after the breaker trips');
+  assert.ok(elapsed < 1000, `breaker returned promptly (${elapsed} ms)`);
+
+  // The default pool of four may have up to three extra requests in flight,
+  // but must never walk all 50 sites one timeout at a time.
+  resetHost();
+  const manyText = `int combine(int a, int b) { return a + b; }\n${callsText(50)}`;
+  const manyDocument = new FakeDocument({ text: manyText, languageId: 'cpp', fileName: '/ws/many.cpp' });
+  const manyAnalysis = units.analyzeText(manyText, manyText.indexOf('combine'), 'cpp');
+  host.definitionHandler = () => new Promise(() => {});
+  const manyStarted = Date.now();
+  const many = await resolveCallSiteConfidence(manyDocument, manyAnalysis, { timeoutMs: 10 });
+  const manyElapsed = Date.now() - manyStarted;
+  assert.equal(many.items.length, 50);
+  assert.equal(many.stats.aborted, true);
+  assert.ok(many.stats.timeouts >= 8);
+  assert.ok(host.definitionCalls.length <= 12, `only ${host.definitionCalls.length} requests were sent`);
+  assert.ok(host.definitionCalls.length < 50);
+  assert.ok(manyElapsed < 1000, `concurrent breaker stayed fast (${manyElapsed} ms)`);
+});
+
+test('a non-timeout response resets the consecutive timeout counter', async () => {
+  resetHost();
+  const text = `int combine(int a, int b) { return a + b; }\n${callsText(20)}`;
+  const document = new FakeDocument({ text, languageId: 'cpp', fileName: '/ws/demo.cpp' });
+  const analysis = units.analyzeText(text, text.indexOf('combine'), 'cpp');
+  let call = 0;
+  host.definitionHandler = () => {
+    call++;
+    // 7 timeouts, 1 success, 7 timeouts, then successes: never 8 in a row.
+    const timeout = call <= 7 || (call >= 9 && call <= 15);
+    return timeout ? new Promise(() => {}) : [];
+  };
+  const resolved = await units.confidence.resolveCallSiteConfidence(document, analysis, {
+    timeoutMs: 5,
+    concurrency: 1,
+  });
+  assert.equal(host.definitionCalls.length, 20, 'all sites are checked once the streak resets');
+  assert.equal(resolved.stats.timeouts, 14);
+  assert.equal(resolved.stats.aborted, false);
+  assert.equal(resolved.stats.unverified, 20);
+});
+
+test('definition requests share one global gate (max 4) across resolvers and generations', async () => {
+  const { resolveCallSiteConfidence, resolveRemoteCallSiteConfidence, GLOBAL_DEFINITION_CONCURRENCY } =
+    units.confidence;
+  assert.equal(GLOBAL_DEFINITION_CONCURRENCY, 4);
+  resetHost();
+
+  const sourceA = `int combine(int a, int b) { return a + b; }\n${callsText(8)}`;
+  const sourceB = `int target(int a, int b) { return a + b; }\n${callsText(8).replaceAll('combine', 'target')}`;
+  const remoteText = callsText(8);
+  const docA = new FakeDocument({ text: sourceA, languageId: 'cpp', fileName: '/ws/a.cpp' });
+  const docB = new FakeDocument({ text: sourceB, languageId: 'cpp', fileName: '/ws/b.cpp' });
+  const remoteDoc = new FakeDocument({ text: remoteText, languageId: 'cpp', fileName: '/ws/use.cpp' });
+  const analysisA = units.analyzeText(sourceA, sourceA.indexOf('combine'), 'cpp');
+  const analysisB = units.analyzeText(sourceB, sourceB.indexOf('target'), 'cpp');
+  assert.equal(analysisA.sites.length, 8);
+  assert.equal(analysisB.sites.length, 8);
+  const remoteSites = [];
+  let searchFrom = 0;
+  for (let index = 0; index < 8; index++) {
+    const nameStart = remoteText.indexOf('combine', searchFrom);
+    searchFrom = nameStart + 7;
+    remoteSites.push({ index, nameStart });
+  }
+  const remoteFiles = [
+    {
+      uid: remoteDoc.uri.toString(),
+      uri: remoteDoc.uri,
+      document: remoteDoc,
+      sites: remoteSites,
+    },
+  ];
+
+  let active = 0;
+  let max = 0;
+  let total = 0;
+  host.definitionHandler = async () => {
+    active++;
+    total++;
+    max = Math.max(max, active);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    active--;
+    return [];
+  };
+
+  // One local generation, a remote resolver and another local generation all
+  // overlap; the shared gate must still keep the peak at four.
+  const first = resolveCallSiteConfidence(docA, analysisA, { timeoutMs: 3000, concurrency: 4 });
+  const second = resolveRemoteCallSiteConfidence(remoteFiles, docA, analysisA, {
+    timeoutMs: 3000,
+    concurrency: 4,
+  });
+  const third = resolveCallSiteConfidence(docB, analysisB, { timeoutMs: 3000, concurrency: 4 });
+  const [r1, r2, r3] = await Promise.all([first, second, third]);
+
+  assert.equal(total, 24);
+  assert.equal(active, 0);
+  assert.ok(max <= 4, `peak in-flight definition requests ${max} must be <= 4`);
+  assert.equal(max, 4, 'the shared gate is saturated');
+  assert.equal(r1.items.length, 8);
+  assert.equal(r2.items.length, 8);
+  assert.equal(r3.items.length, 8);
+  assert.ok(r1.items.every((item) => item.level === 'unverified'));
+  assert.ok(r2.items.every((item) => item.level === 'unverified'));
+  assert.ok(r3.items.every((item) => item.level === 'unverified'));
+});
+
+test('waiting for a global slot respects timeout, cancellation and releases slots', async () => {
+  const { resolveCallSiteConfidence } = units.confidence;
+  resetHost();
+  const sourceA = `int combine(int a, int b) { return a + b; }\n${callsText(4)}`;
+  const sourceB = `int target(int a, int b) { return a + b; }\n${callsText(8).replaceAll('combine', 'target')}`;
+  const docA = new FakeDocument({ text: sourceA, languageId: 'cpp', fileName: '/ws/a.cpp' });
+  const docB = new FakeDocument({ text: sourceB, languageId: 'cpp', fileName: '/ws/b.cpp' });
+  const analysisA = units.analyzeText(sourceA, sourceA.indexOf('combine'), 'cpp');
+  const analysisB = units.analyzeText(sourceB, sourceB.indexOf('target'), 'cpp');
+  assert.equal(analysisA.sites.length, 4);
+  assert.equal(analysisB.sites.length, 8);
+
+  let callsA = 0;
+  let callsB = 0;
+  host.definitionHandler = (uri) => {
+    if (uri.fsPath === docA.uri.fsPath) {
+      callsA++;
+      return new Promise(() => {});
+    }
+    callsB++;
+    return [];
+  };
+
+  // Occupy all four slots with a hung generation (times out after 200 ms).
+  const blocker = resolveCallSiteConfidence(docA, analysisA, {
+    timeoutMs: 200,
+    concurrency: 4,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(callsA, 4, 'all four slots are occupied by the hung generation');
+
+  // A second resolver waits for slots; its own timeout must still apply and
+  // it must trip the breaker without sending any provider requests.
+  const queuedStarted = Date.now();
+  const queued = await resolveCallSiteConfidence(docB, analysisB, {
+    timeoutMs: 30,
+    concurrency: 4,
+  });
+  const queuedElapsed = Date.now() - queuedStarted;
+  assert.ok(queuedElapsed < 180, `slot wait stayed bounded (${queuedElapsed} ms)`);
+  assert.equal(callsB, 0, 'queued requests never reached the provider');
+  assert.equal(queued.items.length, 8);
+  assert.ok(queued.items.every((item) => item.level === 'unverified'));
+  assert.equal(queued.stats.aborted, true);
+  assert.equal(queued.stats.timeouts, 8);
+
+  const blocked = await blocker;
+  assert.equal(blocked.stats.timeouts, 4);
+  assert.equal(blocked.stats.aborted, false);
+
+  // Cancellation while queued must also resolve promptly and send nothing.
+  host.definitionHandler = (uri) => {
+    if (uri.fsPath === docA.uri.fsPath) {
+      callsA++;
+      return new Promise(() => {});
+    }
+    callsB++;
+    return [];
+  };
+  callsA = 0;
+  callsB = 0;
+  const blocker2 = resolveCallSiteConfidence(docA, analysisA, {
+    timeoutMs: 200,
+    concurrency: 4,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  let cancelled = false;
+  setTimeout(() => {
+    cancelled = true;
+  }, 15);
+  const cancelStarted = Date.now();
+  const cancelledResult = await resolveCallSiteConfidence(docB, analysisB, {
+    timeoutMs: 1000,
+    concurrency: 4,
+    isCancelled: () => cancelled,
+  });
+  const cancelElapsed = Date.now() - cancelStarted;
+  assert.ok(cancelElapsed < 180, `queued cancellation stayed prompt (${cancelElapsed} ms)`);
+  assert.equal(callsB, 0, 'cancelled queued requests never reached the provider');
+  assert.equal(cancelledResult.stats.timeouts, 0);
+  assert.equal(cancelledResult.stats.aborted, false);
+  assert.equal(cancelledResult.items.length, 8);
+  assert.ok(cancelledResult.items.every((item) => item.level === 'unverified'));
+  await blocker2;
+
+  // After all timeouts/cancellations the gate is healthy and slots are free.
+  host.definitionHandler = async () => [];
+  const callsBeforeRecovery = (host.definitionCalls || []).length;
+  const recovered = await resolveCallSiteConfidence(docB, analysisB, {
+    timeoutMs: 500,
+    concurrency: 4,
+  });
+  assert.equal((host.definitionCalls || []).length - callsBeforeRecovery, 8);
+  assert.equal(recovered.items.length, 8);
+  assert.equal(recovered.stats.aborted, false);
+});
+
+test('local confidence accepts synchronized same-file declaration ranges', async () => {
+  const text = [
+    'int combine(int a, int b);',
+    'int combine(int a, int b) {',
+    '  return a - b;',
+    '}',
+    'void use() {',
+    '  combine(1, 2);',
+    '  combine(3, 4);',
+    '  combine(5, 6);',
+    '  combine(7, 8);',
+    '}',
+    '',
+  ].join('\n');
+  resetHost();
+  const document = new FakeDocument({ text, languageId: 'cpp', fileName: '/ws/demo.cpp' });
+  const offsetOf = (needle, occurrence = 0) => {
+    let index = -1;
+    for (let i = 0; i <= occurrence; i++) index = text.indexOf(needle, index + 1);
+    return index;
+  };
+  const protoName = offsetOf('combine');
+  const defName = offsetOf('combine', 1);
+  const analysis = units.analyzeText(text, defName, 'cpp');
+  assert.equal(analysis.sites.length, 4);
+  const callOffsets = [0, 1, 2, 3].map((i) => offsetOf('combine', 2 + i));
+  const otherDocument = new FakeDocument({ text: 'void x() {}\n', fileName: '/ws/other.cpp' });
+  host.definitionHandler = (uri, position) => {
+    const offset = document.offsetAt(position);
+    if (offset === callOffsets[0]) {
+      return [
+        {
+          uri: document.uri,
+          range: new Range(document.positionAt(protoName), document.positionAt(protoName + 7)),
+        },
+      ];
+    }
+    if (offset === callOffsets[1]) {
+      return [
+        {
+          uri: document.uri,
+          range: new Range(document.positionAt(defName), document.positionAt(defName + 7)),
+        },
+      ];
+    }
+    if (offset === callOffsets[2]) {
+      const start = text.indexOf('void use');
+      return [
+        {
+          uri: document.uri,
+          range: new Range(document.positionAt(start), document.positionAt(start + 4)),
+        },
+      ];
+    }
+    if (offset === callOffsets[3]) {
+      return [
+        {
+          uri: otherDocument.uri,
+          range: new Range(otherDocument.positionAt(0), otherDocument.positionAt(4)),
+        },
+      ];
+    }
+    return [];
+  };
+
+  const plain = await units.confidence.resolveCallSiteConfidence(document, analysis, {});
+  assert.deepEqual(
+    plain.items.map((item) => item.level),
+    ['mismatch', 'semantic', 'mismatch', 'unverified'],
+    'without acceptedRanges only the active declaration itself is accepted',
+  );
+  assert.deepEqual(plain.stats, {
+    total: 4,
+    semantic: 1,
+    mismatch: 2,
+    unverified: 1,
+    timeouts: 0,
+    aborted: false,
+  });
+
+  const accepted = await units.confidence.resolveCallSiteConfidence(document, analysis, {
+    acceptedRanges: [{ start: protoName, end: protoName + 7 }],
+  });
+  assert.deepEqual(
+    accepted.items.map((item) => item.level),
+    ['semantic', 'semantic', 'mismatch', 'unverified'],
+  );
+  assert.deepEqual(accepted.stats, {
+    total: 4,
+    semantic: 2,
+    mismatch: 1,
+    unverified: 1,
+    timeouts: 0,
+    aborted: false,
+  });
+});
+
+test('remote confidence accepts active and paired declaration ranges', async () => {
+  const activeText = 'int combine(int a, int b) { return a + b; }\n';
+  const headerText = 'int combine(int a, int b);\n';
+  const useText = [
+    'void use() {',
+    '  combine(1, 2);',
+    '  combine(3, 4);',
+    '  combine(5, 6);',
+    '  combine(7, 8);',
+    '}',
+    '',
+  ].join('\n');
+  resetHost();
+  const activeDoc = new FakeDocument({ text: activeText, languageId: 'cpp', fileName: '/ws/impl.cpp' });
+  const headerDoc = new FakeDocument({ text: headerText, languageId: 'cpp', fileName: '/ws/combine.h' });
+  const useDoc = new FakeDocument({ text: useText, languageId: 'cpp', fileName: '/ws/use.cpp' });
+  const activeAnalysis = units.analyzeText(activeText, activeText.indexOf('combine'), 'cpp');
+  const headerAnalysis = units.analyzeText(headerText, headerText.indexOf('combine'), 'cpp');
+  const otherDoc = new FakeDocument({ text: 'void other() {}\n', fileName: '/ws/other.cpp' });
+
+  const callOffsets = [0, 1, 2, 3].map((i) => {
+    let index = -1;
+    for (let n = 0; n <= i; n++) index = useText.indexOf('combine', index + 1);
+    return index;
+  });
+  const files = [
+    {
+      uid: useDoc.uri.toString(),
+      uri: useDoc.uri,
+      document: useDoc,
+      sites: callOffsets.map((nameStart, index) => ({ index, nameStart })),
+    },
+  ];
+
+  host.definitionHandler = (uri, position) => {
+    const remoteOffset = useDoc.offsetAt(position);
+    if (remoteOffset === callOffsets[0]) {
+      return [
+        {
+          uri: activeDoc.uri,
+          range: new Range(
+            activeDoc.positionAt(activeAnalysis.model.nameStart),
+            activeDoc.positionAt(activeAnalysis.model.nameEnd),
+          ),
+        },
+      ];
+    }
+    if (remoteOffset === callOffsets[1]) {
+      return [
+        {
+          uri: headerDoc.uri,
+          range: new Range(
+            headerDoc.positionAt(headerAnalysis.model.nameStart),
+            headerDoc.positionAt(headerAnalysis.model.nameEnd),
+          ),
+        },
+      ];
+    }
+    if (remoteOffset === callOffsets[2]) {
+      return [
+        {
+          uri: useDoc.uri,
+          range: new Range(useDoc.positionAt(0), useDoc.positionAt(4)),
+        },
+      ];
+    }
+    if (remoteOffset === callOffsets[3]) {
+      return [
+        {
+          uri: otherDoc.uri,
+          range: new Range(otherDoc.positionAt(0), otherDoc.positionAt(4)),
+        },
+      ];
+    }
+    return [];
+  };
+
+  const fallback = await units.confidence.resolveRemoteCallSiteConfidence(
+    files,
+    activeDoc,
+    activeAnalysis,
+  );
+  assert.deepEqual(
+    fallback.items.map((item) => item.level),
+    ['semantic', 'unverified', 'mismatch', 'unverified'],
+    'omitting accepted keeps the active declaration as the only accepted range',
+  );
+
+  const accepted = await units.confidence.resolveRemoteCallSiteConfidence(
+    files,
+    activeDoc,
+    activeAnalysis,
+    {
+      accepted: [
+        {
+          document: activeDoc,
+          ranges: [
+            { start: activeAnalysis.model.nameStart, end: activeAnalysis.model.nameEnd },
+          ],
+        },
+        {
+          document: headerDoc,
+          ranges: [
+            { start: headerAnalysis.model.nameStart, end: headerAnalysis.model.nameEnd },
+          ],
+        },
+      ],
+    },
+  );
+  assert.deepEqual(
+    accepted.items.map((item) => item.level),
+    ['semantic', 'semantic', 'mismatch', 'unverified'],
+  );
+  assert.deepEqual(accepted.stats, {
+    total: 4,
+    semantic: 2,
+    mismatch: 1,
+    unverified: 1,
+    timeouts: 0,
+    aborted: false,
+  });
+});
+
+test('workspace scanner is deterministic, reports progress and honours file caps in sorted order', async () => {
+  const { scanWorkspaceCallSites } = units.workspaceCalls;
+  const specs = [
+    { fileName: '/ws/a.cpp', languageId: 'cpp', text: callsText(2) },
+    { fileName: '/ws/b.cpp', languageId: 'cpp', text: callsText(2) },
+    { fileName: '/ws/c.cpp', languageId: 'cpp', text: callsText(3) },
+    { fileName: '/ws/d.cpp', languageId: 'cpp', text: 'void d() { return; }\n' },
+  ];
+  const shuffled = [
+    Uri.file('/ws/d.cpp'),
+    Uri.file('/ws/missing.cpp'),
+    Uri.file('/ws/c.cpp'),
+    Uri.file('/ws/b.cpp'),
+    Uri.file('/ws/a.cpp'),
+  ];
+
+  const setupA = setupWorkspace(specs, { findFilesResult: shuffled });
+  const progressA = [];
+  const resultA = await scanWorkspaceCallSites({
+    document: setupA.active,
+    analysis: setupA.analysis,
+    maxSites: 3,
+    onProgress: (progress) => progressA.push(progress),
+  });
+  assert.deepEqual(resultA.files.map((file) => file.file), ['/ws/a.cpp', '/ws/b.cpp']);
+  assert.deepEqual(resultA.files.map((file) => file.sites.length), [2, 2]);
+  assert.equal(resultA.totalSites, 4);
+  assert.equal(resultA.truncated, true);
+  assert.deepEqual(
+    progressA.map((progress) => progress.done),
+    [1, 2, 3, 4, 5],
+    'every candidate (including unreadable and prefiltered files) reports once',
+  );
+  assert.ok(progressA.every((progress) => progress.total === 5));
+  assert.equal(progressA[progressA.length - 1].done, progressA[progressA.length - 1].total);
+  const maxFilesCallsBefore = host.findFilesCalls.length;
+  // File cap: the sorted prefix wins regardless of findFiles order.
+  const capA = await scanWorkspaceCallSites({
+    document: setupA.active,
+    analysis: setupA.analysis,
+    maxFiles: 5,
+  });
+  assert.deepEqual(capA.files.map((file) => file.file), ['/ws/a.cpp', '/ws/b.cpp', '/ws/c.cpp']);
+  assert.equal(capA.candidateFiles, 5);
+  assert.equal(host.findFilesCalls.length, maxFilesCallsBefore + 1);
+  const capASorted = await scanWorkspaceCallSites({
+    document: setupA.active,
+    analysis: setupA.analysis,
+    maxFiles: 2,
+  });
+  assert.equal(capASorted.candidateFiles, 3, 'findFiles is asked for maxFiles + 1 candidates');
+  assert.equal(capASorted.truncated, true);
+
+  const setupB = setupWorkspace(specs, {
+    findFilesResult: [Uri.file('/ws/c.cpp'), Uri.file('/ws/a.cpp'), Uri.file('/ws/d.cpp'), Uri.file('/ws/b.cpp')],
+  });
+  const resultB = await scanWorkspaceCallSites({
+    document: setupB.active,
+    analysis: setupB.analysis,
+    maxSites: 3,
+  });
+  assert.deepEqual(resultB.files.map((file) => file.file), resultA.files.map((file) => file.file));
+  assert.equal(resultB.totalSites, resultA.totalSites);
+  assert.equal(resultB.truncated, true);
+
+  const setupC = setupWorkspace(specs, {
+    findFilesResult: [Uri.file('/ws/d.cpp'), Uri.file('/ws/c.cpp'), Uri.file('/ws/b.cpp'), Uri.file('/ws/a.cpp')],
+  });
+  const capC = await scanWorkspaceCallSites({
+    document: setupC.active,
+    analysis: setupC.analysis,
+    maxFiles: 2,
+  });
+  assert.deepEqual(capC.files.map((file) => file.file), ['/ws/b.cpp', '/ws/c.cpp']);
+  assert.equal(capC.candidateFiles, 3);
+  assert.equal(capC.truncated, true);
+  assert.equal(host.openDocumentCalls.length, 2);
+
+  // Cancellation: progress only covers tasks that actually completed.
+  const setupCancel = setupWorkspace(
+    ['/ws/a.cpp', '/ws/b.cpp', '/ws/e.cpp', '/ws/f.cpp'].map((fileName) => ({
+      fileName,
+      languageId: 'cpp',
+      text: callsText(1),
+    })),
+  );
+  const cancelProgress = [];
+  let checks = 0;
+  const cancelled = await scanWorkspaceCallSites({
+    document: setupCancel.active,
+    analysis: setupCancel.analysis,
+    concurrency: 1,
+    isCancelled: () => ++checks > 2,
+    onProgress: (progress) => cancelProgress.push(progress),
+  });
+  assert.equal(cancelled.cancelled, true);
+  assert.deepEqual(cancelProgress.map((progress) => progress.done), [1, 2]);
+  assert.ok(cancelProgress.every((progress) => progress.total === 4));
 });
 
 /* ------------------------------------------------------------------ */
@@ -728,6 +1294,8 @@ test('config defaults and numeric boundaries are clamped safely', () => {
     scanMaxSites: 300,
     scanMaxFileSizeKB: 2048,
     scanTimeoutMs: 5000,
+    semanticCheck: 'hint',
+    semanticTimeoutMs: 1500,
     fontFamily: '',
     fontSize: 13,
     codeFontFamily: '',
@@ -810,6 +1378,26 @@ test('config defaults and numeric boundaries are clamped safely', () => {
   assert.equal(read({ maxImpactItems: 999 }).maxImpactItems, 200);
   assert.equal(read({ maxImpactItems: 10.4 }).maxImpactItems, 10);
   assert.equal(read({ maxImpactItems: 10.6 }).maxImpactItems, 11);
+
+  assert.equal(read({ semanticTimeoutMs: 1 }).semanticTimeoutMs, 200);
+  assert.equal(read({ semanticTimeoutMs: 999999 }).semanticTimeoutMs, 10000);
+  assert.equal(read({ semanticTimeoutMs: 1500.6 }).semanticTimeoutMs, 1501);
+  assert.equal(read({ semanticTimeoutMs: 'nope' }).semanticTimeoutMs, 1500);
+});
+
+test('config validates semanticCheck enum with a hint default', () => {
+  const read = (value) => {
+    resetHost();
+    host.config = value === undefined ? {} : { semanticCheck: value };
+    return units.config.readConfig().semanticCheck;
+  };
+  assert.equal(read(undefined), 'hint');
+  assert.equal(read('off'), 'off');
+  assert.equal(read('hint'), 'hint');
+  assert.equal(read('filter'), 'filter');
+  assert.equal(read('auto'), 'hint');
+  assert.equal(read(42), 'hint');
+  assert.equal(read(null), 'hint');
 });
 
 test('config sanitises colors, font families, enums and booleans', () => {

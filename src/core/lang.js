@@ -20,17 +20,22 @@ const LANGUAGE_TABLE = {
   javascript: { family: 'ts', style: 'ts', label: 'JavaScript' },
   javascriptreact: { family: 'ts', style: 'ts', label: 'JavaScript React' },
   java: { family: 'generic', style: 'cpp', label: 'Java' },
-  'csharp': { family: 'generic', style: 'cpp', label: 'C#' },
-  rust: { family: 'generic', style: 'cpp', label: 'Rust' },
-  go: { family: 'generic', style: 'cpp', label: 'Go' },
-  swift: { family: 'generic', style: 'cpp', label: 'Swift' },
-  kotlin: { family: 'generic', style: 'cpp', label: 'Kotlin' },
-  php: { family: 'generic', style: 'ts', label: 'PHP' },
+  csharp: { family: 'generic', style: 'cpp', label: 'C#' },
   dart: { family: 'generic', style: 'cpp', label: 'Dart' },
 };
 
 /** Language ids with a parser/tokenizer entry; used by the Code Action provider. */
 export const LANGUAGE_IDS = Object.freeze(Object.keys(LANGUAGE_TABLE));
+
+/**
+ * Is this a language id the parser explicitly supports?
+ * Unsupported ids are rejected with `unsupported-language` instead of being
+ * parsed through the generic C-family fallback.
+ * @param {string} langId
+ */
+export function isSupportedLanguage(langId) {
+  return typeof langId === 'string' && Object.prototype.hasOwnProperty.call(LANGUAGE_TABLE, langId);
+}
 
 const CPP_RESERVED = new Set([
   'alignas', 'alignof', 'and', 'and_eq', 'asm', 'auto', 'bitand', 'bitor', 'bool', 'break', 'case',
@@ -88,22 +93,16 @@ export function isValidIdentifier(name, info) {
   return !info.reserved.has(name);
 }
 
-/** Languages without default arguments (C, Objective-C, Java, Go, ...). */
-const NO_DEFAULT_ARGUMENTS = new Set([
-  'c',
-  'objective-c',
-  'java',
-  'go',
-  'rust',
-  'swift',
-  'kotlin',
-  'dart',
-]);
+/** Languages without default arguments (C, Objective-C, Java, Dart). */
+const NO_DEFAULT_ARGUMENTS = new Set(['c', 'objective-c', 'java', 'dart']);
 
 /** Can a new parameter carry `= value` in this language? */
 export function supportsParameterDefaults(info) {
   if (!info) return false;
   if (info.style === 'ts') return true;
+  // C# shares the C-family `Type name = value` spelling and supports optional
+  // parameters; the planner's default-order validation applies to it as well.
+  if (info.id === 'csharp') return true;
   if (info.family !== 'cpp') return false;
   return !NO_DEFAULT_ARGUMENTS.has(info.id);
 }
@@ -112,10 +111,9 @@ export function supportsParameterDefaults(info) {
  * Languages whose parameter spelling the panel can produce safely.
  *
  * `Type name` languages are the C family plus Java / C# / Dart. TypeScript and
- * JavaScript use `name: Type`. Go (`name Type`), Rust / Swift / Kotlin
- * (`name: Type` but parsed through the C-family declarator rules) and PHP
- * (`$name`) are deliberately excluded: appending a parameter there would spell
- * it with the wrong grammar.
+ * JavaScript use `name: Type`. Languages without a dedicated parser (Rust, Go,
+ * Swift, Kotlin, PHP, ...) are not in `LANGUAGE_TABLE` at all, so this guard
+ * only has to keep unsupported spellings out of the supported set.
  */
 const PARAM_ADDITION_LANGUAGES = new Set([
   'c',
