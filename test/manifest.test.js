@@ -101,7 +101,7 @@ test('manifest exposes semantic settings and the diagnostics command with locali
   assert.ok(command);
   assert.equal(command.category, 'Signature Refactor');
   assert.equal(command.title, '%command.showOutput.title%');
-  assert.ok(!pkg.keywords.includes('python'), 'unsupported languages are not advertised as keywords');
+  assert.ok(pkg.keywords.includes('python'), 'Python support is advertised as a keyword');
 
   const placeholders = [
     semantic.description,
@@ -119,6 +119,10 @@ test('manifest exposes semantic settings and the diagnostics command with locali
   }
   assert.ok(nlsEn['config.maxImpactItems.description'].includes('preview'));
   assert.ok(nlsZh['config.maxImpactItems.description'].includes('预览'));
+});
+
+test('test:ui appends the Python webview script', () => {
+  assert.match(pkg.scripts['test:ui'], /&& node scripts\/test-python-webview\.mjs$/);
 });
 
 test('release metadata matches the current package version', () => {

@@ -31,7 +31,34 @@ export function collapse(value) {
 export function isVariadic(model) {
   const last = model.params[model.params.length - 1];
   if (!last) return false;
-  return last.variadic || last.type === '...' || /\.\.\.\s*$/.test(last.type);
+  return Boolean(
+    last.variadic ||
+      last.star === '*' ||
+      last.star === '**' ||
+      last.type === '...' ||
+      /\.\.\.\s*$/.test(last.type),
+  );
+}
+
+/**
+ * Python parameters pinned by syntax: the leading `self`/`cls` receiver and
+ * every trailing `*args` / `**kwargs` parameter. They can be renamed/typed
+ * but never reordered away from their slot or deleted.
+ */
+export function isPinnedParam(model, index) {
+  if (!model || model.style !== 'py' || !Array.isArray(model.params)) return false;
+  if (!Number.isInteger(index) || index < 0 || index >= model.params.length) return false;
+  const param = model.params[index];
+  if (!param) return false;
+  if (param.variadic || param.star === '*' || param.star === '**') return true;
+  return index === 0 && (param.name === 'self' || param.name === 'cls');
+}
+
+/** Effective parameter chunk policy; Python ignores `<>` and trailing commas. */
+export function paramChunkOptions(model) {
+  return model && model.style === 'py'
+    ? { angles: false, dropTrailingEmpty: true }
+    : {};
 }
 
 /**
@@ -91,7 +118,7 @@ export function describeEditable(model, text, mask) {
       if (!param.type) {
         typeOk =
           (Number.isInteger(param.nameInsertPos) && param.nameInsertPos >= 0) ||
-          (model.style === 'ts' &&
+          ((model.style === 'ts' || model.style === 'py') &&
             Number.isInteger(param.nameStart) &&
             param.nameStart >= 0);
       } else {
@@ -135,7 +162,13 @@ export function describeEditable(model, text, mask) {
     if (model.params.length === 0) {
       result.reorder = true;
     } else if (mask) {
-      const chunks = splitParamListChunks(text, mask, open, close).filter((chunk) => {
+      const chunks = splitParamListChunks(
+        text,
+        mask,
+        open,
+        close,
+        paramChunkOptions(model),
+      ).filter((chunk) => {
         const trimmed = trimRange(text, chunk.start, chunk.end);
         return trimmed.start < trimmed.end;
       });
@@ -145,6 +178,7 @@ export function describeEditable(model, text, mask) {
           const chunk = chunks[index];
           return Boolean(
             chunk &&
+              !isPinnedParam(model, index) &&
               Number.isInteger(param.start) &&
               Number.isInteger(param.end) &&
               param.start >= chunk.start &&
@@ -168,6 +202,7 @@ export function canDeleteParameter(model, text, mask, editable, paramIndex) {
   if (!model || !Array.isArray(model.params)) return false;
   const index = Number(paramIndex);
   if (!Number.isInteger(index) || index < 0 || index >= model.params.length) return false;
+  if (isPinnedParam(model, index)) return false;
   const info = editable || describeEditable(model, text, mask);
   if (!info || info.structureOnly || !info.reorder) return false;
   if (!info.deletable || info.deletable[index] !== true) return false;
@@ -183,7 +218,7 @@ export function canDeleteParameter(model, text, mask, editable, paramIndex) {
   ) {
     return false;
   }
-  const chunks = splitParamListChunks(text, mask, open, close);
+  const chunks = splitParamListChunks(text, mask, open, close, paramChunkOptions(model));
   if (chunks.length !== model.params.length) return false;
   const param = model.params[index];
   const chunk = chunks[index];
@@ -231,7 +266,7 @@ export function canAddParameter(model, text, mask, editable, info) {
     }
     return !hasCode;
   }
-  const chunks = splitParamListChunks(text, mask, open, close);
+  const chunks = splitParamListChunks(text, mask, open, close, paramChunkOptions(model));
   if (chunks.length !== model.params.length) return false;
   for (let index = 0; index < model.params.length; index++) {
     const param = model.params[index];

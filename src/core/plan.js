@@ -11,6 +11,7 @@
 
 export {
   isVariadic,
+  isPinnedParam,
   describeEditable,
   canDeleteParameter,
   canAddParameter,

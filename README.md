@@ -3,7 +3,7 @@
 > 在函数名上连按两次 `Ctrl+Shift+R`，像编辑卡片一样改函数名、返回类型和参数，
 > 应用后**声明、函数体引用、当前文件与工作区里的调用处一次改好**，一次 `Ctrl+Z` 全部撤销。
 
-C/C++ 与 TypeScript/JavaScript 完整支持；Java、C#、Dart 提供已测试的基础支持；未安全支持的语言（Rust、Kotlin、Swift、Go、PHP、Python）不再激活，避免生成错误原型。
+C/C++ 与 TypeScript/JavaScript 完整支持；Java、C#、Dart、Python 提供已测试的基础支持；未安全支持的语言（Rust、Kotlin、Swift、Go、PHP）不再激活，避免生成错误原型。
 
 安装：[Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=jysswmq.signature-refactor) ·
 [GitHub Releases](https://github.com/jysswmq/signature-refactor/releases) ·
@@ -156,7 +156,7 @@ Function_shift
 - **写后校验**：应用前会把渲染结果用新文本重新解析一遍（重新生成词法屏蔽层，不复用旧 mask），
   函数名、参数顺序、改动过的类型与返回类型中任何一项与请求不一致，就拒绝写入并保持文档不变。
 - **无注释丢失**：重排参数时，参数边界上的注释跟随原参数移动：尾随注释跟随原参数，紧贴下一个参数
-  的前置注释/注释组跟随下一个参数。行注释（`//`）渲染时逗号一定在 `//` 之前，右括号另起一行，
+  的前置注释/注释组跟随下一个参数。行注释（`//`；Python 为 `#`）渲染时逗号一定在 `//` 之前，右括号另起一行，
   绝不吞掉后续代码；多个块注释按原顺序保留。重排后校验器会重新统计注释集合，任何丢失或改动都拒绝写入。
 - **无障碍**：每个节点是一个 `treeitem`，带 `aria-level` / `aria-expanded`；树支持方向键、`Home` / `End`、
   `Enter` / 空格与 roving tabindex，展开按钮是带 `aria-label` 的真实 `<button>`。
@@ -188,6 +188,15 @@ Function_shift
 
 所有修改（包括跨文件的调用处、配对声明与模块绑定）合成**一次** `WorkspaceEdit`，一次撤销即可整体回退。
 
+**Python 专属改写规则（v0.8.0 第一阶段）**：
+
+- **函数与参数改名**：函数改名扫描整个文件的 CODE token（跳过 keyword 标签与字符串/注释）；参数改名只扫描**函数体**（包含切片上界 `items[start:end]`、紧凑字典 `{"k":x}`、`lambda q:x`、单行 suite `if c:x` 等 `:` 后的引用；`:` 不再当作成员访问）与声明处的参数名本体，跳过 `.` 成员访问与 keyword 标签。参数列表/返回注解按 Python 语义在外层作用域求值，**不改写**参数注解、默认值、返回注解里的同名标识符（例如 `def g(x, y=x)` 重命名 `x` 后默认值 `y=x` 保持不变）。调用处 `name=` 标签同步改名；`other(a=1)` 标签不受影响，`x = 1` / `f(x)` / `(x := 1)` / `{x: 1}` 正常识别。参数类型注解从无到有在 `nameEnd` 插入 `: T`（`*args` → `*args: T`），返回注解从无到有插入 ` -> T`；清空已有注解仍拒绝。
+- **重排**：仅普通形参可移动；`self`/`cls` 首参固定在首位、尾部连续 `*args`/`**kwargs` 固定在末尾，二者都不可删除，伪造载荷会被 planner 拒绝。调用处只重排前导连续 positional 实参；keyword 块保持原相对顺序并同步改名后的标签；含 `*`/`**` 解包的调用在实参需要变化时整体跳过（`starred-args`），仅函数名或 keyword 标签改名时仍改名；调用列表重建后不保留尾逗号。绑定方法调用按省略隐式 `self`/`cls` 映射实参。
+- **删除与新增**：删除普通形参时按位置裁剪位置实参、删除同名 keyword 块；含解包或注释导致无法安全裁剪的调用跳过。新增带默认值的形参时调用保持不变；新增必填形参时把调用处实参插入前导 positional 段末尾（keyword 块之前、`*args` 吸收的剩余位置实参之前），依赖默认实参或省略实参的调用跳过；已有形参默认值不提供编辑。
+- **f-string 护栏**：本地函数改名（全文件）或参数改名（函数体）一旦发现插值 `{...}` 内仍引用旧名，fail-closed 并报告行号；实参结构变化（删除形参、重排、非恒等 permutation、新增必填或带 `callArg` 形参）时，若全文件任一 f-string 插值内出现 `函数名(` 调用形态同样 fail-closed（含行号）；参数改名或删除时，若插值内同时出现 `函数名(` 与旧参数名（如模块级 `f"{f(a=1, b=2)}"` 的 keyword 实参），也 fail-closed 并报告行号。仅修改注解/返回注解、新增带默认值形参（无 `callArg`），以及模块级普通变量插值（如 `f"global {x}"`）不拦截。检测到 f-string 存在未闭合/不受支持的插值（如 Python 3.12 同引号嵌套 `f"{d["k"]}"`，词法会把内部文本暴露为 CODE）时，任何函数/参数改名都 fail-closed，绝不改写字符串内容。**同作用域联动声明**（重复 `def`，如 `if/else` 分支）的 body 同样纳入参数改名 f-string 护栏与 usage 删除确认统计（普通 CODE 与 f-string 插值均按该声明槽位参数名计数）。远程 `.py` 文件 f-string 内的调用 / 引用不做静态改写。
+- **作用域与同步**：`qualifier` 与内部 `scopeKey` 基于完整作用域链（嵌套类 `A.C.` vs `B.C.`、函数内局部类 `f.C.` vs `g.C.`、不同外层函数内同名嵌套函数通过 `scopeKey` 区分；`if`/`for`/`with`/`try`/`match` 等控制流块透明）；同一类/同一函数内（含 `if/else` 分支）的同签名重复 `def` 仍联动，不同外层作用域不联动。
+- **其它**：`**kw` 字典键不改写；参数表纯注释尾随块（Black 风格尾逗号后的 `# comment`、独立注释行、空注释参数表 `def f( # no params\n):`）按 fail-closed 处理并返回专门的 comment-only 错误文案；多行装饰器（`@deco(\n arg\n)`）参与 `@property` 系列检测；被跳过的调用仍会同步函数改名与显式改名的 keyword 标签（不重排实参），请在预览中核对这些跳过行；Python 跨文件只改调用处，不做声明同步或 `import` 绑定。接收者识别仅按首参名称 `self`/`cls`，将其改名（如 `this`）后重新打开时不再识别隐式接收者/锁定首参。
+
 ## 跨文件调用与声明同步（项目层）
 
 - 打开面板后在后台调用 `workspace.findFiles` 扫描工作区，只读取与当前文件同语言族的源文件；
@@ -213,6 +222,9 @@ Function_shift
 - 默认上限：120 个文件、300 处调用、2 MB 文本，可用 `signatureRefactor.scanMaxFiles` /
   `scanMaxSites` / `scanMaxFileSizeKB` 调整；达到上限会停在完整文件边界并在面板里提示
   “部分文件未检查”，不会悄悄截断。应用前等待运行中扫描的最长时间由 `scanTimeoutMs` 控制。
+- **Python 跨文件**：只扫描 `.py` 文件（`findFiles` 模式 `**/*.{py}`，不含 `.pyi`）并按 `python` 语言族过滤；
+  只改写调用处（函数名、keyword 标签与前导 positional 实参），不做跨文件声明同步或 `import` 绑定；
+  f-string 内的调用按整段 STRING 跳过（见「Python 边界说明」）。
 - 文件按相对路径分组；每个可勾选的调用处对应一个复选框，文件头有全选/半选状态（只统计未被语义过滤自动排除的行）；
   同步的声明与 `import`/`export` 绑定以不可勾选的“声明 / 绑定”行列出改前 → 改后（或跳过原因）。
   语言服务器的“语义 / 未验证 / 不匹配”标签同样会出现在远程行上；覆盖全部远程调用处（不受 `maxImpactItems` 或文件数截断影响）。
@@ -224,14 +236,16 @@ Function_shift
 ## 安全性设计
 
 - 调用处只在「能确定等价」时改写：实参个数与形参个数一致（或可变参数足够多）才重排，否则跳过并说明原因。
+- Python 额外约束：解析层对 `self`/`cls`、尾部 `*args`/`**kwargs` 与参数顺序 fail-closed；planner 校验 pinned 首参与
+  variadic 尾，伪造载荷直接拒绝；含解包/注释的调用在实参需变化时跳过；f-string 插值护栏在改名会漏改时 fail-closed 并报行号。
 - 参数默认值里的表达式跟着参数一起移动，多行参数列表按**位置**保留缩进与换行；参数边界上的注释跟随原参数移动，
-  行注释前先落逗号并把右括号换行，多个块注释按原顺序保留。
+  行注释（C 风格 `//` 与 Python `#`）前先落逗号并把右括号换行，多个块注释按原顺序保留。
 - 小窗打开期间文档被修改时，用「同名 + 参数个数 + 参数原文」重新定位函数；定位不到就提示重新打开，绝不猜测。
 - 复杂声明在编辑前逐字段确认原始 token 区间（函数名、每个参数名/类型、参数列表边界）；任一字段无法精确定位时，
   只读该字段或整面板只读，并给出可读原因，绝不生成猜测性的替换。
 - 每次应用前重新解析渲染后的文本；上下文不完整、解析失败、函数名偏移与请求不一致、参数/返回类型不符合请求时，
   直接拒绝并保持文档不变。
-- 构造函数不能单独改名；可变参数 `...` 必须保持在最后；违反时直接报错并禁用应用。
+- 构造函数不能单独改名；可变参数 `...` 必须保持在最后；Python 的 `self`/`cls` 与尾部 `*args`/`**kwargs` 固定在原位且不可删除；违反时直接报错并禁用应用。
 - 跨文件应用前逐个重开文件核对 version / 全文 / mtime / size；扫描后任何变化都会原子取消并重扫。
 - 跨文件只改能确定配对的内容：调用处只重写 `name(...)` 调用 token 与实参顺序；TS/JS 只在模块图解析到活动模块时
   改写 `import`/`export` 绑定（局部名不安全时回退为显式别名，默认/命名空间/类型导入保持原位）；C/C++ 只同步
@@ -246,7 +260,8 @@ Function_shift
 | **基础支持（已测试）** | Java | 前导修饰符（`public`/`private`/`protected`/`static`/`final`/`abstract`/`synchronized`/`native`/`strictfp`/`default`/`transient`/`volatile`，可重复任意顺序）、注解（`@Override`、`@SuppressWarnings("...")`、全限定注解，可同行或单独行、可多个；注解参数里的括号先被剥离）、方法级类型参数 `<T, U extends X>`、泛型返回/参数类型（如 `List<String>`、`Map<String,Integer>`）、`throws A, B.C` 后缀、接口/抽象方法声明（`int foo(int a);`）。已知不支持（安全失败为 `not-a-function`，不会生成编辑）：构造器；带括号头的类型声明（`record Point(...)`、`enum E(...)`、`interface I(...)`、`class C(...)`，含嵌套/带注解形式）；`@interface` 注解类型；`new` 表达式；**强转/表达式括号前缀**——剥离修饰符/注解后的返回类型前缀只要包含 `(` 或 `)` 即拒绝（如 `base + (int) foo(1)`、`(Foo) f()`、`c ? (Foo) f() : b`、`(List<String>) get(1)`）。其它 Java 新语法细节（如注解内复杂表达式）未专门验证 |
 | **基础支持（已测试）** | C# | 前导修饰符（`public`/`private`/`protected`/`internal`/`static`/`abstract`/`virtual`/`sealed`/`override`/`async`/`extern`/`unsafe`/`partial`/`new`/`readonly`/`ref` 等）、前导特性 `[Attr]` / `[Attr(...)]`（可多个）、方法名后泛型 `Foo<T>(...)`、泛型返回类型（如 `Task<int>`）、默认参数（`string b = "x"`，遵循“默认参数必须在后”的排序校验）、**元组返回类型**（`(int, int)`、命名元组、多行元组、嵌套元组 `((int, int), string)`、`Task<(int, int)>` 等）。已知不支持（安全失败为 `not-a-function`）：`where T : ...` 泛型约束、表达式体成员（`=> ...`）、构造器与析构器、`record` / `record struct` / `record class`、带参数列表的类型声明（C# 12 主构造器 `class/struct/interface/enum Foo(...)`）、`delegate` 委托声明、显式接口实现（`IFoo.Bar(...)`）、索引器/属性/运算符声明；**括号前缀按结构判定**——尖括号外层（generic 深度 0）不出现圆括号，唯一例外是整个前缀恰好是一个完整的圆括号组且外层组内有顶层逗号（元组）；因此 `(Foo)`、`(Dictionary<int, string>)`、`(ValueTuple<int, int>)`、`((int, int))` 后接调用、`count + (int)Compute(3)`、`(Foo)Bar(1) + Other(2)`、`c ? (Foo)Bar(1) : b` 等强转/表达式均拒绝，而 `Task<(int, int)>`（括号在尖括号内）与 `(Dictionary<int, string>, List<int>)` 等合法元组保留 |
 | **基础支持（已测试）** | Dart | 返回类型在参数前（如 `Future<int>`）、参数列表后的 `async` / `async*` / `sync*` 再进入函数体；普通方法签名改名/重排/改返回类型（含普通 `static` 方法、泛型方法）。已知不支持（均安全失败为 `not-a-function`）：箭头函数体（`=>`，含 `async =>`）；命名参数组 `{...}` 与可选位置参数组 `[...]`（以及内部使用这些括号的函数类型/record 参数）；构造器（`A(...)`、`A.named(...)`、`const`/`factory`/`external` 形式）；新式 `typedef X = ... Function(...)`；getter/setter；带 `@` 注解/metadata 的方法以及 `external`/`abstract` 方法声明；运算符声明 |
-| **暂不支持（已从激活语言移除）** | Rust、Kotlin、Swift、Go、PHP、Python | 不再出现在 `activationEvents`，打开面板会明确提示“暂不支持该语言”，不会用错误的通用解析生成非法原型或改写代码 |
+| **基础支持（已测试）** | Python | `def` / `async def`（同行空格/Tab、`(` 紧跟函数名）、`@staticmethod` / `@classmethod` / `@overload` 等装饰器、`name` / `name: ann` / `name = default` / `name: ann = default` / `*args` / `**kwargs`、`->` 返回注解、单行体与缩进块体、类方法完整作用域链 `qualifier` / `scopeKey`（不同类、嵌套/局部作用域同名方法不同步）；函数改名、参数改名（函数体引用 + 调用处 `name=` keyword 标签同步）、参数/返回类型注解增改（清空拒绝）、重排（仅普通形参；`self`/`cls` 首位钉死、尾部 `*args`/`**kwargs` 链固定末尾且不可删除）、删除普通形参、新增形参（默认值调用不变 / 必填插入前导 positional 段末尾）。f-string 插值护栏、keyword-only 改名预览与跨文件 `.py` 调用处扫描见下方「Python 边界说明」。安全失败（`not-a-function`，不会生成编辑）：裸 `*`/`/` 分隔符、`@property` / `cached_property` / `.setter` / `.getter` / `.deleter`、PEP 695 `def f[T] (…)`、解包或非 ASCII 参数名、参数列表/返回注解中的反斜杠续行、非法参数顺序、缺失/错误缩进函数体、`(` 未紧跟函数名等 |
+| **暂不支持（已从激活语言移除）** | Rust、Kotlin、Swift、Go、PHP | 不再出现在 `activationEvents`，打开面板会明确提示“暂不支持该语言”，不会用错误的通用解析生成非法原型或改写代码 |
 
 ### Java / C# / Dart 边界说明
 
@@ -255,6 +270,17 @@ Function_shift
 - 面板只替换返回类型本身：前导修饰符、注解/特性与 `throws` 子句保留在原位；返回类型在参数前的语言支持编辑返回类型。
 - Java / Dart 没有默认参数值（添加参数时必须提供调用处实参）；C# 支持默认参数并会校验默认参数必须排在必填参数之后。
 - 语言服务器语义校验（`semanticCheck`）对这三种语言同样生效，但准确度取决于对应语言服务器是否提供 definition provider。
+
+### Python 边界说明
+
+Python 为 **v0.8.0 第一阶段基础支持（已测试）**，与 C/C++/TS/JS 一样同时支持面板编辑、本地调用处改写与跨文件 `.py` 调用处扫描：
+
+- **支持**：`def` / `async def`、`@staticmethod` / `@classmethod` / `@overload` 等普通装饰器（含多行装饰器）、`name` / `name: ann` / `name = default` / `name: ann = default` 参数、`*args` / `**kwargs`（可带注解）、`->` 返回注解、单行体与按逻辑行缩进栈 / 括号 / 三引号 / 反斜杠续行推进的块体；函数改名、参数改名（**仅函数体引用** + 调用处 `name=` keyword 标签同步，扫描跳过 `.` 成员访问与 keyword 标签）、参数与返回类型注解增改（从无到有分别插入 `: T` 与 ` -> T`，清空仍拒绝）、重排（仅普通形参；`self`/`cls` 首参钉死首位且不可删除、尾部连续 `*args`/`**kwargs` 固定末尾且不可删除）、删除普通形参、新增形参（带默认值调用不变；必填插入前导 positional 段末尾、keyword 块之前、`*args` 吸收实参之前；支持零参、`*args`、`**kwargs` 组合）。绑定方法调用按省略隐式 `self`/`cls` 映射实参。词法上未闭合的单/双引号字符串止于未转义换行（后续 `def` 仍可正常解析），`\`+换行仍是字符串续行，未闭合三引号到 EOF。
+- **keyword 标签、作用域与重排**：参数改名时，调用处 `name=` 的标签同步改名；`other(a=1)` 的标签不会被误改，而 `x = 1`、`f(x)`、`(x := 1)`、`{x: 1}` 中的同名标识符正常识别；`:` 在 Python 中不再视为成员访问，切片上界 `items[start:end]`、紧凑字典 `{"k":x}`、`lambda q:x`、单行 suite `if c:x` 均正确改名并计入 usage。参数注解、默认值与返回注解在外层作用域求值：参数改名**不改写** header 中的同名标识符，usage 也不把 header 注解/默认值计为体内使用。重排只作用于**前导连续 positional 实参段**，keyword 块按原相对顺序保留；含 `*`/`**` 解包（`starred-args`）、注释或位置实参出现在 keyword/解包之后的调用（`ambiguous-args`）在实参需要变化时跳过，仅函数改名 / 参数改名本身仍会生效；依赖默认实参的调用在新增必填参数时跳过（`partial-args`）。调用列表重建后**不保留尾逗号**（合法且被测试/文档覆盖），多行调用的缩进按位置保留。
+- **安全失败（解析层 fail-closed）**：裸 `*` / `/` 分隔符；元组/列表解包或非 ASCII 参数名；`*args`/`**kwargs` 带默认值、非法参数顺序（`*args` 后只能接 `**kwargs` 或结束、`**kwargs` 必须最后、必填参数不能排在默认值参数之后）；`@property` / `cached_property` / `.setter` / `.getter` / `.deleter`（含带限定名的末段；向上扫描支持跨行装饰器，如 `@property` 下方/上方的 `@some.decorator(\n arg\n)`）属性声明；PEP 695 `def f[T] (…)` 泛型函数；`(` 未紧跟函数名；参数列表或返回注解中的 CODE 反斜杠续行；顶层换行前缺少 `:` 或空返回注解；**仅含注释的参数块**（Black 风格尾逗号后的 `# last` 注释、参数表内独立注释行、空注释参数表 `def f(  # no params\n):`）——统一 fail-closed 并返回专门的 comment-only 错误文案（不再误报为解包/复杂参数）；函数体缩进校验失败——逻辑行缩进栈要求缩进等于栈顶、仅在上一逻辑行以顶层 `:` 开块时允许更深入栈、合法 dedent 必须落在外层层级，tab/空格混用、错位缩进（含块内 3 空格行）、非法 dedent、缺失缩进 suite 与函数体缩进缺失一律 fail-closed；空白行/纯注释行跳过，括号内/三引号内/反斜杠续行不做缩进检查。以上返回 `not-a-function`，不会生成非法原型或改写代码，合法嵌套 `if`/`for`/`while`/`try`/`with`/`match`/`class`/`def`、装饰器、单行 suite、列 0 多行字符串/括号/反斜杠续行保持通过。
+- **作用域链与同步边界**：`qualifier` 与内部 `scopeKey` 基于完整作用域链计算（嵌套类 `A.C.` vs `B.C.`、函数内局部类 `f.C.` vs `g.C.`、不同外层函数内同名嵌套函数通过 `scopeKey` 区分；`if`/`for`/`with`/`try`/`match` 等控制流块透明）；`syntax: 'method'` 仅当直接处于类作用域（到最近类之间没有 `def`）时为 true，嵌套函数对外 `qualifier` 仍为 `''` 但由 `scopeKey` 区分。不同外层作用域的同名同签声明不联动；同一类/同一函数内（含 `if/else` 分支重复 `def`）按现有规则仍联动。Python 不参与跨文件声明同步或 `import` 绑定，跨文件只扫描 `.py`（**不含 `.pyi`**）并按 `python` 语言族过滤，只改写调用处。
+- **f-string 护栏**：带 `f/F` 前缀（含 `fr/rf`）的 f-string 在词法阶段整体按 STRING 处理；本地函数改名（全文件）或参数改名（函数体）一旦发现插值 `{...}` 内仍有同名标识符（`\bname\b`，含 `{{`/`}}` 转义、嵌套括号/字符串与未闭合失败的保守处理），规划器 **fail-closed** 并报出所在行号。实参结构变化（删除形参、重排 / 非恒等 permutation、新增必填 / 带 `callArg` 形参）时，全文件任一 f-string 插值内出现 `\b函数名\s*\(` 调用形态即 fail-closed；参数改名或删除时，插值内同时出现该调用形态与旧参数名（覆盖 `f"{f(a=1)}"` 这类 keyword 标签）也 fail-closed。仅改注解/返回注解、新增带默认值形参（无 `callArg`）、模块级普通变量插值（如 `f"global {x}"`）不拦截。**Python 3.12 同引号嵌套 f-string（如 `f"{d["k"]}"`）不在支持范围**：词法会提前截断并把内部文本暴露为 CODE；护栏检测到 f-string 插值未闭合时会让所有函数/参数改名 fail-closed 并报行号，绝不改写字符串内容。同作用域联动声明（重复 `def`，如 `if/else` 分支）的 body 也纳入参数改名 f-string 护栏；usage 删除确认统计同样合并联动声明 body（普通 CODE 与 f-string 插值）。参数只在 body f-string 插值内使用时仍计为已使用（删除走确认弹窗）；**远程 `.py` 文件 f-string 内的调用 / 引用不做静态改写**，需要人工核对。
+- **其它约定与已知限制**：已有形参默认值不提供编辑；`**kw` 字典键不改写；参数表纯注释尾随块按 fail-closed 处理；被跳过的调用只同步函数改名与已显式改名的 keyword 标签，不重排实参（同时重排 + 改 keyword 标签时请在预览中核对被跳过的行）；显式传入 `self`/`cls` 的未绑定调用（如 `A.m(obj, a, b)`）会因实参个数不符被跳过；**接收者识别仅基于首参名称 `self`/`cls`**，将其改名（如 `def m(this, ...)`）后重新打开面板时首参不再视为隐式接收者 / 不再 pinned，绑定方法调用的实参映射可能跳过或错位一参，改回 `self`/`cls` 才能恢复；**函数体内变量注解**（如 `y: T = x`）中冒号后的同名类型名会按词法规则随参数改名一起改写（`T→U` 变为 `y: U = x`），改名后请检查体内注解；新增默认值 / 必填实参表达式仍复用通用表达式校验（不能含 `;`、`//`、`/*` 或顶层逗号）。
 
 ### C/C++ 复杂声明
 
@@ -304,7 +330,35 @@ Function_shift
 - Java / C# / Dart 只解析上表列出的基础函数/方法形态；未列入的声明形态（Java 的 `record` 等带括号头类型声明，
   C# 的 `record`/主构造器/`delegate`/`where`/表达式体/析构器，Dart 的箭头体/命名与可选参数组/构造器/`factory`/新式
   `typedef`/getter/setter/注解声明等）在解析层统一安全失败为 `not-a-function`，不会生成非法原型或猜测性编辑。
-  已移除的 Rust / Kotlin / Swift / Go / PHP / Python 不再解析或改写。
+  已移除的 Rust / Kotlin / Swift / Go / PHP 不再解析或改写。
+- **Python 第一阶段边界**：解析层只接受上表与「Python 边界说明」列出的 `def`/`async def` 形态；裸 `*`/`/`、
+  `@property` 系列（含跨行装饰器）、PEP 695 `def f[T] (…)`、解包 / 非 ASCII 参数、参数列表或返回注解中的反斜杠续行、非法参数顺序、
+  错误的函数体缩进等（含缩进栈校验的 tab/空格混用、错位缩进、非法 dedent、缺失缩进 suite）在解析层安全失败为 `not-a-function`；
+  参数表纯注释尾随块（Black 风格尾逗号后的 `# last` 注释、独立注释行、空注释参数表 `def f(  # no params\n):`）也按 fail-closed
+  处理并返回专门的 comment-only 错误文案。重排只改写前导连续位置实参；keyword 块保持相对顺序；
+  含 `*`/`**` 解包或注释的调用在实参需变化时跳过（`starred-args` / `ambiguous-args`），仅函数改名 / 参数改名本身
+  仍会生效。`self`/`cls` 与尾部 `*args`/`**kwargs` 固定在原位且不可删除；不同外层作用域同名声明按完整作用域链 /
+  `scopeKey` 不联动同步（嵌套类 `A.C.` vs `B.C.`、函数内局部类 `f.C.` vs `g.C.`、不同外层函数内同名嵌套函数），
+  同一类/同一函数内（含 `if/else` 重复 `def`）仍联动；`syntax: 'method'` 仅在直接类作用域为 true（嵌套函数 `qualifier` 保持 `''`）。
+  参数改名只扫描函数体并跳过 `.` 成员访问与 keyword 标签：切片上界 `items[start:end]`、紧凑字典 `{"k":x}`、`lambda q:x`、
+  单行 suite `if c:x` 均正确改名并计入 usage；header 注解 / 默认值 / 返回注解在外层作用域求值，不改写也不计为体内 usage。
+  同作用域联动声明（重复 `def`，含 `if/else` 分支）的 body 纳入参数改名 f-string 护栏与 usage 删除确认统计（普通 CODE 与
+  f-string 插值，按各声明槽位参数名计数）。**已知限制（低-1）**：函数体内变量注解 `y: T` 冒号后的同名类型名仍按词法规则随参数改名
+  一起改写（参数 `T→U` 时 `y: T` 变为 `y: U`），改名后请检查体内注解（未做语句级变量注解解析）。
+  已有参数默认值不提供编辑；新增默认值参数时调用不变，必填参数插入前导 positional 段末尾（keyword 块与 `*args`
+  吸收实参之前）；调用列表重建后不保留尾逗号；`**kw` 字典键不改写。被跳过的调用处只同步函数名与显式改名的
+  keyword 标签，不重排实参——同时改顺序和 keyword 标签时请在预览中逐行核对被跳过的调用。绑定方法调用按省略隐式
+  `self`/`cls` 映射；显式传入接收者的未绑定调用（如 `A.m(obj, a, b)`）会因实参个数不符被跳过。**接收者识别仅按首参名称
+  `self`/`cls`**：将其改名（如 `def m(this, ...)`）后重新打开面板时首参不再视为隐式接收者 / 不再 pinned，绑定方法调用实参映射
+  可能跳过或错位一参，改回 `self`/`cls` 才能恢复。
+- **Python f-string 与跨文件限制**：本地 f-string 护栏覆盖函数改名（全文件）、参数改名（函数体）、实参结构变化（删除 / 重排 /
+  非恒等 permutation / 新增必填或带 `callArg` 形参时全文件 f-string 插值出现函数调用形态）与参数改名/删除（插值内同时出现函数调用
+  与旧参数名，如 `f"{f(a=1)}"`），命中即 fail-closed 并报行号；仅改注解、新增带默认值形参、模块级普通变量插值
+  （`f"global {x}"`）不拦截。**Python 3.12 同引号嵌套 f-string（如 `f"{d["k"]}"`）不在支持范围**：词法会提前截断并把内部文本暴露为
+  CODE；护栏检测到未闭合插值后让函数/参数改名 fail-closed 并报行号，绝不改写字符串内容。**远程 `.py` 文件 f-string 内的
+  调用 / 引用不作静态改写**，需人工核对。Python 跨文件只扫描 `.py`（不含 `.pyi`）调用处，不做跨文件声明同步或 `import` 绑定；
+  Python 的“参数只在 f-string 插值内引用”已计入 usage（删除前会弹确认）；新增默认值 / 必填实参表达式仍受通用表达式
+  校验约束（不能含 `;`、`//`、`/*` 或顶层逗号，因此 `//` 整除表达式不能作为新增默认值 / 实参）。
 - 解析层会过滤明显的伪声明，使其不进入 `listDeclarations` / QuickPick：C++ 构造初始化列表尾项（`Foo::Foo(int a) : x(a), y(0)`
   中的 `y(0)`）、Java/Dart 带参枚举常量（`SMALL(10), LARGE(20)`、enhanced enum `blue(...)`）、Java `assert check(1)`、
   Dart 顶层箭头函数体（`int twice(int x) => helper(x);` 中的 `helper(x)` 不会把 `=>` 前缀当返回类型）、
@@ -465,8 +519,8 @@ npm run build         # esbuild → dist/extension.js 与小窗 media/panel.js
 VS Code 自带的扩展宿主进程中，用户不需要安装 Node.js。
 
 ```bash
-npm test              # 281 个 node:test 用例：解析器（含 Java/C#/Dart 基础支持、安全失败栅栏、伪声明过滤、unsupported-language）、嵌套声明符、typedef 展开与提取、按字段编辑安全、注释归属与渲染后校验、删除/新增参数、同文件多声明同步、C/C++ #include 配对、TS/JS import/export 绑定同步与排除别名回退、语义置信度（超时/熔断/全局占槽 ≤4 并发闸门（等待受超时/取消约束，底层超时调用可能残留）/同文件与配对声明接受范围/filter 强制）、QuickPick 回退与 Code Action、重载定位、跨文件调用计划、并发池/同一候选集合内的确定性扫描/进度/上限/diff 缓存/配置清洗/VSIX 一致性、状态栏与诊断日志、manifest 语言/能力/Node 版本/新设置/打包路径与发布元数据一致性、i18n、宿主端到端
-npm run test:ui       # 先构建小窗，再跑 301 项无头浏览器检查：59 项交互 + 15 项 typedef + 24 项删除 + 49 项跨文件 + 31 项新增参数（C++/Java）+ 42 项 320/400/640px 响应式 + 29 项复杂声明 + 20 项带注释的嵌套参数重排 + 32 项语义校验三模式（需要 Edge/Chrome/Chromium 或 UI_BROWSER_PATH）
+npm test              # 338 个 node:test 用例：解析器（含 Java/C#/Dart/Python 基础支持、Python 词法（未闭合字符串止于行尾/续行）/调用处分类/缩进栈校验/f-string 调用与同引号嵌套护栏/联动声明 body 护栏与 usage 合并/作用域链去歧义/切片与字典冒号改名/纯注释参数块/多行装饰器、安全失败栅栏、伪声明过滤、unsupported-language）、嵌套声明符、typedef 展开与提取、按字段编辑安全、注释归属与渲染后校验、删除/新增参数、同文件多声明同步、C/C++ #include 配对、TS/JS import/export 绑定同步与排除别名回退、Python keyword/解包调用映射与跨文件扫描、语义置信度（超时/熔断/全局占槽 ≤4 并发闸门（等待受超时/取消约束，底层超时调用可能残留）/同文件与配对声明接受范围/filter 强制）、QuickPick 回退与 Code Action、重载定位、跨文件调用计划、并发池/同一候选集合内的确定性扫描/进度/上限/diff 缓存/配置清洗/VSIX 一致性、状态栏与诊断日志、manifest 语言/能力/Node 版本/新设置/打包路径与发布元数据一致性、i18n、宿主端到端
+npm run test:ui       # 先构建小窗，再跑 328 项无头浏览器检查：59 项交互 + 15 项 typedef + 24 项删除 + 49 项跨文件 + 31 项新增参数（C++/Java）+ 42 项 320/400/640px 响应式 + 29 项复杂声明 + 20 项带注释的嵌套参数重排 + 32 项语义校验三模式 + 27 项 Python（after 布局与 ->、空返回注解占位、*args/**kwargs、pinned、草稿 name : type = default、keyword-only 改名预览）（需要 Edge/Chrome/Chromium 或 UI_BROWSER_PATH）
 npm run typecheck     # tsc --noEmit + checkJs（tsconfig.json）
 npm run lint          # ESLint（eslint.config.mjs，核心/宿主含 @typescript-eslint/no-floating-promises）
 npm run build         # esbuild：dist/extension.js + media/panel.js
@@ -491,28 +545,29 @@ Linux 上脚本自动给无头 Chrome 追加 `--no-sandbox --disable-dev-shm-usa
 ```
 src/
   core/                纯文本、无 vscode 依赖，可直接单测
-    lex.js             注释/字符串/预处理/模板字符串屏蔽层
-    text.js            偏移工具、括号匹配、顶层逗号切分
+    lex.js             注释/字符串/预处理/模板字符串屏蔽层（含 Python `#` 注释、三引号与前缀字符串）
+    text.js            偏移工具、括号匹配、顶层逗号切分（Python 有效块丢弃尾空块）
     lang.js            语言表、标识符与类型文本校验
     ctype.js           C/C++ 声明符递归下降解析（类型节点 + 原文偏移）
-    signature.js       函数原型解析（C++ 风格 / TS 风格、嵌套声明符、按字段可编辑性）
+    signature.js       函数原型解析（C++ 风格 / TS 风格 / Python 风格、嵌套声明符、按字段可编辑性）
     typedefs.js        当前文件顶层 typedef 收集与递归展开（循环/深度标记）
     hierarchy.js       由类型节点构建可序列化的函数层级树（alias 元数据）
     callsites.js       调用点扫描 + 嵌套关系
-    usage.js           参数使用分析（删除确认、typedef 提取）
+    pyargs.js          Python 实参块分类、调用处映射与 f-string 插值护栏
+    usage.js           参数使用分析（删除确认、typedef 提取；Python f-string 插值计入使用）
     modules.js         C/C++ #include 与 TS/JS import/export 解析、符号匹配与模块绑定编辑计划
     plan.js            编辑计划对外入口（barrel，保持原导出）
     plan/
-      editable.js      可编辑性：可变参数、删除/新增参数能力
-      render.js        编辑树渲染：列表区域、缩进、注释归属
+      editable.js      可编辑性：可变参数、Python pinned 参数、删除/新增参数能力
+      render.js        编辑树渲染：列表区域、缩进、注释归属（含 Python `#` 行注释）
       callsites.js     调用处实参重排计划（含嵌套调用）
       planner.js       单文件（含同文件多声明同步）/ 跨文件编辑计划总装
-      verify.js        渲染后校验、预览与统计
+      verify.js        渲染后校验、预览与统计（含 Python star 与默认值预览）
   host/
     config.js          读取并清洗 signatureRefactor.* 配置（扫描上限、语义模式/超时、颜色、字体、枚举）
     session.js         文档 ↔ 计划的会话层（含重新定位函数、按内容指纹缓存 mask）
     task-pool.js       有界并发池（默认 4 / 上限 8，保序 + 协作取消）
-    workspace-calls.js 工作区扫描（预过滤、语言族过滤、确定性排序、进度回调、C/C++ #include 与 TS/JS 相对模块解析和配对、可配置上限、mtime 快照）
+    workspace-calls.js 工作区扫描（预过滤、语言族过滤（含 Python `.py`）、确定性排序、进度回调、C/C++ #include 与 TS/JS 相对模块解析和配对、可配置上限、mtime 快照）
     confidence.js      调用点语义置信度（单文件 + 跨文件 definition 比对；单请求超时 + 连续 8 次超时熔断；模块级全局并发闸门保证跨 resolver/跨代同一时刻占槽或被等待的 definition 请求 ≤ 4，等待槽位也受超时/取消约束；已超时底层调用无法取消、可能短暂残留，受熔断限制；接受同文件/配对声明的同步范围；返回 items + stats）
     log.js             本地诊断 Output 通道（懒创建、结构化英文摘要、不含源码/路径、无遥测）
     diff.js            虚拟文档整文件 diff（支持多文件拼接，40 条内容缓存淘汰）
@@ -540,7 +595,7 @@ media/
 test/
   core.test.js         解析与编辑计划单测
   host.test.js         用假 vscode 模块跑完整「命令 → 面板 → 应用 / 配置热更新」链路
-  p3-units.test.js     并发池、工作区扫描排序/进度/上限/截断/取消、C/C++ include 配对与 TS/JS 模块解析、置信度并发/全局占槽 ≤4 闸门/槽位等待超时与取消/超时熔断/接受范围、diff 虚拟文档与缓存、配置清洗、VSIX 与 .vscodeignore 一致性
+  p3-units.test.js     并发池、工作区扫描排序/进度/上限/截断/取消、C/C++ include 配对与 TS/JS 模块解析、Python `.py` 扩展名/语言过滤与预过滤、置信度并发/全局占槽 ≤4 闸门/槽位等待超时与取消/超时熔断/接受范围、diff 虚拟文档与缓存、配置清洗、VSIX 与 .vscodeignore 一致性
   modules.test.js      #include 解析、import/export 解析、模块绑定改名/别名回退/重导出传播、排除调用处的别名回退、跨文件声明适配
   manifest.test.js     manifest 语言集合与 LANGUAGE_IDS 一致性、capabilities 显式声明与本地化、engines.node、固定版本 vsce 打包/发布路径
   temp.js              测试用系统临时目录创建与退出清理（bundle / 打包产物）
@@ -563,6 +618,7 @@ scripts/
   test-complex-webview.mjs  复杂声明面板：只读返回类型 + 可编辑名称/参数
   test-comment-webview.mjs  带注释的嵌套形参重排：面板交互 + 宿主渲染代码逐项核对
   test-semantic-webview.mjs 语义校验三模式：hint 不改勾选、filter 自动取消并锁定 + 载荷含自动排除、切回 hint 释放自动项保留手动项、全未验证提示、off 隐藏标签
+  test-python-webview.mjs  Python 面板：after 布局与 `->`、空返回注解占位、`*args`/`**kwargs`、pinned 不可拖动/键盘移动、重排载荷、`name : type = default` 草稿、keyword-only 改名预览
   make-icon.py         用 Pillow 生成 256px 图标
 docs/
   release-audit.md     发布前 UI/UX 审计记录
@@ -592,7 +648,7 @@ eslint.config.mjs      ESLint flat config（核心/宿主类型感知校验 + �
 
 1. 在 [Marketplace 发布者管理页](https://marketplace.visualstudio.com/manage) 创建发布者（ID 需与 `package.json` 的 `publisher` 一致）。
 2. 在该发布者的 **Trusted Publishing** 页面创建策略：Repository owner = `jysswmq`，Repository = `signature-refactor`，Workflow = `publish.yml`。
-3. 推送 tag，例如 `git tag v0.7.0 && git push origin v0.7.0`（版本号与 `package.json` 一致）。
+3. 推送 tag，例如 `git tag v0.8.0 && git push origin v0.8.0`（版本号与 `package.json` 一致）。
 4. `.github/workflows/publish.yml` 的 test job（Node 22）会运行 `npm ci` / `npm run typecheck` / `npm run lint` /
    `npm test` / `npm run build` / `npm run test:ui`；release job 用 `npm run vsix`（与本地共用固定版本的
    `@vscode/vsce`）构建并生成 `.vsix` 附加到 GitHub Release，然后用同一个本地 vsce 执行

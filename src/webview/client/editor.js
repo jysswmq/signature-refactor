@@ -153,7 +153,9 @@ import { h, append, $, L } from './dom.js';
       cls: `chip-type chip-return ${state.returnType ? '' : 'chip-empty'}`,
       text: state.returnType,
       placeholder:
-        state.style === 'ts' ? L('chip.returnUndeclared') : L('chip.returnNone'),
+        state.style === 'ts' || state.style === 'py'
+          ? L('chip.returnUndeclared')
+          : L('chip.returnNone'),
       empty: !state.returnType,
       editable: state.hasReturnType && !state.returnTypeReadonly,
       title: state.returnTypeReadonly ? L('chip.returnReadonlyTitle') : L('chip.returnTitle'),
@@ -200,7 +202,7 @@ import { h, append, $, L } from './dom.js';
       return;
     }
 
-    if (state.style === 'ts') {
+    if (state.style === 'ts' || state.style === 'py') {
       append(proto, [nameChip, h('span', { class: 'paren', text: '(' })]);
     } else if (state.hasReturnType) {
       append(proto, [returnChip, nameChip, h('span', { class: 'paren', text: '(' })]);
@@ -216,6 +218,11 @@ import { h, append, $, L } from './dom.js';
       // keep `: ReturnType` together when the prototype wraps
       proto.append(
         h('span', { class: 'tail' }, h('span', { class: 'paren', text: ':' }), returnChip),
+      );
+    } else if (state.style === 'py') {
+      // keep `-> ReturnType` together when the prototype wraps
+      proto.append(
+        h('span', { class: 'tail' }, h('span', { class: 'paren', text: '->' }), returnChip),
       );
     }
   }

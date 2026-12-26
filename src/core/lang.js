@@ -6,8 +6,8 @@
 import { classifyCode } from './lex.js';
 import { t as m } from '../i18n.js';
 
-/** @typedef {'cpp'|'ts'|'generic'} Family */
-/** @typedef {'cpp'|'ts'} Style */
+/** @typedef {'cpp'|'ts'|'generic'|'py'} Family */
+/** @typedef {'cpp'|'ts'|'py'} Style */
 
 const LANGUAGE_TABLE = {
   c: { family: 'cpp', style: 'cpp', label: 'C' },
@@ -22,6 +22,7 @@ const LANGUAGE_TABLE = {
   java: { family: 'generic', style: 'cpp', label: 'Java' },
   csharp: { family: 'generic', style: 'cpp', label: 'C#' },
   dart: { family: 'generic', style: 'cpp', label: 'Dart' },
+  python: { family: 'py', style: 'py', label: 'Python' },
 };
 
 /** Language ids with a parser/tokenizer entry; used by the Code Action provider. */
@@ -60,6 +61,13 @@ const TS_RESERVED = new Set([
   'await', 'undefined',
 ]);
 
+const PY_RESERVED = new Set([
+  'False', 'None', 'True', 'and', 'as', 'assert', 'async', 'await', 'break', 'class', 'continue',
+  'def', 'del', 'elif', 'else', 'except', 'finally', 'for', 'from', 'global', 'if', 'import', 'in',
+  'is', 'lambda', 'nonlocal', 'not', 'or', 'pass', 'raise', 'return', 'try', 'while', 'with',
+  'yield',
+]);
+
 /**
  * @param {string} langId VS Code language id
  * @returns {{id: string, family: Family, style: Style, label: string, reserved: Set<string>}}
@@ -72,7 +80,12 @@ export function langInfo(langId) {
       family: entry.family,
       style: entry.style,
       label: entry.label,
-      reserved: entry.style === 'ts' ? TS_RESERVED : CPP_RESERVED,
+      reserved:
+        entry.style === 'ts'
+          ? TS_RESERVED
+          : entry.style === 'py'
+            ? PY_RESERVED
+            : CPP_RESERVED,
     };
   }
   return {
@@ -88,7 +101,10 @@ export function langInfo(langId) {
 export function isValidIdentifier(name, info) {
   if (typeof name !== 'string' || name.length === 0) return false;
   if (!/^[A-Za-z_]/.test(name)) return false;
-  const pattern = info.family === 'cpp' ? /^[A-Za-z_][A-Za-z0-9_]*$/ : /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+  const pattern =
+    info.family === 'cpp' || info.family === 'py'
+      ? /^[A-Za-z_][A-Za-z0-9_]*$/
+      : /^[A-Za-z_$][A-Za-z0-9_$]*$/;
   if (!pattern.test(name)) return false;
   return !info.reserved.has(name);
 }
@@ -99,7 +115,7 @@ const NO_DEFAULT_ARGUMENTS = new Set(['c', 'objective-c', 'java', 'dart']);
 /** Can a new parameter carry `= value` in this language? */
 export function supportsParameterDefaults(info) {
   if (!info) return false;
-  if (info.style === 'ts') return true;
+  if (info.style === 'ts' || info.style === 'py') return true;
   // C# shares the C-family `Type name = value` spelling and supports optional
   // parameters; the planner's default-order validation applies to it as well.
   if (info.id === 'csharp') return true;
@@ -128,6 +144,7 @@ const PARAM_ADDITION_LANGUAGES = new Set([
   'typescriptreact',
   'javascript',
   'javascriptreact',
+  'python',
 ]);
 
 export function supportsParameterAddition(info) {

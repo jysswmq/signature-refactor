@@ -578,6 +578,20 @@ body[data-sr-theme="highContrast"] {
   display: none;
 }
 
+/* Python syntax pins self/cls and *args/**kwargs: editable, never reorderable. */
+.group.is-pinned {
+  cursor: default;
+  touch-action: auto;
+}
+
+.group.is-pinned:hover {
+  border-style: dashed;
+}
+
+.group.is-pinned .grip {
+  display: none;
+}
+
 .chip-default {
   border-style: dashed;
 }

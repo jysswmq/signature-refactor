@@ -288,7 +288,7 @@
       key: "rtype",
       cls: `chip-type chip-return ${state.returnType ? "" : "chip-empty"}`,
       text: state.returnType,
-      placeholder: state.style === "ts" ? L("chip.returnUndeclared") : L("chip.returnNone"),
+      placeholder: state.style === "ts" || state.style === "py" ? L("chip.returnUndeclared") : L("chip.returnNone"),
       empty: !state.returnType,
       editable: state.hasReturnType && !state.returnTypeReadonly,
       title: state.returnTypeReadonly ? L("chip.returnReadonlyTitle") : L("chip.returnTitle"),
@@ -329,7 +329,7 @@
       proto.append(editor);
       return;
     }
-    if (state.style === "ts") {
+    if (state.style === "ts" || state.style === "py") {
       append(proto, [nameChip, h("span", { class: "paren", text: "(" })]);
     } else if (state.hasReturnType) {
       append(proto, [returnChip, nameChip, h("span", { class: "paren", text: "(" })]);
@@ -342,6 +342,10 @@
     if (state.style === "ts") {
       proto.append(
         h("span", { class: "tail" }, h("span", { class: "paren", text: ":" }), returnChip)
+      );
+    } else if (state.style === "py") {
+      proto.append(
+        h("span", { class: "tail" }, h("span", { class: "paren", text: "->" }), returnChip)
       );
     }
   }
@@ -641,14 +645,26 @@
       }
     });
   }
+  function isPinnedParam(param) {
+    return Boolean(param && param.pinned === true);
+  }
+  function movableBounds() {
+    let lo = 0;
+    while (lo < state.params.length && isPinnedParam(state.params[lo])) lo++;
+    let hi = state.params.length - 1;
+    while (hi >= 0 && isPinnedParam(state.params[hi])) hi--;
+    return { lo, hi };
+  }
   function groupEl(param, index) {
     const canRename = param.nameEditable !== false && param.mode !== "pattern";
     const canRetype = param.typeEditable !== false;
     const reorderLocked = state.drafts.length > 0;
-    const canReorder = state.reorderEnabled !== false && !reorderLocked;
+    const pinned = isPinnedParam(param);
+    const canReorder = state.reorderEnabled !== false && !reorderLocked && !pinned;
     const group = h("span", {
-      class: "group",
+      class: pinned ? "group is-pinned" : "group",
       "data-param-id": String(param.id),
+      "data-pinned": pinned ? "1" : void 0,
       tabindex: canReorder ? "0" : "-1",
       role: "group",
       "aria-label": L("group.aria", {
@@ -657,16 +673,17 @@
         type: param.type || L("param.typePlaceholder")
       }),
       "aria-keyshortcuts": canReorder ? "Alt+ArrowLeft Alt+ArrowRight" : void 0,
-      title: canReorder ? L("group.dragTitle") : reorderLocked ? L("group.reorderLockedTitle") : L("group.reorderDisabledTitle")
+      title: pinned ? L("group.pinnedTitle") : canReorder ? L("group.dragTitle") : reorderLocked ? L("group.reorderLockedTitle") : L("group.reorderDisabledTitle")
     });
     group.append(h("span", { class: "grip", "aria-hidden": "true" }));
-    const displayName = param.variadic && param.name ? `...${param.name}` : param.name;
+    const star = typeof param.star === "string" ? param.star : "";
+    const displayName = param.name && (star || param.variadic) ? `${star || "..."}${param.name}` : param.name;
     const nameChip = ctx.chip({
       key: `p${param.id}-name`,
       cls: "chip-name",
       text: displayName,
       rawText: param.name,
-      placeholder: param.variadic ? "..." : L("param.unnamed"),
+      placeholder: star || (param.variadic ? "..." : L("param.unnamed")),
       empty: !param.name,
       editable: canRename,
       title: param.mode === "pattern" ? L("param.patternTitle") : !canRename ? L("param.nameReadonlyTitle") : param.name ? L("param.nameTitle") : L("param.nameMissingTitle"),
@@ -692,7 +709,7 @@
     });
     if (param.optional) nameChip.classList.add("chip-optional");
     const showName = !(param.variadic && !param.name);
-    if (state.style === "ts") {
+    if (state.style === "ts" || state.style === "py") {
       group.append(nameChip, h("span", { class: "paren", text: ":" }), typeChip);
     } else if (showName) {
       group.append(typeChip, nameChip);
@@ -793,7 +810,7 @@
         ctx.pushEdit();
       }
     });
-    if (state.style === "ts") {
+    if (state.style === "ts" || state.style === "py") {
       group.append(nameChip, h("span", { class: "paren", text: ":" }), typeChip);
     } else {
       group.append(typeChip, nameChip);
@@ -916,14 +933,28 @@
       clearDropMarkers();
       const hit = document.elementFromPoint(event.clientX, event.clientY);
       const over = hit && hit.closest ? hit.closest(".group") : null;
-      if (!over || over === group) {
+      if (!over || over === group || over.dataset.pinned === "1") {
+        targetId = null;
+        return;
+      }
+      const overId = over.dataset.paramId;
+      const targetIndex = state.params.findIndex((item) => String(item.id) === String(overId));
+      const fromIndex = state.params.findIndex((item) => String(item.id) === String(param.id));
+      const bounds = movableBounds();
+      if (targetIndex < bounds.lo || targetIndex > bounds.hi || fromIndex < bounds.lo || fromIndex > bounds.hi) {
         targetId = null;
         return;
       }
       const rect = over.getBoundingClientRect();
       after = event.clientX > rect.left + rect.width / 2;
+      let insertion = targetIndex + (after ? 1 : 0);
+      if (insertion > fromIndex) insertion -= 1;
+      if (insertion < bounds.lo || insertion > bounds.hi) {
+        targetId = null;
+        return;
+      }
       over.classList.add(after ? "drop-after" : "drop-before");
-      targetId = over.dataset.paramId;
+      targetId = overId;
     };
     const finish = () => {
       document.removeEventListener("pointermove", onMove);
@@ -960,6 +991,9 @@
     const from = state.params.findIndex((item) => item.id === id);
     const to = from + delta;
     if (from < 0 || to < 0 || to >= state.params.length) return;
+    if (isPinnedParam(state.params[from]) || isPinnedParam(state.params[to])) return;
+    const bounds = movableBounds();
+    if (from < bounds.lo || from > bounds.hi || to < bounds.lo || to > bounds.hi) return;
     const [moved] = state.params.splice(from, 1);
     state.params.splice(to, 0, moved);
     ctx.pushEdit();

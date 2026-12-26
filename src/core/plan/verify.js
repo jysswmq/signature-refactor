@@ -8,7 +8,7 @@ import { KIND } from '../lex.js';
 import { spellType } from '../ctype.js';
 import { analyzeAt } from '../signature.js';
 import { splitParamListChunks } from '../text.js';
-import { collapse } from './editable.js';
+import { collapse, paramChunkOptions } from './editable.js';
 import { attributeListEntries, readCommentToken } from './render.js';
 
 /**
@@ -61,7 +61,7 @@ export function verifyRendered({
   ) {
     return { ok: false, reason: 'context' };
   }
-  if (info.family !== 'cpp' || model.style !== 'cpp') {
+  if (!((info.family === 'cpp' && model.style === 'cpp') || model.style === 'py')) {
     return { ok: true, skipped: true };
   }
   if (edits.length === 0) return { ok: true, skipped: true };
@@ -134,6 +134,9 @@ export function verifyRendered({
     if (Boolean(actual[i].variadic) !== Boolean(original.variadic)) {
       return { ok: false, reason: 'params' };
     }
+    if (String(actual[i].star || '') !== String(original.star || '')) {
+      return { ok: false, reason: 'params' };
+    }
 
     const typeChanged = collapse(target.type) !== collapse(original.type);
     if (typeChanged) {
@@ -173,6 +176,7 @@ export function verifyRendered({
         mask,
         model.paramListOpen,
         model.paramListClose,
+        paramChunkOptions(model),
       );
       if (chunks.length !== model.params.length) return { ok: false, reason: 'params' };
       const entries = attributeListEntries(originalText, mask, chunks);
@@ -370,7 +374,7 @@ function paramTypeShape(param) {
   const shape = node
     ? typeNodeShape(node)
     : `text(${collapse(typeof param.type === 'string' ? param.type : '')})`;
-  return `${shape}${param.variadic ? ' variadic' : ''}`;
+  return `${shape}${param.star ? ` star(${param.star})` : ''}${param.variadic ? ' variadic' : ''}`;
 }
 
 /** Comment texts of one parameter list, in source order. */
@@ -478,6 +482,21 @@ export function emptyStats() {
 
 /** Human readable one-line signature, used in the panel subtitle and toasts. */
 export function previewSignature(model, edited) {
+  if (model.style === 'py') {
+    const params = edited.params.map((param) => {
+      const original = param.id >= 0 ? model.params[param.id] : null;
+      const star = original && original.star ? original.star : '';
+      const name = param.name.trim();
+      const type = param.type.trim();
+      const defaultValue = String(param.defaultValue ?? original?.defaultValue ?? '').trim();
+      let core = `${star}${name}`;
+      if (type) core += `: ${type}`;
+      if (defaultValue) core += ` = ${defaultValue}`;
+      return core;
+    });
+    const returnType = edited.returnType.trim();
+    return `${edited.name}(${params.join(', ')})${returnType ? ` -> ${returnType}` : ''}`;
+  }
   if (model.style === 'ts') {
     const params = edited.params.map((param) => {
       const name = param.name.trim();

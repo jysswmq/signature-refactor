@@ -70,6 +70,7 @@ const GENERIC_EXTENSIONS = {
   java: ['java'],
   csharp: ['cs'],
   dart: ['dart'],
+  python: ['py'],
 };
 
 /**

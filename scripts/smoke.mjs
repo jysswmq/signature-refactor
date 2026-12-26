@@ -65,3 +65,16 @@ run('samples/demo.ts', 'typescript', 'send', (model) => {
     })),
   };
 });
+
+run('samples/demo.py', 'python', 'join_values', (model) => {
+  const order = [1, 0, 2]; // values, prefix, separator
+  return {
+    name: 'merge_values',
+    returnType: 'str',
+    params: order.map((id) => ({
+      id,
+      name: { 0: 'label', 1: 'items', 2: 'delimiter' }[id],
+      type: model.params[id].type,
+    })),
+  };
+});

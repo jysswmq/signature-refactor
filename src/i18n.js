@@ -208,6 +208,7 @@ const STRINGS = {
     'param.draftDeleteTitle': 'Discard this new parameter',
     'param.draftDeleteAria': 'Discard the new parameter {name}',
     'group.reorderLockedTitle': 'Reorder is locked while new parameters are pending',
+    'group.pinnedTitle': 'Pinned by Python syntax — cannot be reordered or removed',
     'impact.noCalls': 'No calls in this file',
     'impact.countTotal': '{total} call site(s)',
     'impact.countChanged': ' · {changed} will be reordered',
@@ -285,6 +286,24 @@ const STRINGS = {
       'The declarator around “{word}” has unbalanced parentheses, so it cannot be parsed.',
     'core.cursor.functionPointerShape':
       '“{word}” belongs to a function-pointer variable declaration, not a function. Place the cursor on a function declaration.',
+    'core.cursor.pyBareStar': 'Bare * / ** parameter separators are not supported yet.',
+    'core.cursor.pyBareSlash': 'Positional-only / parameter separators are not supported yet.',
+    'core.cursor.pyComplexParam':
+      'This parameter form is not supported yet (unpacking, non-ASCII names, tuple patterns, or an unclosed parameter list).',
+    'core.cursor.pyCommentParam':
+      'Comment-only parameter blocks (such as a trailing comment after the last comma or a comment-only parameter list) are not supported yet.',
+    'core.cursor.pyParamOrder':
+      'This parameter order is not supported yet (*args may only be followed by **kwargs, **kwargs must be last, and required parameters cannot follow defaults).',
+    'core.cursor.pyDefault':
+      '*args / **kwargs cannot have default values, and a default value must not be empty.',
+    'core.cursor.pyContinuation':
+      'Line-continuation backslashes inside the parameter list or return annotation are not supported yet.',
+    'core.cursor.pyGenericDef': 'PEP 695 generic functions (def f[T](...)) are not supported yet.',
+    'core.cursor.pyProperty':
+      '@property / cached_property / .setter / .getter / .deleter declarations are not supported yet.',
+    'core.cursor.pyReturnAnnotation':
+      'The return annotation or header colon could not be parsed safely.',
+    'core.cursor.pyBody': 'The function body could not be delimited from its indentation.',
     'core.cursor.internalParseError':
       'The parser hit an unexpected shape and stopped. Please report this declaration.',
     'core.call.noParams': 'The function takes no parameters, but this call passes arguments',
@@ -296,6 +315,10 @@ const STRINGS = {
       'Only the first {provided} argument(s) are passed; the new parameter order cannot be expressed',
     'core.call.addBlocked':
       'This call relies on default arguments; appending an explicit argument would shift them, so the call is skipped',
+    'core.call.pyStarredArgs':
+      'The call uses *args/**kwargs unpacking; its arguments are left unchanged.',
+    'core.call.pyAmbiguousArgs':
+      'The call mixes positional arguments after keyword/unpacked arguments or contains comments; its arguments are left unchanged.',
     'core.plan.constructorRename':
       'A constructor cannot be renamed on its own (its name must match the class)',
     'core.plan.invalidName': '“{name}” is not a valid {lang} identifier{reserved}',
@@ -389,6 +412,15 @@ const STRINGS = {
     'core.plan.nestedTypeEdit':
       'Parameter {param} has a nested declarator type (function pointer / array); its type can only be changed in the editor.',
     'core.plan.variadicLast': 'A variadic parameter (...) must stay last',
+    'core.plan.pyReceiverPinned': '`{name}` must stay the first parameter and cannot be deleted.',
+    'core.plan.pyVariadicPinned':
+      'Trailing *args/**kwargs parameters are pinned at the end and cannot be deleted or reordered.',
+    'core.plan.pyFstringRename':
+      'Renaming “{name}” would miss an f-string interpolation on line {line}; update that f-string manually first.',
+    'core.plan.pyFstringCall':
+      'The f-string on line {line} calls “{name}” with arguments that this change cannot synchronize; update that f-string manually first.',
+    'core.plan.pyFstringUnsafe':
+      'The f-string on line {line} has an unsupported or unclosed interpolation; renaming identifiers could corrupt it, so the edit was rejected.',
     'core.plan.reorderUnsafe':
       'The parameter list cannot be rebuilt safely, so no changes were applied.',
     'core.plan.reorderCommentUnsafe':
@@ -582,6 +614,7 @@ const STRINGS = {
     'param.draftDeleteTitle': '放弃这个新形参',
     'param.draftDeleteAria': '放弃新形参 {name}',
     'group.reorderLockedTitle': '有新形参待添加时不能重排',
+    'group.pinnedTitle': '被 Python 语法固定 — 不能重排或删除',
     'impact.noCalls': '当前文件内没有调用',
     'impact.countTotal': '{total} 处调用',
     'impact.countChanged': ' · {changed} 处将重排',
@@ -655,12 +688,30 @@ const STRINGS = {
     'core.cursor.unbalancedDeclarator': '“{word}” 周围的声明符括号不匹配，无法解析。',
     'core.cursor.functionPointerShape':
       '“{word}” 属于函数指针变量的声明，不是函数。请把光标放在函数声明上。',
+    'core.cursor.pyBareStar': '暂不支持裸 `*` / `**` 参数分隔符。',
+    'core.cursor.pyBareSlash': '暂不支持仅限位置参数 `/` 分隔符。',
+    'core.cursor.pyComplexParam':
+      '暂不支持这种参数形式（解包、非 ASCII 名称、元组模式或未闭合的参数列表）。',
+    'core.cursor.pyCommentParam':
+      '暂不支持仅含注释的参数块（例如尾逗号后的 `#` 注释，或仅有注释的空参数表）。',
+    'core.cursor.pyParamOrder':
+      '暂不支持这种参数顺序（`*args` 后只能接 `**kwargs`、`**kwargs` 必须在末尾、必填参数不能排在默认值参数之后）。',
+    'core.cursor.pyDefault': '`*args` / `**kwargs` 不能带默认值，默认值也不能为空。',
+    'core.cursor.pyContinuation': '暂不支持参数列表或返回注解中的反斜杠续行。',
+    'core.cursor.pyGenericDef': '暂不支持 PEP 695 泛型函数（`def f[T](...)`）。',
+    'core.cursor.pyProperty':
+      '暂不支持 `@property` / `cached_property` / `.setter` / `.getter` / `.deleter` 属性声明。',
+    'core.cursor.pyReturnAnnotation': '无法安全解析返回注解或函数头冒号。',
+    'core.cursor.pyBody': '无法根据缩进确定函数体范围。',
     'core.cursor.internalParseError': '解析器遇到未预期的结构并停止，请反馈这个声明。',
     'core.call.noParams': '该函数没有参数，但调用处传了实参',
     'core.call.tooManyArgs': '实参 {argCount} 个，多于声明的 {paramCount} 个参数，无法安全重排',
     'core.call.tooFewArgs': '实参 {argCount} 个，至少需要 {fixedCount} 个，无法安全重排',
     'core.call.partialArgs': '只传了前 {provided} 个实参，无法表达新的参数顺序',
     'core.call.addBlocked': '该调用依赖默认实参，追加实参会改变原实参的位置，已跳过',
+    'core.call.pyStarredArgs': '该调用使用了 `*args` / `**kwargs` 解包，实参保持原样。',
+    'core.call.pyAmbiguousArgs':
+      '该调用在关键字/解包实参之后还有位置实参，或实参中含注释，实参保持原样。',
     'core.plan.constructorRename': '构造函数不能单独改名（它的名字必须与类名一致）',
     'core.plan.invalidName': '“{name}” 不是合法的{lang}标识符{reserved}',
     'core.plan.reservedSuffix': '（这是保留字）',
@@ -737,6 +788,14 @@ const STRINGS = {
     'core.plan.nestedTypeEdit':
       '参数 {param} 的类型是嵌套声明符（函数指针 / 数组），只能在编辑器中修改。',
     'core.plan.variadicLast': '可变参数（...）必须保持在参数列表最后',
+    'core.plan.pyReceiverPinned': '`{name}` 必须保持为首个参数，且不能删除。',
+    'core.plan.pyVariadicPinned': '尾部的 `*args` / `**kwargs` 固定在末尾，不能删除或调整位置。',
+    'core.plan.pyFstringRename':
+      '重命名 “{name}” 会漏改第 {line} 行 f-string 插值中的引用；请先手动修改该 f-string。',
+    'core.plan.pyFstringCall':
+      '第 {line} 行 f-string 中调用了 “{name}”，其参数无法随本次修改同步；请先手动更新该 f-string。',
+    'core.plan.pyFstringUnsafe':
+      '第 {line} 行 f-string 含不受支持或未闭合的插值，改名可能破坏字符串内容，已拒绝本次修改。',
     'core.plan.reorderUnsafe': '参数列表无法安全重建，未应用任何修改。',
     'core.plan.reorderCommentUnsafe': '未应用参数重排：参数之间的注释无法安全随参数移动。',
     'core.plan.deleteUnsafe': '参数列表无法安全重建，未删除任何形参。',

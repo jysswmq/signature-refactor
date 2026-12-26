@@ -8,10 +8,12 @@
  * source of truth.
  *
  * Supported: C, C++, Objective-C(++), CUDA (line/block comments, quoted
- * literals incl. prefixes and raw strings, preprocessor lines) and
- * TS/JS/JSX/TSX (line/block comments, quoted literals, template literals with
- * `${}` interpolation, which stays *code* so identifiers inside it remain
- * renameable).
+ * literals incl. prefixes and raw strings, preprocessor lines), TS/JS/JSX/TSX
+ * (line/block comments, quoted literals, template literals with `${()}`
+ * interpolation, which stays *code* so identifiers inside it remain
+ * renameable), and Python (# line comments, single/double and triple-quoted
+ * strings including r/b/f/u/rb/br/fr/rf prefixes; f-strings stay STRING and
+ * are guarded by the planner/usage layers).
  */
 
 export const KIND = Object.freeze({
@@ -29,10 +31,11 @@ function isWordChar(ch) {
 
 /**
  * @param {string} text
- * @param {'cpp'|'ts'|'generic'} family
+ * @param {'cpp'|'ts'|'generic'|'py'} family
  * @returns {Uint8Array} mask, same length as text
  */
 export function classifyCode(text, family) {
+  if (family === 'py') return classifyPyCode(text);
   const n = text.length;
   const mask = new Uint8Array(n);
   const cpp = family === 'cpp';
@@ -225,6 +228,107 @@ export function classifyCode(text, family) {
 
     if (ts && ch === '`') {
       i = templateEnd(i);
+      continue;
+    }
+
+    i++;
+  }
+
+  return mask;
+}
+
+const PY_TWO_CHAR_PREFIXES = new Set(['rb', 'br', 'fr', 'rf']);
+const PY_ONE_CHAR_PREFIXES = new Set(['r', 'b', 'f', 'u']);
+
+/**
+ * Python lexer: `#` runs to end of line, strings support single/double and
+ * triple quotes plus r/b/f/u/rb/br/fr/rf prefixes. C-style `//` and `/*` stay
+ * CODE. Prefixes are marked STRING together with the quotes so a leading
+ * `f`/`b`/`r` letter can never be renamed as an identifier.
+ */
+function classifyPyCode(text) {
+  const n = text.length;
+  const mask = new Uint8Array(n);
+
+  function mark(from, to, kind) {
+    const end = Math.min(to, n);
+    for (let k = Math.max(from, 0); k < end; k++) mask[k] = kind;
+  }
+
+  /** End (exclusive) of a Python string starting at its opening quote. */
+  function pyStringEnd(quoteStart) {
+    const quote = text[quoteStart];
+    const triple =
+      text[quoteStart + 1] === quote && text[quoteStart + 2] === quote;
+    if (triple) {
+      let k = quoteStart + 3;
+      while (k < n) {
+        const ch = text[k];
+        if (ch === '\\') {
+          k += 2;
+          continue;
+        }
+        if (ch === quote && text[k + 1] === quote && text[k + 2] === quote) return k + 3;
+        k++;
+      }
+      return n;
+    }
+    let k = quoteStart + 1;
+    while (k < n) {
+      const ch = text[k];
+      if (ch === '\\') {
+        // `\` + newline (LF or CRLF) is a line continuation inside the string.
+        if (text[k + 1] === '\r' && text[k + 2] === '\n') {
+          k += 3;
+          continue;
+        }
+        k += 2;
+        continue;
+      }
+      if (ch === quote) return k + 1;
+      // An unclosed single-line string stops before the unescaped newline so
+      // a half-typed literal cannot swallow the rest of the document.
+      if (ch === '\n' || ch === '\r') return k;
+      k++;
+    }
+    return n;
+  }
+
+  let i = 0;
+  while (i < n) {
+    const ch = text[i];
+    if (ch === '#') {
+      let e = i;
+      while (e < n && text[e] !== '\n' && text[e] !== '\r') e++;
+      mark(i, e, KIND.COMMENT);
+      i = e;
+      continue;
+    }
+
+    const prev = i > 0 ? text[i - 1] : '';
+    const atWordBoundary = !prev || !/[A-Za-z0-9_]/.test(prev);
+    if (atWordBoundary) {
+      const two = text.slice(i, i + 2).toLowerCase();
+      const one = ch.toLowerCase();
+      let prefixLen = 0;
+      if (PY_TWO_CHAR_PREFIXES.has(two) && (text[i + 2] === '"' || text[i + 2] === "'")) {
+        prefixLen = 2;
+      } else if (PY_ONE_CHAR_PREFIXES.has(one) && (text[i + 1] === '"' || text[i + 1] === "'")) {
+        prefixLen = 1;
+      }
+      if (prefixLen > 0) {
+        const quoteStart = i + prefixLen;
+        const end = pyStringEnd(quoteStart);
+        mark(i, end, KIND.STRING);
+        i = end;
+        continue;
+      }
+    }
+
+    if (ch === '"' || ch === "'") {
+      const end = pyStringEnd(i);
+      mark(i, end, KIND.STRING);
+      i = end;
       continue;
     }
 

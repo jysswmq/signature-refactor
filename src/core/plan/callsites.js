@@ -9,8 +9,14 @@ import { IDENTITY, collapse, isMonotonicOrder } from './editable.js';
 import {
   emptyListInsertionText,
   makeListRegion,
+  previewSiteText,
   renderTree,
 } from './render.js';
+import {
+  classifyPyChunks,
+  mapPyCallArguments,
+  pyEffectiveChunks,
+} from '../pyargs.js';
 
 /* ------------------------------------------------------------------ */
 /* call-site argument mapping                                          */
@@ -247,6 +253,7 @@ export function buildCallSitePlan(input) {
   if (permutation.length + removedParams.size !== paramCount) return inconsistent();
 
   const nameChanged = edited.name !== model.name;
+  const pyStyle = model.style === 'py';
   const applyToCalls = options.applyRecursivelyToCalls !== false;
   const excludedSites = new Set();
   if (Array.isArray(options.excludedCallSites)) {
@@ -296,18 +303,69 @@ export function buildCallSitePlan(input) {
     changed: false,
   };
 
+  const removedParamNames = new Set();
+  for (const id of removedParams) {
+    const param = originalParams[id];
+    if (param && param.name) removedParamNames.add(param.name);
+  }
+  const pyParamRenames = new Map();
+  if (pyStyle) {
+    for (const param of Array.isArray(edited.params) ? edited.params : []) {
+      if (!param || !Number.isInteger(param.id) || param.id < 0) continue;
+      const original = originalParams[param.id];
+      if (!original) continue;
+      const oldName = original.name;
+      const newName = String(param.name === undefined || param.name === null ? '' : param.name).trim();
+      if (oldName && newName && newName !== oldName) pyParamRenames.set(oldName, newName);
+    }
+  }
+
   const starts = lineStarts(text);
   for (const site of sites) {
     const id = site.index;
-    const mapped = mapCallArguments(model, site, permutation, [...removedParams], callArgsForAdditions);
+    const mapped = pyStyle
+      ? mapPyCallArguments(
+          text,
+          mask,
+          model,
+          site,
+          permutation,
+          [...removedParams],
+          callArgsForAdditions,
+        )
+      : mapCallArguments(model, site, permutation, [...removedParams], callArgsForAdditions);
     const line = lineTextAt(text, starts, site.nameStart);
     const before = collapse(text.slice(site.nameStart, site.closeParen + 1));
-    const renamedText = nameChanged
-      ? collapse(`${edited.name}${before.slice(model.name.length)}`)
-      : before;
+    const nameNode = nameChanged
+      ? { kind: 'atom', start: site.nameStart, end: site.nameEnd, newText: edited.name }
+      : null;
+    /** @type {any[]} */
+    const labelNodes = [];
+    if (pyStyle) {
+      for (const entry of classifyPyChunks(text, mask, site.chunks)) {
+        if (entry.kind !== 'keyword') continue;
+        if (removedParamNames.has(entry.label)) continue;
+        const renamedLabel = pyParamRenames.get(entry.label);
+        if (renamedLabel) {
+          labelNodes.push({
+            kind: 'atom',
+            start: entry.labelStart,
+            end: entry.labelEnd,
+            newText: renamedLabel,
+          });
+        }
+      }
+    }
+    const renameEffect = nameChanged || labelNodes.length > 0;
+    const basePreviewNodes = [];
+    if (nameNode) basePreviewNodes.push(nameNode);
+    for (const node of labelNodes) basePreviewNodes.push(node);
+    const renamedText =
+      basePreviewNodes.length > 0 ? previewSiteText(text, site, basePreviewNodes) : before;
 
     let region = null;
     let regionReason = null;
+    const callChunks = pyStyle ? pyEffectiveChunks(text, site.chunks) : site.chunks;
     if (mapped.kind === 'reorder' && applyToCalls) {
       if (site.args.length === 0 && callArgsForAdditions.length > 0) {
         region = {
@@ -323,16 +381,16 @@ export function buildCallSitePlan(input) {
         };
       } else if (mapped.order.length === 0) {
         region = { kind: 'atom', start: site.openParen + 1, end: site.closeParen, newText: '' };
-      } else if (site.chunks.length !== site.args.length) {
+      } else if (callChunks.length !== site.args.length) {
         regionReason = 'chunks';
       } else {
-        const totalSources = site.chunks.length + callArgsForAdditions.length;
+        const totalSources = callChunks.length + callArgsForAdditions.length;
         const listResult = makeListRegion(
           text,
           mask,
           site.openParen,
           site.closeParen,
-          site.chunks,
+          callChunks,
           mapped.order,
           {
             partial: mapped.order.length < totalSources,
@@ -344,7 +402,7 @@ export function buildCallSitePlan(input) {
       }
     }
 
-    const selectable = nameChanged || Boolean(region);
+    const selectable = nameChanged || labelNodes.length > 0 || Boolean(region);
     const row = { id, line: line.line + 1, selected: true, selectable };
 
     if (selectable && excludedSites.has(id)) {
@@ -361,10 +419,11 @@ export function buildCallSitePlan(input) {
       continue;
     }
 
-    if (nameChanged) addAtom(site.nameStart, site.nameEnd, edited.name);
+    if (nameNode) addAtom(nameNode.start, nameNode.end, nameNode.newText);
+    for (const node of labelNodes) addAtom(node.start, node.end, node.newText);
 
     if (mapped.kind === 'skip') {
-      if (nameChanged) {
+      if (renameEffect) {
         stats.renamedCalls++;
         previews.push({
           ...row,
@@ -388,7 +447,7 @@ export function buildCallSitePlan(input) {
       continue;
     }
     if (mapped.kind === 'none') {
-      if (nameChanged) {
+      if (renameEffect) {
         stats.renamedCalls++;
         previews.push({
           ...row,
@@ -412,7 +471,7 @@ export function buildCallSitePlan(input) {
     }
 
     if (!applyToCalls) {
-      if (nameChanged) {
+      if (renameEffect) {
         stats.renamedCalls++;
         previews.push({
           ...row,
@@ -439,7 +498,7 @@ export function buildCallSitePlan(input) {
     if (!region) {
       const commentUnsafe = regionReason === 'comments' || regionReason === 'comment-ambiguous';
       const detail = commentUnsafe ? m('core.plan.reorderCommentUnsafe') : m('core.plan.reorderUnsafe');
-      if (nameChanged) {
+      if (renameEffect) {
         stats.renamedCalls++;
         previews.push({
           ...row,
@@ -469,7 +528,7 @@ export function buildCallSitePlan(input) {
       ...row,
       status: 'reordered',
       before,
-      after: collapse(`${edited.name}(${renderTree(text, [region]).edits[0].newText})`),
+      after: previewSiteText(text, site, [...basePreviewNodes, region]),
       detail: '',
       code: 'reorder',
     });

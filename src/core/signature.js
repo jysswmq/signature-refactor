@@ -38,6 +38,7 @@ import {
   spellType,
 } from './ctype.js';
 import { collectTypedefs } from './typedefs.js';
+import { findPyTopLevelAssign } from './pyargs.js';
 
 export const PARAM_MODES = Object.freeze({ named: 'named', unnamed: 'unnamed', pattern: 'pattern' });
 
@@ -114,6 +115,7 @@ const NOT_A_TYPE_WORD =
  * @property {string} defaultValue
  * @property {boolean} [optional]
  * @property {boolean} [variadic]
+ * @property {''|'*'|'**'} [star] Python `*args` / `**kwargs` marker
  * @property {'named'|'unnamed'|'pattern'} [mode]
  * @property {any} [typeNode] shallow declarator type node for this parameter
  * @property {boolean} [typeSynthetic]
@@ -125,6 +127,7 @@ const NOT_A_TYPE_WORD =
  * @property {number} nameStart
  * @property {number} nameEnd
  * @property {string} qualifier      e.g. 'Foo::'
+ * @property {string} [scopeKey] Python lexical scope identity (class/def header chain)
  * @property {number} headStart
  * @property {number} headEnd
  * @property {{text: string, start: number, end: number, synthetic?: boolean}} returnType
@@ -137,7 +140,7 @@ const NOT_A_TYPE_WORD =
  * @property {'function'|'method'|'arrow'|'constructor'} syntax
  * @property {number} bodyStart
  * @property {number} bodyEnd
- * @property {'cpp'|'ts'} style
+ * @property {'cpp'|'ts'|'py'} style
  * @property {any} [structured] parsed return/parameter declarator nodes (C++ style)
  * @property {boolean} [structureOnly]
  * @property {string} [signatureText]
@@ -439,6 +442,13 @@ function parseTsParam(text, mask, start, end, index) {
 export function parseParamList(text, mask, style, open, close) {
   /** @type {Param[]} */
   const params = [];
+  if (style === 'py') {
+    if (open < 0 || close < 0 || close <= open + 1) return { params, chunks: [] };
+    const result = parsePyParamListResult(text, mask, open, close);
+    return result.ok
+      ? { params: result.params, chunks: result.chunks }
+      : { params: [], chunks: [] };
+  }
   if (open < 0 || close < 0 || close <= open + 1) {
     return { params, chunks: [] };
   }
@@ -1207,6 +1217,694 @@ function hasUnsupportedDartParameters(text, mask, openParen, closeParen) {
   return false;
 }
 
+/* ------------------------------------------------------------------ */
+/* Python parser (style: 'py')                                         */
+/* ------------------------------------------------------------------ */
+
+const PY_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const PY_PROPERTY_DECORATORS = new Set([
+  'property',
+  'cached_property',
+  'setter',
+  'getter',
+  'deleter',
+]);
+
+function pyLineEndAt(text, start) {
+  const nl = text.indexOf('\n', start);
+  return nl < 0 ? text.length : nl;
+}
+
+function pyLineIndentAt(text, start) {
+  let end = start;
+  while (end < text.length && (text[end] === ' ' || text[end] === '\t')) end++;
+  return text.slice(start, end);
+}
+
+function pyLineHasContent(text, mask, start, end) {
+  for (let i = start; i < end; i++) {
+    if (mask[i] === KIND.CODE) {
+      if (!/\s/.test(text[i])) return true;
+    } else if (mask[i] === KIND.STRING || mask[i] === KIND.DIRECTIVE) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Advance the Python logical-line state across one physical line [start, end)
+ * (end excludes the newline). `inString` is true when the newline itself is
+ * inside a multi-line string (the lexer marks it STRING).
+ */
+function pyAdvanceLineState(text, mask, start, end, state) {
+  let depth = state.depth;
+  let last = '';
+  for (let i = start; i < end; i++) {
+    if (mask[i] !== KIND.CODE) continue;
+    const ch = text[i];
+    if (/\s/.test(ch)) continue;
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') {
+      if (depth > 0) depth--;
+    }
+    last = ch;
+  }
+  const inString = end < text.length && mask[end] === KIND.STRING;
+  return { depth, continued: last === '\\', inString };
+}
+
+/** End (newline index or text.length) of the logical line starting at `start`. */
+function pyLogicalLineEnd(text, mask, start) {
+  let state = { depth: 0, continued: false, inString: false };
+  let pos = start;
+  for (let guard = 0; guard < 100000; guard++) {
+    const lineEnd = pyLineEndAt(text, pos);
+    state = pyAdvanceLineState(text, mask, pos, lineEnd, state);
+    if (state.depth === 0 && !state.continued && !state.inString) return lineEnd;
+    if (lineEnd >= text.length) return text.length;
+    pos = lineEnd + 1;
+  }
+  return text.length;
+}
+
+/**
+ * Validate the `def [name]` head on one physical line:
+ * only leading indentation or `async` + horizontal whitespace may precede
+ * `def`, and only spaces/tabs may separate `def` from the name.
+ */
+function pyDefKeywordBefore(text, mask, nameStart) {
+  let i = nameStart - 1;
+  while (i >= 0 && (text[i] === ' ' || text[i] === '\t')) i--;
+  if (i < 2) return null;
+  if (text.slice(i - 2, i + 1) !== 'def') return null;
+  const defStart = i - 2;
+  for (let k = defStart; k <= i; k++) {
+    if (mask[k] !== KIND.CODE) return null;
+  }
+  if (defStart > 0 && mask[defStart - 1] === KIND.CODE && /[A-Za-z0-9_$]/.test(text[defStart - 1])) {
+    return null;
+  }
+  let lineStart = defStart;
+  while (lineStart > 0 && text[lineStart - 1] !== '\n') lineStart--;
+  const before = text.slice(lineStart, defStart);
+  const match = /^([ \t]*)(async[ \t]+)?$/.exec(before);
+  if (!match) return null;
+  let asyncStart = defStart;
+  if (match[2]) {
+    asyncStart = lineStart + match[1].length;
+    for (let k = asyncStart; k < asyncStart + 5; k++) {
+      if (mask[k] !== KIND.CODE) return null;
+    }
+  }
+  return { defStart, lineStart, asyncStart };
+}
+
+/** Logical end (newline offset or EOF) of a decorator expression at `@`. */
+function pyDecoratorLogicalEnd(text, mask, atPos) {
+  let depth = 0;
+  for (let i = atPos + 1; i < text.length; i++) {
+    if (mask[i] !== KIND.CODE) continue;
+    const ch = text[i];
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') {
+      if (depth > 0) depth--;
+    } else if (ch === '\n') {
+      if (depth > 0) continue;
+      let j = i - 1;
+      while (j > atPos && (text[j] === ' ' || text[j] === '\t' || text[j] === '\r')) j--;
+      if (!(j > atPos && mask[j] === KIND.CODE && text[j] === '\\')) return i;
+    }
+  }
+  return text.length;
+}
+
+/** Last dotted segment of a decorator target on its header line. */
+function pyDecoratorTarget(text, atPos) {
+  const lineEnd = pyLineEndAt(text, atPos + 1);
+  const expr = text.slice(atPos + 1, lineEnd).trim();
+  let cut = expr.length;
+  for (let k = 0; k < expr.length; k++) {
+    if (/\s/.test(expr[k]) || expr[k] === '(' || expr[k] === '\\') {
+      cut = k;
+      break;
+    }
+  }
+  const target = expr.slice(0, cut);
+  const dot = target.lastIndexOf('.');
+  return dot >= 0 ? target.slice(dot + 1) : target;
+}
+
+/** Start of the previous physical line that contains code or a string. */
+function pyPreviousContentLineStart(text, mask, beforeLineStart) {
+  let cursor = beforeLineStart;
+  while (cursor > 0) {
+    let end = cursor - 1;
+    if (end >= 0 && text[end] === '\n') end--;
+    if (end >= 0 && text[end] === '\r') end--;
+    if (end < 0) return -1;
+    let start = end;
+    while (start > 0 && text[start - 1] !== '\n') start--;
+    if (pyLineHasContent(text, mask, start, end + 1)) return start;
+    cursor = start;
+  }
+  return -1;
+}
+
+/**
+ * True when an adjacent same-indent decorator is a property accessor.
+ * Multi-line decorators are tracked via bracket depth / backslash
+ * continuation from their `@` header line up to the continuation line just
+ * above the def.
+ */
+function pyHasForbiddenDecorator(text, mask, defLineStart, defIndent) {
+  let cursor = defLineStart;
+  for (let guard = 0; guard < 4000; guard++) {
+    const lastLineStart = pyPreviousContentLineStart(text, mask, cursor);
+    if (lastLineStart < 0) break;
+    const lastLineEnd = pyLineEndAt(text, lastLineStart);
+    /** @type {{lineStart:number, at:number}|null} */
+    let header = null;
+    let scanStart = lastLineStart;
+    for (let back = 0; back < 4000; back++) {
+      const lineEnd = pyLineEndAt(text, scanStart);
+      const segment = text.slice(scanStart, lineEnd);
+      const indentMatch = /^([ \t]*)/.exec(segment);
+      const indent = indentMatch ? indentMatch[1] : '';
+      const at = scanStart + indent.length;
+      if (
+        indent === defIndent &&
+        text[at] === '@' &&
+        mask[at] === KIND.CODE &&
+        pyDecoratorLogicalEnd(text, mask, at) === lastLineEnd
+      ) {
+        header = { lineStart: scanStart, at };
+        break;
+      }
+      if (scanStart <= 0) break;
+      let end = scanStart - 1;
+      if (end >= 0 && text[end] === '\n') end--;
+      if (end >= 0 && text[end] === '\r') end--;
+      if (end < 0) break;
+      let start = end;
+      while (start > 0 && text[start - 1] !== '\n') start--;
+      scanStart = start;
+    }
+    if (!header) break;
+    if (PY_PROPERTY_DECORATORS.has(pyDecoratorTarget(text, header.at))) return true;
+    cursor = header.lineStart;
+  }
+  return false;
+}
+
+/**
+ * Full lexical scope chain for a Python definition. Scans logical lines from
+ * the top of the file with an indentation stack; control-flow suites
+ * (`if`/`for`/`with`/`try`/`match`/...) are transparent. Returns the display
+ * qualifier for class-scoped definitions, whether the def is a real method
+ * (directly in a class scope, not inside another def) and an internal scope
+ * key (header identity chain) that also distinguishes nested functions.
+ */
+function findPyScopeInfo(text, mask, defInfo) {
+  const defIndentMatch = /^([ \t]*)/.exec(text.slice(defInfo.lineStart, defInfo.defStart));
+  const defIndent = defIndentMatch ? defIndentMatch[1] : '';
+  /** @type {{indent:string, kind:'def'|'class'|'control', name:string, start:number}[]} */
+  const stack = [];
+  /** @param {string} indent */
+  const popForIndent = (indent) => {
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1];
+      if (indent !== top.indent && indent.startsWith(top.indent)) break;
+      stack.pop();
+    }
+  };
+  const target = defInfo.lineStart;
+  let pos = 0;
+  for (let guard = 0; guard < 200000 && pos < text.length; guard++) {
+    if (pos >= target) {
+      popForIndent(defIndent);
+      break;
+    }
+    const lineEnd = pyLineEndAt(text, pos);
+    if (!pyLineHasContent(text, mask, pos, lineEnd)) {
+      if (lineEnd >= text.length) break;
+      pos = lineEnd + 1;
+      continue;
+    }
+    const logicalEnd = pyLogicalLineEnd(text, mask, pos);
+    if (logicalEnd >= target) {
+      popForIndent(defIndent);
+      break;
+    }
+    const indent = pyLineIndentAt(text, pos);
+    popForIndent(indent);
+    if (pyLogicalLineOpensBlock(text, mask, pos, logicalEnd)) {
+      const code = codeOnlyText(text, mask, pos + indent.length, logicalEnd).trim();
+      const defMatch = /^(?:async[ \t]+)?def[ \t]+([A-Za-z_][A-Za-z0-9_]*)/.exec(code);
+      const classMatch = /^class[ \t]+([A-Za-z_][A-Za-z0-9_]*)/.exec(code);
+      if (defMatch) stack.push({ indent, kind: 'def', name: defMatch[1], start: pos });
+      else if (classMatch) stack.push({ indent, kind: 'class', name: classMatch[1], start: pos });
+      else stack.push({ indent, kind: 'control', name: '', start: pos });
+    }
+    if (logicalEnd >= text.length) break;
+    pos = logicalEnd + 1;
+  }
+  popForIndent(defIndent);
+  const scopes = stack.filter((entry) => entry.kind !== 'control');
+  const nearest = scopes.length > 0 ? scopes[scopes.length - 1] : null;
+  const isMethod = Boolean(nearest && nearest.kind === 'class');
+  const qualifier = isMethod ? scopes.map((entry) => `${entry.name}.`).join('') : '';
+  const scopeKey = scopes
+    .map((entry) => `${entry.kind}:${entry.name}@${entry.start}`)
+    .join('>');
+  return { qualifier, scopeKey, isMethod };
+}
+
+function pyHasLineContinuation(text, mask, start, end) {
+  for (let i = start; i < end; i++) {
+    if (mask[i] !== KIND.CODE || text[i] !== '\\') continue;
+    if (text[i + 1] === '\n') return true;
+    if (text[i + 1] === '\r' && text[i + 2] === '\n') return true;
+  }
+  return false;
+}
+
+/** Top-level `:` in [start, end), skipping nested brackets/strings/comments. */
+function findPyTopLevelColon(text, mask, start, end) {
+  let depth = 0;
+  for (let i = start; i < end; i++) {
+    if (mask[i] !== KIND.CODE) {
+      const kind = mask[i];
+      let j = i;
+      while (j < end && mask[j] === kind) j++;
+      i = j - 1;
+      continue;
+    }
+    const ch = text[i];
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') {
+      if (depth > 0) depth--;
+    } else if (ch === ':' && depth === 0) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Scan a Python return annotation after `->` up to the header colon. A
+ * top-level newline before the colon (without brackets) is invalid.
+ */
+function parsePyReturnAnnotation(text, mask, arrowEnd) {
+  let depth = 0;
+  let i = arrowEnd;
+  while (i < text.length) {
+    if (mask[i] !== KIND.CODE) {
+      const kind = mask[i];
+      let j = i;
+      while (j < text.length && mask[j] === kind) j++;
+      i = j;
+      continue;
+    }
+    const ch = text[i];
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') {
+      if (depth > 0) depth--;
+      else return null;
+    } else if (ch === '\\' && (text[i + 1] === '\n' || (text[i + 1] === '\r' && text[i + 2] === '\n'))) {
+      return { error: 'py-continuation' };
+    } else if (ch === ':' && depth === 0) {
+      const range = trimRange(text, arrowEnd, i);
+      if (range.start >= range.end) return null;
+      return { range, colonAt: i };
+    } else if (ch === '\n' && depth === 0) {
+      return null;
+    }
+    i++;
+  }
+  return null;
+}
+
+/**
+ * Trim whitespace *and* boundary comments from a Python parameter chunk.
+ * Inline `#` comments commonly sit before the declarator (after a comma) or
+ * after it (before a line break); they are attributed to the parameter by the
+ * list renderer and must not become part of the name/type text.
+ */
+function pyTrimCodeRange(text, mask, start, end) {
+  let s = start;
+  let e = end;
+  const trivia = (i) => mask[i] === KIND.COMMENT || /\s/.test(text[i]);
+  while (s < e && trivia(s)) s++;
+  while (e > s && trivia(e - 1)) e--;
+  return { start: s, end: e, text: text.slice(s, e) };
+}
+
+/**
+ * Parse one Python parameter chunk:
+ *   name | name: ann | name = default | name: ann = default
+ *   *args / **kwargs (annotation allowed, default forbidden)
+ * @returns {{param?: Param, error?: string}}
+ */
+function parsePyParamResult(text, mask, start, end, index) {
+  const raw = pyTrimCodeRange(text, mask, start, end);
+  if (raw.start >= raw.end) return { error: 'py-complex-param' };
+  if (raw.text === '*' || raw.text === '**') return { error: 'py-bare-star' };
+  if (raw.text === '/') return { error: 'py-bare-slash' };
+
+  let cursor = raw.start;
+  /** @type {''|'*'|'**'} */
+  let star = '';
+  if (text.startsWith('**', cursor)) {
+    star = '**';
+    cursor += 2;
+  } else if (text[cursor] === '*') {
+    star = '*';
+    cursor += 1;
+  }
+  while (cursor < raw.end && (text[cursor] === ' ' || text[cursor] === '\t')) cursor++;
+  if (cursor >= raw.end) return { error: star ? 'py-bare-star' : 'py-complex-param' };
+
+  const eq = findPyTopLevelAssign(text, mask, raw.start, raw.end);
+  let defaultValue = '';
+  let contentEnd = raw.end;
+  if (eq >= 0) {
+    const valueRange = trimRange(text, eq + 1, raw.end);
+    if (valueRange.start >= valueRange.end) return { error: 'py-default' };
+    if (star) return { error: 'py-default' };
+    defaultValue = valueRange.text;
+    contentEnd = eq;
+  }
+
+  const content = trimRange(text, cursor, contentEnd);
+  if (content.start >= content.end) return { error: star ? 'py-bare-star' : 'py-complex-param' };
+  if (content.text.startsWith('/')) return { error: 'py-bare-slash' };
+
+  const colon = findPyTopLevelColon(text, mask, content.start, content.end);
+  let nameRange;
+  let typeRange;
+  let typeText = '';
+  if (colon >= 0) {
+    nameRange = trimRange(text, content.start, colon);
+    typeRange = trimRange(text, colon + 1, content.end);
+    if (typeRange.start >= typeRange.end) return { error: 'py-complex-param' };
+    typeText = typeRange.text;
+  } else {
+    nameRange = content;
+    typeRange = { start: nameRange.end, end: nameRange.end, text: '' };
+  }
+  if (!nameRange.text || !PY_IDENTIFIER.test(nameRange.text)) {
+    return { error: 'py-complex-param' };
+  }
+
+  const param = makeParam(text, index, raw.start, raw.end);
+  param.text = raw.text;
+  param.start = raw.start;
+  param.end = raw.end;
+  param.name = nameRange.text;
+  param.nameStart = nameRange.start;
+  param.nameEnd = nameRange.end;
+  param.type = typeText;
+  param.typeStart = typeRange.start;
+  param.typeEnd = typeRange.end;
+  param.declaratorStart = raw.start;
+  param.declaratorEnd = raw.end;
+  param.nameInsertPos = nameRange.start;
+  param.suffix = '';
+  param.defaultValue = defaultValue;
+  param.optional = false;
+  param.variadic = star !== '';
+  param.mode = PARAM_MODES.named;
+  param.star = star;
+  return { param };
+}
+
+/**
+ * Parse the whole Python parameter list. Returns `{ok:false,error}` for
+ * unsupported shapes so the declaration fails closed as a whole.
+ */
+function parsePyParamListResult(text, mask, open, close) {
+  const chunks = splitParamListChunks(text, mask, open, close, {
+    angles: false,
+    dropTrailingEmpty: true,
+  });
+  /** @type {Param[]} */
+  const params = [];
+  let hasStarArgs = false;
+  let hasKwargs = false;
+  let defaultSeen = false;
+  for (let index = 0; index < chunks.length; index++) {
+    const chunk = chunks[index];
+    const trimmed = pyTrimCodeRange(text, mask, chunk.start, chunk.end);
+    if (trimmed.start >= trimmed.end) {
+      let hasComment = false;
+      for (let i = chunk.start; i < chunk.end; i++) {
+        if (mask[i] === KIND.COMMENT) {
+          hasComment = true;
+          break;
+        }
+      }
+      return { ok: false, error: hasComment ? 'py-comment-block' : 'py-complex-param' };
+    }
+    const parsed = parsePyParamResult(text, mask, trimmed.start, trimmed.end, params.length);
+    if (!parsed.param) return { ok: false, error: parsed.error || 'py-complex-param' };
+    const param = parsed.param;
+    if (param.star === '*') {
+      if (hasStarArgs || hasKwargs) return { ok: false, error: 'py-param-order' };
+      hasStarArgs = true;
+    } else if (param.star === '**') {
+      if (hasKwargs) return { ok: false, error: 'py-param-order' };
+      hasKwargs = true;
+      if (index !== chunks.length - 1) return { ok: false, error: 'py-param-order' };
+    } else {
+      if (hasStarArgs || hasKwargs) return { ok: false, error: 'py-param-order' };
+      if (param.defaultValue !== '') {
+        defaultSeen = true;
+      } else if (defaultSeen) {
+        return { ok: false, error: 'py-param-order' };
+      }
+    }
+    params.push(param);
+  }
+  return { ok: true, params, chunks };
+}
+
+/** True when the logical line [start, end) ends with a top-level `:`. */
+function pyLogicalLineOpensBlock(text, mask, start, end) {
+  let i = end - 1;
+  while (i >= start) {
+    if (/\s/.test(text[i]) || mask[i] === KIND.COMMENT) {
+      i--;
+      continue;
+    }
+    return mask[i] === KIND.CODE && text[i] === ':';
+  }
+  return false;
+}
+
+/**
+ * Compute the body range of a Python definition.
+ * Single-line body after `:` runs to the end of that logical line; a block
+ * body uses logical-line indentation: blank/comment lines are skipped,
+ * continuation lines (brackets, triple strings, backslash) do not take part
+ * in indentation checks, and an indentation stack rejects unexpected
+ * indents, mismatched dedents and tab/space mix-ups (fail-closed).
+ */
+function parsePyBody(text, mask, colonAt, defInfo) {
+  const colonLineEnd = pyLineEndAt(text, colonAt + 1);
+  let singleLineStart = -1;
+  for (let i = colonAt + 1; i < colonLineEnd; i++) {
+    if (/\s/.test(text[i])) continue;
+    if (mask[i] === KIND.COMMENT) break;
+    singleLineStart = i;
+    break;
+  }
+  if (singleLineStart >= 0) {
+    return {
+      bodyStart: singleLineStart,
+      bodyEnd: pyLogicalLineEnd(text, mask, singleLineStart),
+    };
+  }
+
+  if (colonLineEnd >= text.length) return { error: 'py-body' };
+  const defIndentMatch = /^([ \t]*)/.exec(text.slice(defInfo.lineStart, defInfo.defStart));
+  const defIndent = defIndentMatch ? defIndentMatch[1] : '';
+  let pos = colonLineEnd + 1;
+  let bodyStart = -1;
+  let bodyIndent = '';
+  let bodyEnd = -1;
+  /** @type {string[]} */
+  const indentStack = [];
+  let prevOpensBlock = false;
+  while (pos < text.length) {
+    const lineEnd = pyLineEndAt(text, pos);
+    if (!pyLineHasContent(text, mask, pos, lineEnd)) {
+      if (lineEnd >= text.length) break;
+      pos = lineEnd + 1;
+      continue;
+    }
+    const logicalEnd = pyLogicalLineEnd(text, mask, pos);
+    const indent = pyLineIndentAt(text, pos);
+    if (bodyStart < 0) {
+      if (!indent.startsWith(defIndent) || indent.length <= defIndent.length) {
+        return { error: 'py-body' };
+      }
+      bodyStart = pos;
+      bodyIndent = indent;
+      indentStack.push(indent);
+    } else if (!indent.startsWith(bodyIndent)) {
+      // Only a dedent to an enclosing level (a prefix shared with the def
+      // indentation) may end the body; any other indentation is malformed.
+      const legalOuter = bodyIndent.startsWith(indent) && defIndent.startsWith(indent);
+      if (!legalOuter || prevOpensBlock) return { error: 'py-body' };
+      bodyEnd = pos;
+      break;
+    } else {
+      const top = indentStack[indentStack.length - 1];
+      if (prevOpensBlock) {
+        // After a top-level `:` the suite must be indented further.
+        if (!(indent.startsWith(top) && indent.length > top.length)) {
+          return { error: 'py-body' };
+        }
+        indentStack.push(indent);
+      } else if (indent === top) {
+        // Same block level.
+      } else if (indent.length > top.length && indent.startsWith(top)) {
+        return { error: 'py-body' }; // unexpected indent
+      } else if (indent.length < top.length && top.startsWith(indent)) {
+        // A dedent must land exactly on an outer level still on the stack.
+        const level = indentStack.lastIndexOf(indent);
+        if (level < 0) return { error: 'py-body' };
+        indentStack.length = level + 1;
+      } else {
+        return { error: 'py-body' };
+      }
+    }
+    prevOpensBlock = pyLogicalLineOpensBlock(text, mask, pos, logicalEnd);
+    if (logicalEnd >= text.length) break;
+    pos = logicalEnd + 1;
+  }
+  if (bodyStart < 0) return { error: 'py-body' };
+  if (bodyEnd < 0) {
+    if (prevOpensBlock) return { error: 'py-body' };
+    bodyEnd = text.length;
+  }
+  return { bodyStart, bodyEnd };
+}
+
+/**
+ * Detailed Python declaration parse. `error` carries a stable reason code used
+ * by explainFailure; a missing `def` context returns a generic null-result.
+ * @returns {{model?: any, error?: string}}
+ */
+function parsePyDeclarationResult(text, mask, info, nameStart, nameEnd) {
+  const name = text.slice(nameStart, nameEnd);
+  if (!PY_IDENTIFIER.test(name)) return { error: '' };
+  const defInfo = pyDefKeywordBefore(text, mask, nameStart);
+  if (!defInfo) return { error: '' };
+
+  const openParen = nameEnd;
+  // `(` must directly follow the name (no whitespace/comment in between).
+  if (text[openParen] === '[') return { error: 'py-generic-def' };
+  if (text[openParen] !== '(') return { error: '' };
+  const closeParen = matchClose(text, openParen, mask);
+  if (closeParen < 0) return { error: 'py-complex-param' };
+
+  const defIndentMatch = /^([ \t]*)/.exec(text.slice(defInfo.lineStart, defInfo.defStart));
+  const defIndent = defIndentMatch ? defIndentMatch[1] : '';
+  if (pyHasForbiddenDecorator(text, mask, defInfo.lineStart, defIndent)) {
+    return { error: 'py-property' };
+  }
+  if (pyHasLineContinuation(text, mask, openParen + 1, closeParen)) {
+    return { error: 'py-continuation' };
+  }
+
+  const paramsResult = parsePyParamListResult(text, mask, openParen, closeParen);
+  if (!paramsResult.ok) return { error: paramsResult.error };
+
+  let cursor = closeParen + 1;
+  while (
+    cursor < text.length &&
+    (text[cursor] === ' ' || text[cursor] === '\t' || text[cursor] === '\r')
+  ) {
+    cursor++;
+  }
+  let returnType = { text: '', start: closeParen + 1, end: closeParen + 1 };
+  let colonAt;
+  if (
+    text.startsWith('->', cursor) &&
+    mask[cursor] === KIND.CODE &&
+    mask[cursor + 1] === KIND.CODE
+  ) {
+    const annotation = parsePyReturnAnnotation(text, mask, cursor + 2);
+    if (annotation && annotation.error) return { error: annotation.error };
+    if (!annotation) return { error: 'py-return-annotation' };
+    if (pyHasLineContinuation(text, mask, cursor, annotation.colonAt)) {
+      return { error: 'py-continuation' };
+    }
+    returnType = {
+      text: annotation.range.text,
+      start: annotation.range.start,
+      end: annotation.range.end,
+    };
+    colonAt = annotation.colonAt;
+  } else {
+    if (text[cursor] !== ':' || mask[cursor] !== KIND.CODE) {
+      return { error: 'py-return-annotation' };
+    }
+    colonAt = cursor;
+  }
+
+  const body = parsePyBody(text, mask, colonAt, defInfo);
+  if (body.error) return { error: body.error };
+
+  const scopeInfo = findPyScopeInfo(text, mask, defInfo);
+  return {
+    model: {
+      name,
+      nameStart,
+      nameEnd,
+      qualifier: scopeInfo.qualifier,
+      scopeKey: scopeInfo.scopeKey,
+      headStart: defInfo.asyncStart,
+      headEnd: colonAt + 1,
+      returnType,
+      returnTypePosition: 'after',
+      params: paramsResult.params,
+      paramChunks: paramsResult.chunks,
+      paramListOpen: openParen,
+      paramListClose: closeParen,
+      kind: 'definition',
+      syntax: scopeInfo.isMethod ? 'method' : 'function',
+      bodyStart: body.bodyStart,
+      bodyEnd: body.bodyEnd,
+      style: 'py',
+      structured: undefined,
+      structureOnly: false,
+      signatureText: '',
+    },
+  };
+}
+
+function parsePyDeclaration(text, mask, info, nameStart, nameEnd) {
+  const result = parsePyDeclarationResult(text, mask, info, nameStart, nameEnd);
+  return result.model || null;
+}
+
+const PY_FAILURE_KEYS = {
+  'py-bare-star': 'core.cursor.pyBareStar',
+  'py-bare-slash': 'core.cursor.pyBareSlash',
+  'py-complex-param': 'core.cursor.pyComplexParam',
+  'py-comment-block': 'core.cursor.pyCommentParam',
+  'py-param-order': 'core.cursor.pyParamOrder',
+  'py-default': 'core.cursor.pyDefault',
+  'py-continuation': 'core.cursor.pyContinuation',
+  'py-generic-def': 'core.cursor.pyGenericDef',
+  'py-property': 'core.cursor.pyProperty',
+  'py-return-annotation': 'core.cursor.pyReturnAnnotation',
+  'py-body': 'core.cursor.pyBody',
+};
+
 /**
  * Try to read a declaration whose name occupies [nameStart, nameEnd).
  * @returns {FunctionModel|null}
@@ -1217,6 +1915,9 @@ export function parseDeclaration(text, mask, info, nameStart, nameEnd) {
   if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name)) return null;
 
   const style = info.style;
+  if (style === 'py') {
+    return parsePyDeclaration(text, mask, info, nameStart, nameEnd);
+  }
 
   // TS: `const x = ...` is not a declaration of a function called x.
   const beforeWord = previousWord(text, mask, nameStart);
@@ -1791,6 +2492,19 @@ export function listDeclarations(text, mask, info) {
  * @returns {{code:string,message:string}|null}
  */
 function explainFailure(text, mask, info, word) {
+  if (info.style === 'py') {
+    if (text && mask) {
+      const defInfo = pyDefKeywordBefore(text, mask, word.start);
+      if (defInfo) {
+        const result = parsePyDeclarationResult(text, mask, info, word.start, word.end);
+        const key = result.error ? PY_FAILURE_KEYS[result.error] : '';
+        if (key) {
+          return { code: 'not-a-function', message: m(key) };
+        }
+      }
+    }
+    return null;
+  }
   if (info.style !== 'cpp') return null;
   const around = text.slice(Math.max(0, word.start - 240), Math.min(text.length, word.end + 240));
   if (/[A-Za-z0-9_$]\s*::\s*\*/.test(around)) {

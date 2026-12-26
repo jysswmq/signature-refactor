@@ -10,6 +10,7 @@ import { buildPlan, describeEditable, mapCallArguments } from '../core/plan.js';
 import { classifyCode } from '../core/lex.js';
 import { MaskCache, langInfo } from '../core/lang.js';
 import { lineAt, lineStarts } from '../core/text.js';
+import { mapPyCallArguments } from '../core/pyargs.js';
 
 /**
  * Interpret preview/confidence limits. `maxImpactItems = 0` (and any
@@ -115,6 +116,12 @@ export function relocateDeclaration(text, langId, previous, cachedMask) {
     }
     if (model.returnType.text === previous.returnType.text) value += 1;
     if (model.qualifier === previous.qualifier) value += 1;
+    if (
+      model.style === 'py' &&
+      String(model.scopeKey || '') === String(previous.scopeKey || '')
+    ) {
+      value += 1;
+    }
     if (model.kind === previous.kind) value += 1;
     return value;
   };
@@ -236,7 +243,16 @@ export function initialPreviews(analysis, maxItems = Infinity) {
   const rows = [];
   for (const site of analysis.sites) {
     if (rows.length >= maxItems) break;
-    const mapped = mapCallArguments(analysis.model, site, identity);
+    const mapped =
+      analysis.model.style === 'py'
+        ? mapPyCallArguments(
+            analysis.text,
+            analysis.mask,
+            analysis.model,
+            site,
+            identity,
+          )
+        : mapCallArguments(analysis.model, site, identity);
     const before = site.callText.replace(/\s+/g, ' ').trim();
     rows.push({
       id: site.index,

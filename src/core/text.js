@@ -122,10 +122,12 @@ function angleOpens(text, i) {
  * @param {Uint8Array} mask
  * @param {number} open  offset of `(`
  * @param {number} close offset of the matching `)`
- * @param {{angles?: boolean}} [options]
+ * @param {{angles?: boolean, dropTrailingEmpty?: boolean}} [options]
+ *   `dropTrailingEmpty` is only used by Python: a trailing comma produces an
+ *   empty final chunk that must not count as a parameter or argument.
  * @returns {{start: number, end: number}[]}
  */
-export function splitParamListChunks(text, mask, open, close, { angles = true } = {}) {
+export function splitParamListChunks(text, mask, open, close, { angles = true, dropTrailingEmpty = false } = {}) {
   if (
     !Number.isInteger(open) ||
     !Number.isInteger(close) ||
@@ -135,7 +137,22 @@ export function splitParamListChunks(text, mask, open, close, { angles = true } 
   ) {
     return [];
   }
-  return splitTopLevel(text, open + 1, close, mask, { angles });
+  const chunks = splitTopLevel(text, open + 1, close, mask, { angles });
+  if (dropTrailingEmpty) {
+    while (chunks.length > 0) {
+      const last = chunks[chunks.length - 1];
+      let empty = true;
+      for (let i = last.start; i < last.end; i++) {
+        if (!/\s/.test(text[i])) {
+          empty = false;
+          break;
+        }
+      }
+      if (!empty) break;
+      chunks.pop();
+    }
+  }
+  return chunks;
 }
 
 /**

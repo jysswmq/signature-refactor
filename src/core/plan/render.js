@@ -5,7 +5,7 @@
 
 import { KIND } from '../lex.js';
 import { trimRange } from '../text.js';
-import { IDENTITY } from './editable.js';
+import { IDENTITY, collapse } from './editable.js';
 
 /* ------------------------------------------------------------------ */
 /* list nodes                                                          */
@@ -24,7 +24,7 @@ function followingLineIndent(text, from, limit) {
 
 /** Read one comment token at `start`. Assumes the mask already says COMMENT. */
 export function readCommentToken(text, start, end) {
-  if (text.startsWith('//', start)) {
+  if (text.startsWith('//', start) || text[start] === '#') {
     let stop = start;
     while (stop < end && text[stop] !== '\n' && text[stop] !== '\r') stop++;
     return { start, end: stop, line: true, text: text.slice(start, stop) };
@@ -189,7 +189,7 @@ function lineIndentAt(text, offset) {
 export function emptyListInsertionText(text, open, close, joined) {
   const trimmed = text.slice(open + 1, close).trim();
   if (trimmed === '' || trimmed === 'void') return joined;
-  if (trimmed.includes('//')) {
+  if (trimmed.includes('//') || trimmed.includes('#')) {
     return `${trimmed}\n${lineIndentAt(text, close)}${joined}`;
   }
   return `${trimmed} ${joined}`;
@@ -206,7 +206,7 @@ export function formatAddedParameter(param, model) {
     param.defaultValue === undefined || param.defaultValue === null ? '' : param.defaultValue,
   ).trim();
   const core =
-    model.style === 'ts'
+    model.style === 'ts' || model.style === 'py'
       ? `${name}${type ? `: ${type}` : ''}`
       : `${type}${/[&*]$/.test(type) ? '' : ' '}${name}`.trim();
   return defaultValue ? `${core} = ${defaultValue}` : core;
@@ -536,7 +536,10 @@ export function renderTree(text, nodes) {
     }
     const parent = stack[stack.length - 1];
     parent.children.push(node);
-    stack.push(node);
+    // Atoms render their replacement text verbatim and cannot own children; a
+    // zero-width insertion at an atom's end boundary stays a sibling so it is
+    // not silently swallowed (e.g rename + add `: T` at the same name end).
+    if (node.kind !== 'atom') stack.push(node);
   }
 
   const renderSpan = (start, end, children) => {
@@ -792,4 +795,23 @@ export function renderTree(text, nodes) {
     });
   }
   return { edits, rendered: renderSpan(0, text.length, root.children) };
+}
+
+/**
+ * Render one call-site slice (`name(...)`) with the supplied edit nodes, used
+ * for preview rows that combine function-name, keyword-label and argument-list
+ * changes (including nested atoms inside a list region).
+ */
+export function previewSiteText(text, site, nodes) {
+  const { edits } = renderTree(text, nodes);
+  const start = site.nameStart;
+  const end = site.closeParen + 1;
+  let out = text.slice(start, end);
+  for (const edit of [...edits].sort((a, b) => b.start - a.start)) {
+    if (edit.start < start || edit.end > end) continue;
+    const from = edit.start - start;
+    const to = edit.end - start;
+    out = out.slice(0, from) + edit.newText + out.slice(to);
+  }
+  return collapse(out);
 }

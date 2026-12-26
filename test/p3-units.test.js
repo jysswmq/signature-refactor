@@ -269,6 +269,40 @@ test('workspace scanner filters TypeScript and generic families by language id',
   });
 });
 
+test('workspace scanner filters Python files by extension, language family and name prefilter', async () => {
+  const activeText = 'def combine(a: int, b: int):\n    return a + b\n\ncombine(1, 2)\n';
+  const pySetup = setupWorkspace(
+    [
+      {
+        fileName: '/ws/calls.py',
+        languageId: 'python',
+        text: 'x = combine(3, 4)\ny = combine(a=5, b=6)\nz = combine(*args)\n',
+      },
+      { fileName: '/ws/quiet.py', languageId: 'python', text: 'x = other(1)\n' },
+      { fileName: '/ws/wrong.py', languageId: 'typescript', text: 'x = combine(7, 8)\n' },
+    ],
+    {
+      activeFile: '/ws/main.py',
+      activeLang: 'python',
+      activeText,
+      offset: activeText.indexOf('combine'),
+    },
+  );
+  const result = await units.workspaceCalls.scanWorkspaceCallSites({
+    document: pySetup.active,
+    analysis: pySetup.analysis,
+  });
+  assert.equal(host.findFilesCalls[0].include, '**/*.{py}', 'Python scan asks for .py files only (.pyi excluded)');
+  assert.equal(result.error, '');
+  assert.equal(result.scannedFiles, 2, 'quiet.py and calls.py; language-mismatched files are skipped');
+  assert.equal(result.files.length, 1);
+  assert.deepEqual(result.files.map((file) => file.file), ['/ws/calls.py']);
+  assert.equal(result.totalSites, 3, 'keyword and starred calls are collected as sites');
+  assert.equal(result.files[0].languageId, 'python');
+  assert.equal(result.files[0].sites.length, 3);
+  assert.ok(result.files[0].mask instanceof Uint8Array);
+});
+
 test('workspace scanner caps files, sites and size at whole-file boundaries', async () => {
   const { scanWorkspaceCallSites } = units.workspaceCalls;
 

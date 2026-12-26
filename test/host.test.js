@@ -3123,3 +3123,375 @@ test('QuickPick omits constructor-initializer and variable-initializer pseudo de
   }
   assert.equal(host.panel, undefined, 'cancelling QuickPick opens no panel');
 });
+
+/* ------------------------------------------------------------------ */
+/* v0.8.0: Python support                                              */
+/* ------------------------------------------------------------------ */
+
+const PY_METHOD = [
+  'class A:',
+  '    def render(self, title: str, count: int = 2, *args, **kwargs) -> str:',
+  '        return title',
+  '',
+  'a = A().render("hi")',
+  '',
+].join('\n');
+
+test('Python panel boot exposes star/pinned metadata, defaults and baseline previews', async () => {
+  const { host: fake } = openOn(PY_METHOD, 'def render', {
+    languageId: 'python',
+    fileName: '/ws/demo.py',
+  });
+  await runCommand();
+  const boot = bootState(fake);
+  assert.equal(boot.langLabel, 'Python');
+  assert.equal(boot.style, 'py');
+  assert.equal(boot.returnTypePosition, 'after');
+  assert.equal(boot.returnType, 'str');
+  assert.equal(boot.syntax, 'method');
+  assert.equal(boot.canEditName, true);
+  assert.equal(boot.returnTypeReadonly, false);
+  assert.equal(boot.defaultsEnabled, true);
+  assert.equal(boot.canAddParam, true);
+  assert.deepEqual(
+    boot.params.map((param) => [
+      param.name,
+      param.star,
+      param.pinned,
+      param.variadic,
+      param.defaultValue,
+      param.canDelete,
+    ]),
+    [
+      ['self', '', true, false, '', false],
+      ['title', '', false, false, '', true],
+      ['count', '', false, false, '2', true],
+      ['args', '*', true, true, '', false],
+      ['kwargs', '**', true, true, '', false],
+    ],
+  );
+  assert.equal(boot.params[1].nameEditable, true);
+  assert.equal(boot.params[1].typeEditable, true);
+  assert.equal(boot.previews.length, 1);
+  assert.equal(boot.previews[0].status, 'unchanged');
+  assert.equal(boot.previews[0].line, 5);
+  assert.equal(boot.previews[0].selectable, false);
+  assert.ok(boot.subtitle.includes('render(self, title: str, count: int = 2, *args, **kwargs) -> str'));
+});
+
+test('Python apply sends one WorkspaceEdit for rename, parameter rename, reorder and keyword labels', async () => {
+  const source = [
+    'def combine(a, b) -> int:',
+    '    total = a + b',
+    '    return total',
+    '',
+    'first = combine(1, 2)',
+    'second = combine(a=3, b=4)',
+    '',
+  ].join('\n');
+  const { host: fake, document } = openOn(source, 'def combine', {
+    languageId: 'python',
+    fileName: '/ws/main.py',
+  });
+  await runCommand();
+  const editedPayload = {
+    name: 'merge',
+    returnType: 'int',
+    params: [
+      { id: 1, name: 'right', type: '' },
+      { id: 0, name: 'left', type: '' },
+    ],
+  };
+  await fake.messageHandler({ type: 'preview', edited: editedPayload });
+  const validation = lastValidation();
+  assert.equal(validation.payload.errors.length, 0, JSON.stringify(validation.payload.errors));
+  assert.deepEqual(
+    validation.payload.previews.map((row) => [row.status, row.after]),
+    [
+      ['reordered', 'merge(2, 1)'],
+      ['renamed', 'merge(left=3, right=4)'],
+    ],
+  );
+
+  await fake.messageHandler({ type: 'apply', edited: editedPayload });
+  assert.equal(fake.applyEditCalls, 1, 'one atomic WorkspaceEdit');
+  assert.equal(
+    document.text,
+    [
+      'def merge(right, left) -> int:',
+      '    total = left + right',
+      '    return total',
+      '',
+      'first = merge(2, 1)',
+      'second = merge(left=3, right=4)',
+      '',
+    ].join('\n'),
+  );
+  const paths = new Set((fake.lastWorkspaceEdit.entries || []).map((entry) => entry.uri.fsPath));
+  assert.deepEqual([...paths], ['/ws/main.py']);
+});
+
+test('Python cross-file call sites update other .py files and honor remote exclusions', async () => {
+  const activeText = 'def combine(a, b):\n    return a + b\n\ncombine(1, 2)\n';
+  const remoteText = [
+    'x = combine(3, 4)',
+    'y = combine(a=5, b=6)',
+    'z = combine(7, *xs)',
+    '',
+  ].join('\n');
+  const { document, remotes, host: fake } = openWorkspace(
+    activeText,
+    [{ text: remoteText, fileName: '/ws/calls.py', languageId: 'python' }],
+    {
+      languageId: 'python',
+      fileName: '/ws/main.py',
+      needle: 'def combine',
+    },
+  );
+  await runCommand();
+  const ready = await waitForPosted(
+    fake,
+    'remote',
+    (message) => message.payload && message.payload.status === 'ready',
+  );
+  assert.equal(ready.payload.files.length, 1);
+  assert.equal(ready.payload.files[0].file, '/ws/calls.py');
+  assert.equal(ready.payload.stats.sites, 3);
+
+  const editedPayload = {
+    name: 'merge',
+    returnType: '',
+    params: [
+      { id: 1, name: 'right', type: '' },
+      { id: 0, name: 'left', type: '' },
+    ],
+  };
+  await fake.messageHandler({ type: 'preview', edited: editedPayload });
+  const validation = lastValidation();
+  assert.equal(validation.payload.errors.length, 0, JSON.stringify(validation.payload.errors));
+  assert.deepEqual(
+    validation.payload.remoteFiles[0].rows.map((row) => [row.status, row.after]),
+    [
+      ['reordered', 'merge(4, 3)'],
+      ['renamed', 'merge(left=5, right=6)'],
+      ['renamed', 'merge(7, *xs)'],
+    ],
+  );
+
+  const excludedKey = remotes[0].uri.toString();
+  await fake.messageHandler({
+    type: 'preview',
+    edited: editedPayload,
+    excludedRemote: [{ file: excludedKey, id: 0 }],
+  });
+  const excludedView = lastValidation();
+  assert.equal(excludedView.payload.remoteFiles[0].rows[0].status, 'excluded');
+
+  await fake.messageHandler({
+    type: 'apply',
+    edited: editedPayload,
+    excludedRemote: [{ file: excludedKey, id: 0 }],
+  });
+  assert.equal(fake.applyEditCalls, 1, 'one WorkspaceEdit covers both Python files');
+  assert.ok(document.text.includes('merge(2, 1)'));
+  assert.equal(
+    remotes[0].text,
+    ['x = combine(3, 4)', 'y = merge(left=5, right=6)', 'z = merge(7, *xs)', ''].join('\n'),
+  );
+  const paths = new Set(fake.lastWorkspaceEdit.entries.map((entry) => entry.uri.fsPath));
+  assert.deepEqual([...paths].sort(), ['/ws/calls.py', '/ws/main.py']);
+});
+
+test('Python filter mode forces mismatched call sites out of the applied edit', async () => {
+  const source = [
+    'def combine(a, b):',
+    '    return a + b',
+    '',
+    'first = combine(1, 2)',
+    'second = combine(3, 4)',
+    '',
+  ].join('\n');
+  const { document, host: fake } = openWorkspace(source, [], {
+    languageId: 'python',
+    fileName: '/ws/main.py',
+    needle: 'def combine',
+    config: { semanticCheck: 'filter' },
+  });
+  const declarationName = document.text.indexOf('combine');
+  const secondCall = document.text.indexOf('combine(3, 4)');
+  fake.definitionHandler = (uri, position) => {
+    const offset = document.offsetAt(position);
+    if (offset === secondCall) {
+      return [
+        { uri: document.uri, range: new Range(document.positionAt(0), document.positionAt(0)) },
+      ];
+    }
+    return [
+      {
+        uri: document.uri,
+        range: new Range(
+          document.positionAt(declarationName),
+          document.positionAt(declarationName + 'combine'.length),
+        ),
+      },
+    ];
+  };
+  await runCommand();
+  const confidence = await waitForPosted(
+    fake,
+    'confidence',
+    (message) => message.payload && message.payload.stats && message.payload.stats.total === 2,
+  );
+  assert.equal(confidence.payload.stats.mismatch, 1);
+
+  const editedPayload = {
+    name: 'combine',
+    returnType: '',
+    params: [
+      { id: 1, name: 'b', type: '' },
+      { id: 0, name: 'a', type: '' },
+    ],
+  };
+  await fake.messageHandler({ type: 'apply', edited: editedPayload, excluded: [] });
+  assert.equal(fake.applyEditCalls, 1);
+  assert.ok(document.text.includes('first = combine(2, 1)'));
+  assert.ok(document.text.includes('second = combine(3, 4)'), 'mismatch call is excluded');
+});
+
+test('Python QuickPick, call-site Code Action and relocate work', async () => {
+  const source = [
+    'def first(a: int) -> int:',
+    '    return a',
+    '',
+    'def second(x: str, y: int = 2) -> str:',
+    '    return x',
+    '',
+    'value = 1',
+    '',
+  ].join('\n');
+  resetHost();
+  const document = new FakeDocument({ text: source, languageId: 'python', fileName: '/ws/pick.py' });
+  host.documents = [document];
+  host.activeTextEditor = {
+    document,
+    selection: { active: document.positionAt(source.indexOf('value')) },
+  };
+  host.quickPickHandler = (items) => items.find((item) => item.label.startsWith('second('));
+  extension.activate(context);
+  await host.commands.get('signatureRefactor.open')();
+  assert.ok(host.lastQuickPick, 'QuickPick opened for Python');
+  assert.deepEqual(
+    host.lastQuickPick.items.map((item) => item.label),
+    ['first(a: int) -> int', 'second(x: str, y: int = 2) -> str'],
+  );
+  let boot = bootState(host);
+  assert.equal(boot.name, 'second');
+  assert.equal(boot.style, 'py');
+  assert.deepEqual(boot.params.map((param) => [param.name, param.defaultValue]), [
+    ['x', ''],
+    ['y', '2'],
+  ]);
+  host.panel.dispose();
+
+  // Code Action at a Python call site targets the declaration name offset.
+  const callSource = [
+    'def combine(a, b):',
+    '    return a + b',
+    '',
+    'result = combine(1, 2)',
+    '',
+  ].join('\n');
+  resetHost();
+  const callDoc = new FakeDocument({ text: callSource, languageId: 'python', fileName: '/ws/call.py' });
+  host.documents = [callDoc];
+  const callOffset = callSource.indexOf('combine(1');
+  host.activeTextEditor = {
+    document: callDoc,
+    selection: { active: callDoc.positionAt(callOffset) },
+  };
+  extension.activate(context);
+  const registration = host.codeActionProviders[0];
+  const actions = registration.provider.provideCodeActions(
+    callDoc,
+    new Range(callDoc.positionAt(callOffset), callDoc.positionAt(callOffset)),
+    {},
+    { isCancellationRequested: false },
+  );
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].command.command, 'signatureRefactor.open');
+  assert.equal(actions[0].command.arguments[0].offset, callSource.indexOf('def combine') + 4);
+  assert.equal(actions[0].command.arguments[0].uri, callDoc.uri.toString());
+  await host.commands.get('signatureRefactor.open')(...actions[0].command.arguments);
+  boot = bootState(host);
+  assert.equal(boot.name, 'combine');
+
+  // Simulate an edit above the declaration while the panel is open: relocate
+  // finds the declaration again and the preview/apply use shifted offsets.
+  const shifted = `# shifted\n${callSource}`;
+  callDoc.text = shifted;
+  callDoc.version += 1;
+  await host.messageHandler({
+    type: 'preview',
+    edited: {
+      name: 'merge',
+      returnType: '',
+      params: [
+        { id: 1, name: 'b', type: '' },
+        { id: 0, name: 'a', type: '' },
+      ],
+    },
+  });
+  const validation = lastValidation();
+  assert.equal(validation.payload.errors.length, 0, JSON.stringify(validation.payload.errors));
+  assert.deepEqual(
+    validation.payload.previews.map((row) => [row.line, row.status, row.after]),
+    [[5, 'reordered', 'merge(2, 1)']],
+  );
+  await host.messageHandler({
+    type: 'apply',
+    edited: {
+      name: 'merge',
+      returnType: '',
+      params: [
+        { id: 1, name: 'b', type: '' },
+        { id: 0, name: 'a', type: '' },
+      ],
+    },
+  });
+  assert.equal(host.applyEditCalls, 1);
+  assert.equal(
+    callDoc.text,
+    ['# shifted', 'def merge(b, a):', '    return a + b', '', 'result = merge(2, 1)', ''].join('\n'),
+  );
+});
+
+test('Python linked declaration body usage requires deletion confirmation', async () => {
+  const source = [
+    'import sys',
+    'if sys.version_info >= (3, 10):',
+    '    def f(a):',
+    '        return 1',
+    'else:',
+    '    def f(a):',
+    '        return f"{a}"',
+    '',
+  ].join('\n');
+  const { host: fake } = openOn(source, 'def f', {
+    languageId: 'python',
+    fileName: '/ws/dup.py',
+  });
+  await runCommand();
+  fake.warningHandler = () => undefined;
+  await fake.messageHandler({ type: 'deleteParam', paramId: 0 });
+  assert.equal(fake.warningCalls.length, 1, 'deleting a linked-body-used parameter asks first');
+  const warning = fake.warningCalls[0];
+  assert.match(warning.message, /“a”/);
+  assert.match(warning.message, /1 次/);
+  assert.match(warning.message, /L7/);
+  assert.equal(
+    (fake.posted || []).some((message) => message.type === 'removeParam'),
+    false,
+    'cancel leaves the panel untouched',
+  );
+  host.panel.dispose();
+});

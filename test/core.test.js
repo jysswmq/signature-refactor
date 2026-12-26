@@ -24,7 +24,13 @@ import {
 import { buildHierarchy } from '../src/core/hierarchy.js';
 import { findParameterUsages } from '../src/core/usage.js';
 import { langInfo, supportsParameterDefaults } from '../src/core/lang.js';
-import { analyzeText } from '../src/host/session.js';
+import { analyzeText, initialPreviews } from '../src/host/session.js';
+import {
+  classifyPyChunks,
+  collectFStringSpans,
+  fstringInterpolationHasIdentifier,
+  keywordLabelAt,
+} from '../src/core/pyargs.js';
 
 /* ------------------------------------------------------------------ */
 /* helpers                                                             */
@@ -2336,7 +2342,6 @@ test('adding a parameter is offered when the list maps back to source', () => {
     ['kotlin', 'fun f(a: Int) {}\n'],
     ['swift', 'func f(a: Int) -> Int { a }\n'],
     ['php', 'function f($a) {}\n'],
-    ['python', 'def f(a):\n    return a\n'],
   ]) {
     const analysis = analyze(source, 'f(', langId);
     assert.equal(analysis.ok, false, langId);
@@ -3473,5 +3478,1880 @@ test('listDeclarations enumerates parseable declarations in source order', () =>
     listDeclarations(foreign, classifyCode(foreign, 'generic'), langInfo('rust')),
     [],
   );
+});
+
+/* ------------------------------------------------------------------ */
+/* Python support (v0.8.0)                                             */
+/* ------------------------------------------------------------------ */
+
+test('Python lexer: # comments, disabled C-style comments and prefixed/triple strings', () => {
+  const text = [
+    'f = 0',
+    '# top comment',
+    'x = 1 // 2',
+    'y = 3 /* 4 */',
+    's = r"a\\"b" + c',
+    't = f"{x}"',
+    "u = RB'raw'",
+    'v = F\'\'\'line1',
+    'line2\'\'\'',
+    "w = 'escaped \\' # not comment' # tail",
+    'unclosed = "to eof',
+    'never = code',
+  ].join('\n');
+  const mask = classifyCode(text, 'py');
+
+  assert.equal(mask[text.indexOf('f = 0')], KIND.CODE, 'plain f variable stays code');
+  const topComment = text.indexOf('# top comment');
+  assert.equal(mask[topComment], KIND.COMMENT);
+  assert.notEqual(mask[text.indexOf('top comment', topComment + 1)], KIND.CODE);
+  assert.equal(mask[text.indexOf('x = 1')], KIND.CODE);
+
+  const slash = text.indexOf('// 2');
+  assert.equal(mask[slash], KIND.CODE, '// is not a Python comment');
+  assert.equal(mask[slash + 1], KIND.CODE);
+  const block = text.indexOf('/* 4 */');
+  assert.equal(mask[block], KIND.CODE, '/* is not a Python comment');
+  assert.equal(mask[block + 1], KIND.CODE);
+
+  const rawPrefix = text.indexOf('r"a');
+  const rawQuote = rawPrefix + 1;
+  assert.equal(mask[rawPrefix], KIND.STRING, 'r prefix belongs to the string');
+  assert.equal(mask[rawQuote], KIND.STRING);
+  assert.equal(mask[text.indexOf('+ c', rawQuote)], KIND.CODE, 'raw string ends after escaped quote');
+
+  const fString = text.indexOf('f"{x}"');
+  assert.equal(mask[fString], KIND.STRING, 'f prefix is part of the string');
+  assert.equal(mask[text.indexOf('{x}', fString)], KIND.STRING, 'f-string stays a whole STRING');
+
+  const rbPrefix = text.indexOf("RB'raw'");
+  assert.equal(mask[rbPrefix], KIND.STRING);
+  assert.equal(mask[rbPrefix + 1], KIND.STRING);
+  assert.equal(mask[rbPrefix + 2], KIND.STRING);
+
+  const tripleStart = text.indexOf("F'''");
+  const tripleEnd = text.indexOf("line2'''") + "line2'''".length;
+  assert.equal(mask[tripleStart], KIND.STRING);
+  for (let i = tripleStart; i < tripleEnd; i++) {
+    assert.notEqual(mask[i], KIND.CODE, `triple string char ${i} is not code`);
+  }
+
+  const escaped = text.indexOf("'escaped");
+  const tailComment = text.indexOf('# tail');
+  assert.equal(mask[escaped], KIND.STRING);
+  assert.equal(mask[text.indexOf('# not comment')], KIND.STRING, '# inside a string is not a comment');
+  assert.equal(mask[tailComment], KIND.COMMENT, '# after a string starts a comment');
+
+  const unclosed = text.indexOf('unclosed = "to eof');
+  const eofString = text.indexOf('"to eof');
+  const unclosedLineEnd = text.indexOf('\n', eofString);
+  for (let i = eofString; i < unclosedLineEnd; i++) {
+    assert.equal(mask[i], KIND.STRING, 'unclosed single-line string runs to the line end');
+  }
+  assert.equal(mask[unclosedLineEnd], KIND.CODE, 'newline after an unclosed string is code');
+  assert.equal(mask[unclosed], KIND.CODE);
+  assert.equal(mask[text.indexOf('never = code')], KIND.CODE, 'next line is not swallowed');
+});
+
+test('Python lexer: unclosed single/double/prefixed strings stop at line end and next def parses', () => {
+  const text = [
+    'def helper(a):',
+    '    return a',
+    '',
+    'msg = "oops',
+    "tag = 'also oops",
+    'raw = r"raw oops',
+    'bytes = b\'bytes oops',
+    'fstr = f"f oops',
+    'def target(x: int) -> str:',
+    '    return str(x)',
+    '',
+  ].join('\n');
+  const mask = classifyCode(text, 'py');
+  for (const opener of ['"oops', "'also oops", 'r"raw oops', "b'bytes oops", 'f"f oops']) {
+    const start = text.indexOf(opener);
+    assert.ok(start >= 0, opener);
+    const prefixStart = opener[0] === '"' || opener[0] === "'" ? start : start;
+    const lineEnd = text.indexOf('\n', start);
+    for (let i = prefixStart; i < lineEnd; i++) {
+      assert.equal(mask[i], KIND.STRING, `${opener} stops at line end`);
+    }
+    assert.equal(mask[lineEnd], KIND.CODE, `${opener} newline is code`);
+  }
+  assert.equal(mask[text.indexOf('def target')], KIND.CODE);
+  assert.equal(mask[text.indexOf('    return str(x)')], KIND.CODE);
+
+  const info = langInfo('python');
+  const names = listDeclarations(text, mask, info).map((decl) => decl.name);
+  assert.deepEqual(names, ['helper', 'target']);
+  const target = analyze(text, 'def target', 'python');
+  assert.equal(target.ok, true, target.message);
+  assert.equal(target.model.name, 'target');
+  assert.equal(target.model.returnType.text, 'str');
+
+  // Triple-quoted strings still run to EOF when unclosed.
+  const triple = 'def visible():\n    return 1\n\ns = """unclosed\ndef hidden():\n    pass\n';
+  const tripleMask = classifyCode(triple, 'py');
+  const tripleQuote = triple.indexOf('"""');
+  for (let i = tripleQuote; i < triple.length; i++) {
+    assert.equal(tripleMask[i], KIND.STRING, 'unclosed triple string runs to EOF');
+  }
+  assert.deepEqual(
+    listDeclarations(triple, tripleMask, info).map((decl) => decl.name),
+    ['visible'],
+  );
+});
+
+test('Python lexer: backslash-continued single-line strings (plain and prefixed) span lines', () => {
+  const text = [
+    'a = "line one \\',
+    'line two" + after',
+    "b = r'raw one \\",
+    "raw two' + tail",
+    'c = 1',
+    '',
+  ].join('\n');
+  const mask = classifyCode(text, 'py');
+  const firstQuote = text.indexOf('"line one');
+  const firstClose = text.indexOf('line two"') + 'line two"'.length;
+  for (let i = firstQuote; i < firstClose; i++) {
+    assert.equal(mask[i], KIND.STRING, 'escaped newline stays inside the string');
+  }
+  assert.equal(mask[text.indexOf('+ after')], KIND.CODE);
+  assert.equal(mask[text.indexOf("r'raw one")], KIND.STRING);
+  const rawClose = text.indexOf("raw two'") + "raw two'".length;
+  for (let i = text.indexOf("r'raw one"); i < rawClose; i++) {
+    assert.equal(mask[i], KIND.STRING, 'prefixed raw string follows the same continuation rule');
+  }
+  assert.equal(mask[text.indexOf('+ tail')], KIND.CODE);
+  assert.equal(mask[text.indexOf('c = 1')], KIND.CODE);
+});
+
+test('Python lexer: single-line strings skip escaped quotes and prefixes are case-insensitive', () => {
+  const text = 'a = b"x" + B"y" + u"z" + U"q" + br"r" + BR"r" + fr"f" + FR"f" + rf"g" + RF"g"\n';
+  const mask = classifyCode(text, 'py');
+  for (const prefix of ['b"x"', 'B"y"', 'u"z"', 'U"q"', 'br"r"', 'BR"r"', 'fr"f"', 'FR"f"', 'rf"g"', 'RF"g"']) {
+    const index = text.indexOf(prefix);
+    assert.equal(mask[index], KIND.STRING, `${prefix} prefix`);
+    assert.equal(mask[index + prefix.indexOf('"')], KIND.STRING, `${prefix} quote`);
+  }
+  const raw = classifyCode('p = r"end\\\\" + q\n', 'py');
+  const rawText = 'p = r"end\\\\" + q\n';
+  const plus = rawText.indexOf('+ q');
+  assert.equal(raw[plus], KIND.CODE, 'raw string closes at the unescaped quote');
+});
+
+test('Python parser: annotations, defaults, star parameters, return annotation and async head', () => {
+  const text = [
+    '@staticmethod',
+    'async def fetch(a: int, plain, b: str = "x", *args: str, **kwargs) -> list[str]:',
+    '    return [a]',
+    '',
+  ].join('\n');
+  const model = mustAnalyze(text, 'def fetch', 'python').model;
+  assert.equal(model.style, 'py');
+  assert.equal(model.kind, 'definition');
+  assert.equal(model.syntax, 'function');
+  assert.equal(model.qualifier, '');
+  assert.equal(model.headStart, text.indexOf('async'), 'head starts at async, not the decorator');
+  assert.equal(model.headEnd, text.indexOf('-> list[str]:') + '-> list[str]:'.length);
+  assert.equal(model.returnType.text, 'list[str]');
+  assert.equal(model.returnTypePosition, 'after');
+  assert.equal(
+    text.slice(model.returnType.start, model.returnType.end),
+    'list[str]',
+    'return annotation excludes ->',
+  );
+  assert.equal(model.params.length, 5);
+  assert.deepEqual(
+    model.params.map((param) => [param.name, param.type, param.star, param.variadic, param.defaultValue]),
+    [
+      ['a', 'int', '', false, ''],
+      ['plain', '', '', false, ''],
+      ['b', 'str', '', false, '"x"'],
+      ['args', 'str', '*', true, ''],
+      ['kwargs', '', '**', true, ''],
+    ],
+  );
+  for (const param of model.params) {
+    assert.equal(param.mode, 'named');
+    assert.equal(param.optional, false);
+    assert.equal(param.nameInsertPos, param.nameStart);
+    assert.equal(text.slice(param.declaratorStart, param.declaratorEnd), param.text.trim());
+  }
+  const plain = model.params[1];
+  assert.equal(plain.typeStart, plain.nameEnd);
+  assert.equal(plain.typeEnd, plain.nameEnd);
+  const kwargs = model.params[4];
+  assert.equal(kwargs.typeStart, kwargs.nameEnd);
+  assert.equal(kwargs.typeEnd, kwargs.nameEnd);
+  const args = model.params[3];
+  assert.equal(text.slice(args.typeStart, args.typeEnd), 'str');
+  assert.equal(model.bodyStart, text.indexOf('    return [a]'));
+  assert.equal(model.bodyEnd, text.length);
+});
+
+test('Python parser: allowed decorators do not enter headStart; property accessors fail closed', () => {
+  const allowed = '@classmethod\n@overload\ndef make(x: int) -> int:\n    return x\n';
+  const okModel = mustAnalyze(allowed, 'def make', 'python').model;
+  assert.equal(okModel.headStart, allowed.indexOf('def make'));
+  assert.equal(okModel.qualifier, '');
+  assert.equal(okModel.syntax, 'function');
+
+  for (const decorator of [
+    '@property',
+    '@cached_property',
+    '@functools.cached_property',
+    '@value.setter',
+    '@value.getter',
+    '@value.deleter',
+    '@property()',
+  ]) {
+    const source = `${decorator}\ndef value(self):\n    return 1\n`;
+    const analysis = analyze(source, 'def value', 'python');
+    assert.equal(analysis.ok, false, decorator);
+    assert.equal(analysis.code, 'not-a-function', decorator);
+    assert.match(analysis.message, /property/, decorator);
+  }
+});
+
+test('Python parser: single-line, block, multiline-string and nested-bracket bodies', () => {
+  const single = 'def f(a): return a  # comment\nnext = 1\n';
+  const singleModel = mustAnalyze(single, 'def f', 'python').model;
+  assert.equal(singleModel.bodyStart, single.indexOf('return a'));
+  assert.equal(singleModel.bodyEnd, single.indexOf('\n'));
+
+  const block = [
+    'def outer(a):',
+    '    """doc',
+    '    (open',
+    '    """',
+    '',
+    '    # comment',
+    '    value = (',
+    '        1 +',
+    '        2',
+    '    )',
+    '    return value',
+    'after = 1',
+    '',
+  ].join('\n');
+  const blockModel = mustAnalyze(block, 'def outer', 'python').model;
+  assert.equal(blockModel.bodyStart, block.indexOf('    """doc'));
+  assert.equal(blockModel.bodyEnd, block.indexOf('after = 1'));
+  assert.ok(block.slice(blockModel.bodyStart, blockModel.bodyEnd).includes('return value'));
+
+  const commentOnly = 'def f():\n    # only comment\n\n    pass\n';
+  const commentModel = mustAnalyze(commentOnly, 'def f', 'python').model;
+  assert.equal(commentModel.bodyStart, commentOnly.indexOf('    pass'));
+  assert.equal(commentModel.bodyEnd, commentOnly.length);
+});
+
+test('Python parser: malformed body indentation fails closed (tab/space mix and misaligned blocks)', () => {
+  const info = langInfo('python');
+  const cases = [
+    ['tab/space mix', 'def f(a):\n\tx = a\n        y = a\n\treturn x\n'],
+    ['unexpected indent in block', 'def f(a):\n  x = a\n   y = a\n  return x\n'],
+    ['dedent to unknown nested level', 'def f(a):\n    if a:\n        x = a\n      y = a\n    return x\n'],
+    ['tab/space alternate block lines', 'def f(a):\n    x = a\n\ty = a\n    return x\n'],
+    ['missing indented suite', 'def f(a):\n    if a:\n    return 1\n'],
+  ];
+  for (const [label, text] of cases) {
+    const mask = classifyCode(text, 'py');
+    const offset = text.indexOf('def f') + 4;
+    const analysis = analyzeText(text, offset, 'python');
+    assert.equal(analysis.ok, false, label);
+    assert.equal(analysis.code, 'not-a-function', label);
+    assert.match(analysis.message, /缩进|函数体/, label);
+    assert.equal(analysis.model, undefined, label);
+    const direct = analyzeAt(text, offset, 'python');
+    assert.equal(direct.ok, false, label);
+    assert.equal(direct.code, 'not-a-function', label);
+    assert.deepEqual(listDeclarations(text, mask, info), [], label);
+    assert.deepEqual(findDeclarations(text, mask, info, 'f'), [], label);
+  }
+
+  // No model is produced, so the planner has nothing it could build a rename
+  // plan from (the panel rejects the declaration before opening).
+  const bad = cases[0][1];
+  const analysis = analyzeText(bad, bad.indexOf('def f') + 4, 'python');
+  const plan = analysis.ok
+    ? buildPlan({
+        text: bad,
+        mask: analysis.mask,
+        info: analysis.info,
+        model: analysis.model,
+        edited: { name: 'renamed', returnType: '', params: [{ id: 0, name: 'b', type: '' }] },
+        sites: analysis.sites,
+        declarations: analysis.declarations,
+        langId: 'python',
+      })
+    : null;
+  assert.equal(plan, null, 'illegal indentation cannot produce a rename plan');
+});
+
+test('Python parser: valid dedents and nested indentation structures keep parsing', () => {
+  const info = langInfo('python');
+  const tabs = [
+    'def f(a):',
+    '\tif a:',
+    '\t\tx = a',
+    '\treturn x',
+    '',
+    '# comment at column 0',
+    'def g(b):',
+    '    return b',
+    '',
+  ].join('\n');
+  const tabsModel = mustAnalyze(tabs, 'def f', 'python').model;
+  assert.equal(tabsModel.bodyEnd, tabs.indexOf('def g'));
+  assert.ok(tabs.slice(tabsModel.bodyStart, tabsModel.bodyEnd).includes('\treturn x'));
+  assert.deepEqual(
+    listDeclarations(tabs, classifyCode(tabs, 'py'), info).map((decl) => [decl.name, decl.qualifier]),
+    [
+      ['f', ''],
+      ['g', ''],
+    ],
+  );
+  assert.equal(mustAnalyze(tabs, 'def g', 'python').model.name, 'g');
+
+  const classSource = [
+    'class A:',
+    '    def first(self, a):',
+    '        if a:',
+    '            return a',
+    '    def second(self, b):',
+    '        return b',
+    '',
+  ].join('\n');
+  const first = mustAnalyze(classSource, 'def first', 'python').model;
+  assert.equal(first.bodyEnd, classSource.indexOf('    def second'));
+  assert.deepEqual(
+    listDeclarations(classSource, classifyCode(classSource, 'py'), info).map((decl) => [decl.name, decl.qualifier]),
+    [
+      ['first', 'A.'],
+      ['second', 'A.'],
+    ],
+  );
+  assert.equal(mustAnalyze(classSource, 'def second', 'python').model.name, 'second');
+
+  const validCases = [
+    [
+      'nested control flow',
+      [
+        'def outer(a):',
+        '    if a:',
+        '        for i in range(a):',
+        '            try:',
+        '                with open(i) as h:',
+        '                    x = h.read()',
+        '            except Exception as e:',
+        '                x = str(e)',
+        '            else:',
+        '                x = x or ""',
+        '            finally:',
+        '                pass',
+        '        else:',
+        '            x = None',
+        '    elif a == 0:',
+        '        x = 1',
+        '    else:',
+        '        x = 2',
+        '    return x',
+        '',
+      ].join('\n'),
+      'def outer',
+    ],
+    [
+      'single-line suites and elif chains',
+      [
+        'def f(a):',
+        '    if a: x = 1',
+        '    elif a == 0: x = 2',
+        '    else: x = 3',
+        '    return x',
+        '',
+      ].join('\n'),
+      'def f',
+    ],
+    [
+      'column-0 continuations and docstrings',
+      [
+        'def f(a):',
+        '    x = (',
+        '1 +',
+        '        2',
+        '    )',
+        '    s = """line1',
+        'col0',
+        '"""',
+        '    y = 1 + \\',
+        '2',
+        '    return x',
+        '',
+      ].join('\n'),
+      'def f',
+    ],
+    [
+      'docstring closing at column 0',
+      'def f():\n    """doc\ntext\n"""\n    return 1\n',
+      'def f',
+    ],
+    [
+      'decorated nested functions and classes',
+      [
+        'def outer():',
+        '    @staticmethod',
+        '    def inner(a):',
+        '        return a',
+        '    class Local:',
+        '        @classmethod',
+        '        def make(cls, x):',
+        '            if x:',
+        '                return cls()',
+        '            return None',
+        '    return inner, Local',
+        '',
+      ].join('\n'),
+      'def outer',
+    ],
+    [
+      'match/case blocks',
+      [
+        'def f(x):',
+        '    match x:',
+        '        case 1:',
+        '            y = 1',
+        '        case _:',
+        '            y = 2',
+        '    return y',
+        '',
+      ].join('\n'),
+      'def f',
+    ],
+    [
+      'string variable annotation is not a block opener',
+      'def f() -> None:\n    x: "int"\n    y: int = 1\n    return None\n',
+      'def f',
+    ],
+    [
+      'while and for else blocks',
+      [
+        'def f(items):',
+        '    for item in items:',
+        '        if item:',
+        '            continue',
+        '    else:',
+        '        item = None',
+        '    while items:',
+        '        items.pop()',
+        '    else:',
+        '        items = []',
+        '    return item, items',
+        '',
+      ].join('\n'),
+      'def f',
+    ],
+  ];
+  for (const [label, source, needle] of validCases) {
+    const analysis = analyze(source, needle, 'python');
+    assert.equal(analysis.ok, true, `${label}: ${analysis.message}`);
+    assert.ok(analysis.model.bodyEnd > analysis.model.bodyStart, label);
+  }
+});
+
+test('Python parser: enclosing class qualifier, nested functions and control-flow headers', () => {
+  const source = [
+    'class A:',
+    '    def m(self):',
+    '        def inner():',
+    '            return 1',
+    '        return inner()',
+    '    async def n(self):',
+    '        return self',
+    '',
+    'class B:',
+    '    if flag:',
+    '        def conditional(self):',
+    '            return 2',
+    '',
+  ].join('\n');
+  const info = langInfo('python');
+  const declarations = listDeclarations(source, classifyCode(source, 'py'), info);
+  assert.deepEqual(
+    declarations.map((decl) => [decl.name, decl.qualifier, decl.syntax]),
+    [
+      ['m', 'A.', 'method'],
+      ['inner', '', 'function'],
+      ['n', 'A.', 'method'],
+      ['conditional', 'B.', 'method'],
+    ],
+  );
+  for (const decl of declarations) assert.equal(decl.kind, 'definition');
+});
+
+test('Python parser: multiline annotations, string annotations and trailing commas', () => {
+  const text = [
+    'def f(',
+    '    a: "Foo",',
+    '    b: dict[str, int] = {},',
+    '    c: Callable[[int], str] = None,',
+    ') -> "Bar":',
+    '    return a',
+    '',
+  ].join('\n');
+  const model = mustAnalyze(text, 'def f', 'python').model;
+  assert.deepEqual(
+    model.params.map((param) => [param.name, param.type, param.defaultValue]),
+    [
+      ['a', '"Foo"', ''],
+      ['b', 'dict[str, int]', '{}'],
+      ['c', 'Callable[[int], str]', 'None'],
+    ],
+  );
+  assert.equal(model.returnType.text, '"Bar"');
+  assert.equal(text.slice(model.returnType.start, model.returnType.end), '"Bar"');
+});
+
+test('Python parser: unsupported parameter shapes fail closed with explainFailure reasons', () => {
+  const cases = [
+    ['def bad(*):\n    pass\n', /裸 `\*`/],
+    ['def bad(a, *):\n    pass\n', /裸 `\*`/],
+    ['def bad(a, /):\n    pass\n', /`\/` 分隔符/],
+    ['def bad((a, b)):\n    pass\n', /复杂|参数/],
+    ['def bad([a, b]):\n    pass\n', /复杂|参数/],
+    ['def bad(café):\n    pass\n', /复杂|参数/],
+    ['def bad(a, *args = 1):\n    pass\n', /不能带默认值/],
+    ['def bad(a = 1, b):\n    pass\n', /参数顺序/],
+    ['def bad(*args, b):\n    pass\n', /参数顺序/],
+    ['def bad(**kw, b):\n    pass\n', /参数顺序/],
+    ['def bad(**a, **b):\n    pass\n', /参数顺序/],
+    ['def bad(a = ):\n    pass\n', /不能带默认值/],
+  ];
+  for (const [source, expected] of cases) {
+    const analysis = analyze(source, 'def bad', 'python');
+    assert.equal(analysis.ok, false, source);
+    assert.equal(analysis.code, 'not-a-function', source);
+    assert.match(analysis.message, expected, source);
+  }
+});
+
+test('Python parser: head, continuation, return annotation and body guards', () => {
+  const generic = analyze('def f[T](a): pass\n', 'def f', 'python');
+  assert.equal(generic.ok, false);
+  assert.match(generic.message, /PEP 695/);
+
+  const spaced = analyze('def f (a): pass\n', 'def f', 'python');
+  assert.equal(spaced.ok, false, '`(` must immediately follow the name');
+  assert.equal(spaced.code, 'not-a-function');
+
+  const lineBreakHead = analyze('lambda x: x\nfoo(1)\n', 'foo', 'python');
+  assert.equal(lineBreakHead.ok, false);
+  const commentedHead = analyze('# def\nfoo(1)\n', 'foo', 'python');
+  assert.equal(commentedHead.ok, false);
+  const callHead = analyze('some.def\nfoo(1)\n', 'foo', 'python');
+  assert.equal(callHead.ok, false);
+
+  const paramContinuation = 'def bad(a,\\\n    b):\n    return a\n';
+  const contParams = analyze(paramContinuation, 'def bad', 'python');
+  assert.equal(contParams.ok, false);
+  assert.match(contParams.message, /续行/);
+
+  const returnContinuation = 'def bad(a) -> int \\\n    :\n    return a\n';
+  const contReturn = analyze(returnContinuation, 'def bad', 'python');
+  assert.equal(contReturn.ok, false);
+  assert.match(contReturn.message, /续行/);
+
+  const missingColon = analyze('def bad(a)\n    return a\n', 'def bad', 'python');
+  assert.equal(missingColon.ok, false);
+  const emptyReturn = analyze('def bad(a) -> :\n    return a\n', 'def bad', 'python');
+  assert.equal(emptyReturn.ok, false);
+
+  const noBody = analyze('def bad():\n', 'def bad', 'python');
+  assert.equal(noBody.ok, false);
+  assert.match(noBody.message, /缩进|函数体/);
+
+  const dedented = analyze('def bad():\npass\n', 'def bad', 'python');
+  assert.equal(dedented.ok, false);
+  assert.match(dedented.message, /缩进|函数体/);
+
+  const tabMismatch = analyze('class A:\n    def bad(self):\n\t\tpass\n', 'def bad', 'python');
+  assert.equal(tabMismatch.ok, false, 'tab/space indentation mismatch fails closed');
+});
+
+test('Python parser: async def separated by tabs/spaces is accepted', () => {
+  const tabbed = 'async\tdef later(a):\n    return a\n';
+  const model = mustAnalyze(tabbed, 'def later', 'python').model;
+  assert.equal(model.headStart, 0);
+  assert.equal(model.name, 'later');
+});
+
+test('Python editable: annotations, pinned receiver/variadic tail and signature preview', () => {
+  const method = 'class A:\n    def m(self, a, b: int, *args, **kwargs) -> str:\n        return b\n';
+  const analysis = mustAnalyze(method, 'def m', 'python');
+  const editable = describeEditable(analysis.model, method, analysis.mask);
+  assert.equal(editable.structureOnly, false);
+  assert.equal(editable.reorder, true);
+  assert.equal(editable.returnType, true);
+  assert.deepEqual(editable.paramNames, [true, true, true, true, true]);
+  assert.deepEqual(editable.paramTypes, [true, true, true, true, true]);
+  assert.deepEqual(editable.deletable, [false, true, true, false, false]);
+  assert.equal(canDeleteParameter(analysis.model, method, analysis.mask, editable, 0), false);
+  assert.equal(canDeleteParameter(analysis.model, method, analysis.mask, editable, 1), true);
+  assert.equal(canDeleteParameter(analysis.model, method, analysis.mask, editable, 3), false);
+  assert.equal(canDeleteParameter(analysis.model, method, analysis.mask, editable, 4), false);
+  assert.equal(canAddParameter(analysis.model, method, analysis.mask, editable, analysis.info), true);
+
+  const preview = previewSignature(analysis.model, {
+    name: 'm',
+    returnType: 'str',
+    params: analysis.model.params.map((param) => ({
+      id: param.index,
+      name: param.name,
+      type: param.type,
+    })),
+  });
+  assert.equal(preview, 'm(self, a, b: int, *args, **kwargs) -> str');
+
+  const withDefault = mustAnalyze('def f(a, b: int = 2):\n    return a\n', 'def f', 'python');
+  const defaultPreview = previewSignature(withDefault.model, {
+    name: 'f',
+    returnType: '',
+    params: withDefault.model.params.map((param) => ({
+      id: param.index,
+      name: param.name,
+      type: param.type,
+    })),
+  });
+  assert.equal(defaultPreview, 'f(a, b: int = 2)');
+});
+
+test('Python parser: listDeclarations finds defs only and skips lambdas/calls/strings', () => {
+  const source = [
+    '# def ignored(): pass',
+    'def first(x): return x',
+    'lambda y: y',
+    'result = f"def fake(): pass"',
+    'class K:',
+    '    async def second(self, y=1): return y',
+    'if True:',
+    '    def third():',
+    '        pass',
+    '',
+  ].join('\n');
+  const declarations = listDeclarations(source, classifyCode(source, 'py'), langInfo('python'));
+  assert.deepEqual(
+    declarations.map((decl) => decl.name),
+    ['first', 'second', 'third'],
+  );
+  assert.deepEqual(
+    findDeclarations(source, classifyCode(source, 'py'), langInfo('python'), 'first').map((d) => d.name),
+    ['first'],
+  );
+});
+
+test('Python edit: function rename, parameter rename, type annotation and return annotation together', () => {
+  const text = [
+    'def greet(name: str, times: int = 2):',
+    '    msg = f"hello there"',
+    '    return msg * times',
+    '',
+    'greet("a", 3)',
+    'greet(name="b", times=4)',
+    'other(name="z")',
+    'x = name',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'def greet', 'python', (model) =>
+    edited(model, {
+      name: 'welcome',
+      returnType: 'str',
+      names: { 0: 'who', 1: 'repeat' },
+      types: { 0: 'str | None' },
+    }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.equal(plan.stats.nameChanged, true);
+  assert.equal(plan.stats.renamedParams, 2);
+  assert.equal(plan.stats.retypedParams, 1);
+  assert.equal(plan.stats.returnTypeChanged, true);
+  assert.equal(plan.stats.renamedCalls, 2);
+  assert.equal(plan.stats.reorderedCalls, 0);
+  assert.deepEqual(
+    plan.previews.map((row) => [row.status, row.after]),
+    [
+      ['renamed', 'welcome("a", 3)'],
+      ['renamed', 'welcome(who="b", repeat=4)'],
+    ],
+  );
+  const rendered = applyEdits(text, plan.edits);
+  assert.equal(
+    rendered,
+    [
+      'def welcome(who: str | None, repeat: int = 2) -> str:',
+      '    msg = f"hello there"',
+      '    return msg * repeat',
+      '',
+      'welcome("a", 3)',
+      'welcome(who="b", repeat=4)',
+      'other(name="z")',
+      'x = name',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('Python edit: existing annotations can be edited and cannot be cleared', () => {
+  const text = 'def f(a: int) -> int:\n    return a\n\nf(1)\n';
+  const { plan } = planFor(text, 'def f', 'python', (model) =>
+    edited(model, { returnType: 'str', types: { 0: 'float' } }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.equal(
+    applyEdits(text, plan.edits),
+    'def f(a: float) -> str:\n    return a\n\nf(1)\n',
+  );
+
+  const clearedReturn = planFor(text, 'def f', 'python', (model) =>
+    edited(model, { returnType: '' }),
+  ).plan;
+  assert.equal(clearedReturn.ok, false);
+  assert.ok(clearedReturn.errors.length > 0);
+
+  const clearedType = planFor(text, 'def f', 'python', (model) =>
+    edited(model, { types: { 0: '' } }),
+  ).plan;
+  assert.equal(clearedType.ok, false);
+  assert.ok(clearedType.errors.length > 0);
+});
+
+test('Python edit: adds annotations to unannotated params, *args and return; rename + type at same boundary', () => {
+  const text = 'def f(a, *args):\n    return a\n\nf(1, 2)\n';
+  const { plan } = planFor(text, 'def f', 'python', (model) =>
+    edited(model, { returnType: 'int', types: { 0: 'int', 1: 'str' } }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.equal(applyEdits(text, plan.edits), 'def f(a: int, *args: str) -> int:\n    return a\n\nf(1, 2)\n');
+
+  const boundary = 'def f(a, b):\n    return a\n\nf(1, 2)\n';
+  const boundaryPlan = planFor(boundary, 'def f', 'python', (model) =>
+    edited(model, { names: { 0: 'x' }, types: { 0: 'int' } }),
+  ).plan;
+  assert.equal(boundaryPlan.ok, true, JSON.stringify(boundaryPlan.errors));
+  assert.equal(
+    applyEdits(boundary, boundaryPlan.edits),
+    'def f(x: int, b):\n    return x\n\nf(1, 2)\n',
+  );
+});
+
+test('Python edit: reorder maps positional and trailing-comma calls, skips keyword-dependent and starred calls', () => {
+  const text = [
+    'def f(a, b, c):',
+    '    return a, b, c',
+    '',
+    'f(1, 2, 3)',
+    'f(1, b=2, c=3)',
+    'f(a=1, b=2, c=3)',
+    'f(1, *xs)',
+    'f(1, 2, 3,)',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'def f', 'python', (model) =>
+    edited(model, { order: [2, 0, 1] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.deepEqual(
+    plan.previews.map((row) => [row.status, row.code, row.after]),
+    [
+      ['reordered', 'reorder', 'f(3, 1, 2)'],
+      ['skipped', 'partial-args', 'f(1, b=2, c=3)'],
+      ['unchanged', 'none', 'f(a=1, b=2, c=3)'],
+      ['skipped', 'starred-args', 'f(1, *xs)'],
+      ['reordered', 'reorder', 'f(3, 1, 2)'],
+    ],
+  );
+  const rendered = applyEdits(text, plan.edits);
+  assert.equal(
+    rendered,
+    [
+      'def f(c, a, b):',
+      '    return a, b, c',
+      '',
+      'f(3, 1, 2)',
+      'f(1, b=2, c=3)',
+      'f(a=1, b=2, c=3)',
+      'f(1, *xs)',
+      'f(3, 1, 2)',
+      '',
+    ].join('\n'),
+    'rebuilt calls drop the trailing comma',
+  );
+});
+
+test('Python edit: multiline call reorder drops the trailing comma and stays valid', () => {
+  const text = 'def f(a, b):\n    return a\n\nf(\n    1,\n    2,\n)\n';
+  const { plan } = planFor(text, 'def f', 'python', (model) =>
+    edited(model, { order: [1, 0] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const rendered = applyEdits(text, plan.edits);
+  assert.equal(rendered, 'def f(b, a):\n    return a\n\nf(\n    2,\n    1)\n');
+  assert.ok(!rendered.includes('2,\n)')); // trailing comma is gone; closing paren may stay tight
+});
+
+test('Python edit: moving a required parameter behind a defaulted one is rejected', () => {
+  const text = 'def f(a, b=1):\n    return a\n\nf(1, 2)\n';
+  const { plan } = planFor(text, 'def f', 'python', (model) =>
+    edited(model, { order: [1, 0] }),
+  );
+  assert.equal(plan.ok, false);
+  assert.ok(plan.errors.some((error) => /默认值|默认参数/.test(error.message)), JSON.stringify(plan.errors));
+
+  const bothDefault = 'def f(a=1, b=2):\n    return a\n\nf(1, 2)\n';
+  const okPlan = planFor(bothDefault, 'def f', 'python', (model) =>
+    edited(model, { order: [1, 0] }),
+  ).plan;
+  assert.equal(okPlan.ok, true, JSON.stringify(okPlan.errors));
+  assert.ok(applyEdits(bothDefault, okPlan.edits).startsWith('def f(b=2, a=1):'));
+});
+
+test('Python edit: deletes positional/keyword arguments and skips starred calls', () => {
+  const text = [
+    'def f(a, b, c):',
+    '    return a',
+    '',
+    'f(1, 2, 3)',
+    'f(1, b=2, c=3)',
+    'f(a=1, b=2, c=3)',
+    'f(1, *xs)',
+    'f(1, 2, 3,)',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'def f', 'python', (model) =>
+    edited(model, { removed: [1] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.equal(plan.stats.paramsRemoved, 1);
+  assert.deepEqual(
+    plan.previews.map((row) => [row.status, row.code, row.after]),
+    [
+      ['reordered', 'reorder', 'f(1, 3)'],
+      ['reordered', 'reorder', 'f(1, c=3)'],
+      ['reordered', 'reorder', 'f(a=1, c=3)'],
+      ['skipped', 'starred-args', 'f(1, *xs)'],
+      ['reordered', 'reorder', 'f(1, 3)'],
+    ],
+  );
+  const rendered = applyEdits(text, plan.edits);
+  assert.ok(rendered.includes('def f(a, c):'));
+  assert.ok(rendered.includes('f(1, 3)\nf(1, c=3)\nf(a=1, c=3)\nf(1, *xs)\nf(1, 3)\n'));
+});
+
+test('Python edit: adding a defaulted parameter keeps every call unchanged', () => {
+  const text = 'def f(a, b):\n    return a\n\nf(1, 2)\nf(1, b=2)\nf(a=1, b=2)\nf()\nf(1, *xs)\n';
+  const { plan } = planFor(text, 'def f', 'python', (model) =>
+    edited(model, { add: [{ name: 'c', type: 'int', defaultValue: '3', callArg: '' }] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.equal(plan.stats.paramsAdded, 1);
+  assert.ok(plan.previews.every((row) => row.status === 'unchanged'));
+  const rendered = applyEdits(text, plan.edits);
+  assert.equal(
+    rendered,
+    'def f(a, b, c: int = 3):\n    return a\n\nf(1, 2)\nf(1, b=2)\nf(a=1, b=2)\nf()\nf(1, *xs)\n',
+  );
+});
+
+test('Python edit: adding a required parameter inserts before keyword args and skips unsafe calls', () => {
+  const keywordText = 'def f(a, b, **kw):\n    return a\n\nf(1, 2, d=4)\nf(1, b=2)\nf(1, *xs)\n';
+  const keywordPlan = planFor(keywordText, 'def f', 'python', (model) =>
+    edited(model, { add: [{ name: 'x', type: 'int', defaultValue: '', callArg: '9' }] }),
+  ).plan;
+  assert.equal(keywordPlan.ok, true, JSON.stringify(keywordPlan.errors));
+  assert.deepEqual(
+    keywordPlan.previews.map((row) => [row.status, row.code, row.after]),
+    [
+      ['reordered', 'reorder', 'f(1, 2, 9, d=4)'],
+      ['skipped', 'partial-args', 'f(1, b=2)'],
+      ['skipped', 'starred-args', 'f(1, *xs)'],
+    ],
+  );
+  const keywordRendered = applyEdits(keywordText, keywordPlan.edits);
+  assert.ok(keywordRendered.startsWith('def f(a, b, x: int, **kw):'));
+  assert.ok(keywordRendered.includes('f(1, 2, 9, d=4)'));
+  assert.ok(keywordRendered.includes('f(1, b=2)'));
+  assert.ok(keywordRendered.includes('f(1, *xs)'));
+
+  const plainText = 'def f(a, b):\n    return a\n\nf(1, 2)\nf(1, b=2)\nf(a=1, b=2)\nf()\nf(1, *xs)\n';
+  const plainPlan = planFor(plainText, 'def f', 'python', (model) =>
+    edited(model, { add: [{ name: 'c', type: 'int', defaultValue: '', callArg: '9' }] }),
+  ).plan;
+  assert.equal(plainPlan.ok, true, JSON.stringify(plainPlan.errors));
+  assert.deepEqual(
+    plainPlan.previews.map((row) => [row.status, row.code]),
+    [
+      ['reordered', 'reorder'],
+      ['skipped', 'partial-args'],
+      ['skipped', 'partial-args'],
+      ['skipped', 'partial-args'],
+      ['skipped', 'starred-args'],
+    ],
+  );
+  assert.ok(applyEdits(plainText, plainPlan.edits).includes('f(1, 2, 9)'));
+
+  const missingCallArg = planFor(plainText, 'def f', 'python', (model) =>
+    edited(model, { add: [{ name: 'c', type: 'int', defaultValue: '', callArg: '' }] }),
+  ).plan;
+  assert.equal(missingCallArg.ok, false);
+});
+
+test('Python edit: required additions before *args and on zero-parameter functions', () => {
+  const starText = 'def f(a, *args):\n    return a\n\nf(1, 2, 3)\nf(1)\n';
+  const starPlan = planFor(starText, 'def f', 'python', (model) =>
+    edited(model, { add: [{ name: 'x', type: 'int', defaultValue: '', callArg: '9' }] }),
+  ).plan;
+  assert.equal(starPlan.ok, true, JSON.stringify(starPlan.errors));
+  assert.equal(
+    applyEdits(starText, starPlan.edits),
+    'def f(a, x: int, *args):\n    return a\n\nf(1, 9, 2, 3)\nf(1, 9)\n',
+  );
+
+  const noFixed = 'def f(*args):\n    return args\n\nf(1, 2)\nf()\n';
+  const noFixedPlan = planFor(noFixed, 'def f', 'python', (model) =>
+    edited(model, { add: [{ name: 'x', type: 'int', defaultValue: '', callArg: '9' }] }),
+  ).plan;
+  assert.equal(noFixedPlan.ok, true, JSON.stringify(noFixedPlan.errors));
+  assert.equal(
+    applyEdits(noFixed, noFixedPlan.edits),
+    'def f(x: int, *args):\n    return args\n\nf(9, 1, 2)\nf(9)\n',
+  );
+
+  const zero = 'def f():\n    return 1\n\nf()\nf()\n';
+  const zeroPlan = planFor(zero, 'def f', 'python', (model) =>
+    edited(model, { add: [{ name: 'x', type: 'int', defaultValue: '', callArg: '5' }] }),
+  ).plan;
+  assert.equal(zeroPlan.ok, true, JSON.stringify(zeroPlan.errors));
+  assert.equal(applyEdits(zero, zeroPlan.edits), 'def f(x: int):\n    return 1\n\nf(5)\nf(5)\n');
+});
+
+test('Python pinned receiver and variadic tail validate forged payloads; bound method calls reorder', () => {
+  const method = 'class A:\n    def m(self, a, b):\n        return a\n\nA().m(1, 2)\n';
+  const selfFirst = planFor(method, 'def m', 'python', (model) =>
+    edited(model, { order: [1, 0, 2] }),
+  ).plan;
+  assert.equal(selfFirst.ok, false);
+  assert.ok(selfFirst.errors.some((error) => error.message.includes('self')), JSON.stringify(selfFirst.errors));
+
+  const selfRemoved = planFor(method, 'def m', 'python', (model) =>
+    edited(model, { removed: [0] }),
+  ).plan;
+  assert.equal(selfRemoved.ok, false);
+
+  const reordered = planFor(method, 'def m', 'python', (model) =>
+    edited(model, { order: [0, 2, 1] }),
+  ).plan;
+  assert.equal(reordered.ok, true, JSON.stringify(reordered.errors));
+  const methodOut = applyEdits(method, reordered.edits);
+  assert.ok(methodOut.includes('def m(self, b, a):'), methodOut);
+  assert.ok(methodOut.includes('A().m(2, 1)'), 'bound method call omits the implicit receiver');
+
+  const variadic = 'def f(a, b, *args, **kwargs):\n    return a\n\nf(1, 2, 3, 4, x=5)\n';
+  const variadicOk = planFor(variadic, 'def f', 'python', (model) =>
+    edited(model, { order: [1, 0, 2, 3] }),
+  ).plan;
+  assert.equal(variadicOk.ok, true, JSON.stringify(variadicOk.errors));
+  assert.equal(
+    applyEdits(variadic, variadicOk.edits),
+    'def f(b, a, *args, **kwargs):\n    return a\n\nf(2, 1, 3, 4, x=5)\n',
+  );
+
+  const forgedOrder = planFor(variadic, 'def f', 'python', (model) =>
+    edited(model, { order: [0, 1, 3, 2] }),
+  ).plan;
+  assert.equal(forgedOrder.ok, false);
+  assert.ok(forgedOrder.errors.some((error) => error.message.includes('args')), JSON.stringify(forgedOrder.errors));
+
+  const forgedDelete = planFor(variadic, 'def f', 'python', (model) =>
+    edited(model, { removed: [3] }),
+  ).plan;
+  assert.equal(forgedDelete.ok, false);
+  const forgedDeleteStar = planFor(variadic, 'def f', 'python', (model) =>
+    edited(model, { removed: [2] }),
+  ).plan;
+  assert.equal(forgedDeleteStar.ok, false);
+});
+
+test('Python f-string guard: renames fail closed with the interpolation line', () => {
+  const funcSource = 'def foo(a):\n    return a\n\ns = f"{foo(a)}"\n';
+  const funcPlan = planFor(funcSource, 'def foo', 'python', (model) =>
+    edited(model, { name: 'bar' }),
+  ).plan;
+  assert.equal(funcPlan.ok, false);
+  assert.ok(
+    funcPlan.errors.some((error) => /f-string/.test(error.message) && /4/.test(error.message)),
+    JSON.stringify(funcPlan.errors),
+  );
+
+  const escaped = 'def foo(a):\n    return a\n\ns = f"{{foo(a)}}"\n';
+  const escapedPlan = planFor(escaped, 'def foo', 'python', (model) =>
+    edited(model, { name: 'bar' }),
+  ).plan;
+  assert.equal(escapedPlan.ok, true, JSON.stringify(escapedPlan.errors));
+
+  const paramSource = 'def f(a):\n    return f"value {a}"\n';
+  const paramPlan = planFor(paramSource, 'def f', 'python', (model) =>
+    edited(model, { names: { 0: 'b' } }),
+  ).plan;
+  assert.equal(paramPlan.ok, false);
+  assert.ok(
+    paramPlan.errors.some((error) => /f-string/.test(error.message) && /2/.test(error.message)),
+    JSON.stringify(paramPlan.errors),
+  );
+
+  const escapedParam = 'def f(a):\n    return f"value {{a}}"\n';
+  const escapedParamPlan = planFor(escapedParam, 'def f', 'python', (model) =>
+    edited(model, { names: { 0: 'b' } }),
+  ).plan;
+  assert.equal(escapedParamPlan.ok, true, JSON.stringify(escapedParamPlan.errors));
+
+  const outsideVar = 'def f(a):\n    return a\n\ndef g():\n    return f"{a}"\n';
+  const outsidePlan = planFor(outsideVar, 'def f', 'python', (model) =>
+    edited(model, { names: { 0: 'b' } }),
+  ).plan;
+  assert.equal(
+    outsidePlan.ok,
+    true,
+    'ordinary variable interpolations outside the body do not block a parameter rename',
+  );
+
+  const outsideCall = 'def f(a):\n    return a\n\ndef g():\n    return f"{f(a)}"\n';
+  const outsideCallPlan = planFor(outsideCall, 'def f', 'python', (model) =>
+    edited(model, { names: { 0: 'b' } }),
+  ).plan;
+  assert.equal(outsideCallPlan.ok, false, 'a call inside a module f-string blocks parameter renames');
+  assert.ok(
+    outsideCallPlan.errors.some((error) => /f-string/.test(error.message) && /5/.test(error.message)),
+    JSON.stringify(outsideCallPlan.errors),
+  );
+
+  const wholeFile = planFor(outsideCall, 'def f', 'python', (model) =>
+    edited(model, { name: 'renamed' }),
+  ).plan;
+  assert.equal(wholeFile.ok, false, 'function rename scans the whole file for f-string interpolation');
+});
+
+test('Python keyword labels: renamed only with the parameter, skipped by body and global scans', () => {
+  const text = [
+    'def foo(a):',
+    '    a = a + 1',
+    '    return foo(a)',
+    '',
+    'foo(a=1)',
+    'other(a=2)',
+    'x = [foo, a]',
+    '',
+  ].join('\n');
+  const { plan } = planFor(text, 'def foo', 'python', (model) =>
+    edited(model, { names: { 0: 'value' } }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const rendered = applyEdits(text, plan.edits);
+  assert.equal(
+    rendered,
+    [
+      'def foo(value):',
+      '    value = value + 1',
+      '    return foo(value)',
+      '',
+      'foo(value=1)',
+      'other(a=2)',
+      'x = [foo, a]',
+      '',
+    ].join('\n'),
+  );
+  const keywordRow = plan.previews.find((row) => row.before === 'foo(a=1)');
+  assert.ok(keywordRow);
+  assert.equal(keywordRow.after, 'foo(value=1)');
+  assert.equal(keywordRow.selectable, true);
+  assert.equal(keywordRow.status, 'renamed');
+
+  const mask = classifyCode('f(x=1); (x := 1); {x: 1}; x = 1; other(a = 2)', 'py');
+  const probe = 'f(x=1); (x := 1); {x: 1}; x = 1; other(a = 2)';
+  const offsets = [];
+  for (let i = 0; i < probe.length; i++) {
+    if ('xa'.includes(probe[i]) && (i === 0 || !/[A-Za-z0-9_]/.test(probe[i - 1]))) offsets.push(i);
+  }
+  const labels = Object.fromEntries(
+    offsets.map((index) => [`${probe.slice(index, index + 2)}@${index}`, keywordLabelAt(probe, mask, index)]),
+  );
+  assert.equal(keywordLabelAt(probe, mask, probe.indexOf('x=1')), true);
+  assert.equal(keywordLabelAt(probe, mask, probe.indexOf('x := 1')), false);
+  assert.equal(keywordLabelAt(probe, mask, probe.indexOf('x: 1')), false);
+  assert.equal(keywordLabelAt(probe, mask, probe.indexOf('x = 1')), false);
+  assert.equal(keywordLabelAt(probe, mask, probe.indexOf('a = 2')), true);
+  assert.ok(Object.keys(labels).length > 0);
+});
+
+test('Python f-string helpers: spans, interpolations, escapes and fail-closed unterminated input', () => {
+  const text = 'a = rf"v={x!r}"\nb = Rf\'t\'\ns = rb"no"\nf = f"{d[\'k\']} {{lit}}"\nu = f"unterminated {name"\n';
+  const mask = classifyCode(text, 'py');
+  const spans = collectFStringSpans(text, mask);
+  assert.deepEqual(
+    spans.map((span) => [span.prefix, span.quote, span.triple, span.closed]),
+    [
+      ['rf', '"', false, true],
+      ['Rf', "'", false, true],
+      ['f', '"', false, true],
+      ['f', '"', false, true],
+    ],
+  );
+  assert.equal(fstringInterpolationHasIdentifier(text, mask, 'x', 0, text.length), true);
+  assert.equal(fstringInterpolationHasIdentifier(text, mask, 'k', 0, text.length), true);
+  assert.equal(fstringInterpolationHasIdentifier(text, mask, 'lit', 0, text.length), false);
+  assert.equal(fstringInterpolationHasIdentifier(text, mask, 'no', 0, text.length), false);
+  assert.equal(fstringInterpolationHasIdentifier(text, mask, 'name', 0, text.length), true);
+  const firstLineEnd = text.indexOf('\n');
+  assert.equal(
+    fstringInterpolationHasIdentifier(text, mask, 'x', 0, firstLineEnd),
+    true,
+  );
+
+  const triple = 's = f"""a {bm} b"""\n';
+  const tripleMask = classifyCode(triple, 'py');
+  assert.equal(fstringInterpolationHasIdentifier(triple, tripleMask, 'bm', 0, triple.length), true);
+  const adjacent = 's = f"a"f"{second}"\n';
+  const adjacentMask = classifyCode(adjacent, 'py');
+  assert.equal(
+    fstringInterpolationHasIdentifier(adjacent, adjacentMask, 'second', 0, adjacent.length),
+    true,
+  );
+});
+
+test('Python usage: f-string interpolations count as parameter usage; comments/plain strings do not', () => {
+  const text = [
+    'def f(a, b, c):',
+    '    """a is documented here"""',
+    '    # a in a comment',
+    '    return f"{b} {c:.2f}"',
+    '',
+  ].join('\n');
+  const analysis = mustAnalyze(text, 'def f', 'python');
+  const a = findParameterUsages(text, analysis.mask, analysis.model, 0);
+  const b = findParameterUsages(text, analysis.mask, analysis.model, 1);
+  const c = findParameterUsages(text, analysis.mask, analysis.model, 2);
+  assert.equal(a.count, 0);
+  assert.equal(b.count, 1);
+  assert.deepEqual(b.lines, [4]);
+  assert.equal(c.count, 1);
+  assert.deepEqual(c.lines, [4]);
+});
+
+test('Python qualifier: same-name methods in different classes are not synchronized', () => {
+  const text = [
+    'class A:',
+    '    def foo(self, x):',
+    '        return x',
+    '',
+    'class B:',
+    '    def foo(self, x):',
+    '        return x',
+    '',
+  ].join('\n');
+  const analysis = mustAnalyze(text, 'class A:\n    def foo', 'python');
+  assert.deepEqual(
+    analysis.declarations.map((decl) => [decl.name, decl.qualifier, decl.syntax]),
+    [
+      ['foo', 'A.', 'method'],
+      ['foo', 'B.', 'method'],
+    ],
+  );
+  const { plan } = planFor(text, 'class A:\n    def foo', 'python', (model) =>
+    edited(model, { names: { 1: 'value' } }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.equal(plan.stats.syncedDeclarations, 0);
+  assert.ok(plan.warnings.some((warning) => /同名声明签名不同/.test(warning.message)));
+  const rendered = applyEdits(text, plan.edits);
+  assert.ok(rendered.includes('class A:\n    def foo(self, value):'));
+  assert.ok(rendered.includes('class B:\n    def foo(self, x):'));
+});
+
+test('Python call-site plan: keyword label rename, reorder, starred skip and exclusions', () => {
+  const declText = 'def f(a, b):\n    return a\n';
+  const decl = analyzeText(declText, declText.indexOf('f('), 'python');
+  assert.equal(decl.ok, true);
+  const remoteText = [
+    'x = f(1, 2)',
+    'y = f(1, b=2)',
+    'z = f(a=1, b=2)',
+    'w = f(1, *xs)',
+    '',
+  ].join('\n');
+  const info = langInfo('python');
+  const mask = classifyCode(remoteText, 'py');
+  const remoteModel = { ...decl.model, nameStart: -1, nameEnd: -1 };
+  const sites = findCallSites(remoteText, mask, info, remoteModel, []);
+  assert.equal(sites.length, 4);
+  const plan = buildCallSitePlan({
+    text: remoteText,
+    mask,
+    info,
+    model: decl.model,
+    edited: {
+      name: 'g',
+      returnType: '',
+      params: [
+        { id: 1, name: 'bb', type: '' },
+        { id: 0, name: 'aa', type: '' },
+      ],
+      removed: [],
+    },
+    sites,
+  });
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.deepEqual(
+    plan.previews.map((row) => [row.status, row.code, row.after]),
+    [
+      ['reordered', 'reorder', 'g(2, 1)'],
+      ['renamed', 'renamed', 'g(1, bb=2)'],
+      ['renamed', 'renamed', 'g(aa=1, bb=2)'],
+      ['renamed', 'renamed', 'g(1, *xs)'],
+    ],
+  );
+  assert.equal(
+    plan.renderedText,
+    ['x = g(2, 1)', 'y = g(1, bb=2)', 'z = g(aa=1, bb=2)', 'w = g(1, *xs)', ''].join('\n'),
+  );
+
+  const excluded = buildCallSitePlan({
+    text: remoteText,
+    mask,
+    info,
+    model: decl.model,
+    edited: {
+      name: 'g',
+      returnType: '',
+      params: [
+        { id: 1, name: 'b', type: '' },
+        { id: 0, name: 'a', type: '' },
+      ],
+      removed: [],
+    },
+    sites,
+    options: { excludedCallSites: [0] },
+  });
+  assert.equal(excluded.ok, true);
+  assert.equal(excluded.previews[0].status, 'excluded');
+  assert.equal(excluded.renderedText.split('\n')[0], 'x = f(1, 2)', 'excluded site keeps name and args');
+  assert.equal(excluded.renderedText.split('\n')[1], 'y = g(1, b=2)');
+});
+
+test('Python callsite chunks classification: positional, keyword, starred, ambiguous and trailing empty', () => {
+  const text = 'f(1, b=2, *xs, **kw, c=3,  # note\n d=4,)\n';
+  const mask = classifyCode(text, 'py');
+  const open = text.indexOf('(');
+  const close = text.lastIndexOf(')');
+  const chunks = splitTopLevel(text, open + 1, close, mask, { angles: false });
+  const entries = classifyPyChunks(text, mask, chunks);
+  assert.deepEqual(
+    entries.map((entry) => entry.kind),
+    ['positional', 'keyword', 'starred', 'starred', 'keyword', 'ambiguous'],
+  );
+  assert.deepEqual(
+    entries.filter((entry) => entry.kind === 'keyword').map((entry) => entry.label),
+    ['b', 'c'],
+  );
+  assert.ok(entries.every((entry, index) => entry.index === index));
+});
+
+test('Python call-site plan: zero-parameter addition and initial baseline previews', () => {
+  const text = 'def f(a):\n    return a\n\nf(1, 2)\nf()\n';
+  const analysis = analyzeText(text, text.indexOf('f('), 'python');
+  assert.equal(analysis.ok, true);
+  assert.deepEqual(
+    initialPreviews(analysis).map((row) => [row.status, row.code]),
+    [
+      ['skipped', 'arg-count'],
+      ['unchanged', 'none'],
+    ],
+  );
+
+  const zero = 'def f():\n    return 1\n\nf()\n';
+  const zeroAnalysis = analyzeText(zero, zero.indexOf('f('), 'python');
+  const plan = buildCallSitePlan({
+    text: zero,
+    mask: zeroAnalysis.mask,
+    info: zeroAnalysis.info,
+    model: zeroAnalysis.model,
+    edited: {
+      name: 'f',
+      returnType: '',
+      params: [{ id: -1, name: 'x', type: 'int', defaultValue: '', callArg: '5' }],
+      removed: [],
+    },
+    sites: zeroAnalysis.sites,
+  });
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.equal(plan.renderedText, 'def f():\n    return 1\n\nf(5)\n');
+});
+
+test('Python render verification stays enabled and rejects a mismatched rendered signature', () => {
+  const text = 'def f(a, b):\n    return a\n\nf(1, 2)\n';
+  const analysis = mustAnalyze(text, 'def f', 'python');
+  const editedPayload = edited(analysis.model, { names: { 0: 'x' } });
+  const plan = (() => {
+    const sites = findCallSites(text, analysis.mask, analysis.info, analysis.model, analysis.declarations);
+    return buildPlan({
+      text,
+      mask: analysis.mask,
+      info: analysis.info,
+      model: analysis.model,
+      edited: editedPayload,
+      sites,
+      langId: 'python',
+    });
+  })();
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const good = verifyRendered({
+    originalText: text,
+    newText: applyEdits(text, plan.edits),
+    edits: plan.edits,
+    model: analysis.model,
+    edited: editedPayload,
+    info: analysis.info,
+    langId: 'python',
+    mask: analysis.mask,
+  });
+  assert.equal(good.ok, true);
+
+  const tamperedText = 'def f(x, c):\n    return a\n\nf(1, 2)\n';
+  const tamperedEdits = [
+    { start: text.indexOf('a, b'), end: text.indexOf('a, b') + 4, newText: 'x, c' },
+  ];
+  const bad = verifyRendered({
+    originalText: text,
+    newText: tamperedText,
+    edits: tamperedEdits,
+    model: analysis.model,
+    edited: editedPayload,
+    info: analysis.info,
+    langId: 'python',
+    mask: analysis.mask,
+  });
+  assert.equal(bad.ok, false);
+});
+
+test('Python parameter list comments survive reorder and trailing commas are allowed', () => {
+  const text = [
+    'def draw(',
+    '    a: int,  # alpha',
+    '    b: str,',
+    '):',
+    '    return a',
+    '',
+    'draw(1, "x")',
+    '',
+  ].join('\n');
+  const model = mustAnalyze(text, 'def draw', 'python').model;
+  assert.equal(model.params.length, 2);
+  assert.equal(model.params[0].name, 'a');
+  assert.equal(model.params[0].type, 'int');
+  assert.equal(model.params[1].name, 'b');
+  assert.equal(model.params[1].type, 'str');
+  const { plan } = planFor(text, 'def draw', 'python', (m) =>
+    edited(m, { order: [1, 0] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  const rendered = applyEdits(text, plan.edits);
+  assert.ok(rendered.includes('# alpha'), 'comment survives');
+  assert.ok(rendered.includes('b: str'));
+  assert.ok(rendered.includes('a: int'));
+  assert.ok(rendered.includes('draw("x", 1)'));
+});
+
+test('Python call-site comments mark changed arguments ambiguous; reorder/delete skip them', () => {
+  const text = 'def f(a, b):\n    return a\n\nf(1,  # beta\n  2)\nf(1, 2)\n';
+  const { plan } = planFor(text, 'def f', 'python', (model) =>
+    edited(model, { order: [1, 0] }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.deepEqual(
+    plan.previews.map((row) => [row.status, row.code, row.after]),
+    [
+      ['skipped', 'ambiguous-args', 'f(1, # beta 2)'],
+      ['reordered', 'reorder', 'f(2, 1)'],
+    ],
+  );
+});
+
+test('Python f-string call guard: structure changes and keyword labels fail closed with line', () => {
+  const text = 'def f(a, b):\n    return a - b\nprint(f"{f(1, 2)}")\nf(3, 4)\n';
+  const reorder = planFor(text, 'def f', 'python', (model) =>
+    edited(model, { order: [1, 0] }),
+  ).plan;
+  assert.equal(reorder.ok, false);
+  assert.ok(
+    reorder.errors.some((error) => /f-string/.test(error.message) && /3/.test(error.message)),
+    JSON.stringify(reorder.errors),
+  );
+
+  const addRequired = planFor(text, 'def f', 'python', (model) =>
+    edited(model, { add: [{ name: 'c', type: '', defaultValue: '', callArg: '9' }] }),
+  ).plan;
+  assert.equal(addRequired.ok, false);
+  assert.ok(
+    addRequired.errors.some((error) => /f-string/.test(error.message) && /3/.test(error.message)),
+    JSON.stringify(addRequired.errors),
+  );
+
+  const removed = planFor(text, 'def f', 'python', (model) =>
+    edited(model, { removed: [0] }),
+  ).plan;
+  assert.equal(removed.ok, false);
+  assert.ok(
+    removed.errors.some((error) => /f-string/.test(error.message) && /3/.test(error.message)),
+    JSON.stringify(removed.errors),
+  );
+
+  const keyword = 'def f(a, b):\n    return a - b\n\ns = f"{f(a=1, b=2)}"\nf(3, 4)\n';
+  const keywordRename = planFor(keyword, 'def f', 'python', (model) =>
+    edited(model, { names: { 0: 'x' } }),
+  ).plan;
+  assert.equal(keywordRename.ok, false);
+  assert.ok(
+    keywordRename.errors.some((error) => /f-string/.test(error.message) && /4/.test(error.message)),
+    JSON.stringify(keywordRename.errors),
+  );
+
+  const keywordDelete = planFor(keyword, 'def f', 'python', (model) =>
+    edited(model, { removed: [1] }),
+  ).plan;
+  assert.equal(keywordDelete.ok, false);
+  assert.ok(
+    keywordDelete.errors.some((error) => /f-string/.test(error.message) && /4/.test(error.message)),
+    JSON.stringify(keywordDelete.errors),
+  );
+
+  // Escaped braces are literal text and must not trigger the guard.
+  const escaped = 'def f(a):\n    return a - 1\nprint(f"{{f(1, 2)}}")\nf(3)\n';
+  const escapedPlan = planFor(escaped, 'def f', 'python', (model) =>
+    edited(model, { add: [{ name: 'b', type: '', defaultValue: '', callArg: '9' }] }),
+  ).plan;
+  assert.equal(escapedPlan.ok, true, JSON.stringify(escapedPlan.errors));
+  assert.ok(applyEdits(escaped, escapedPlan.edits).includes('f(3, 9)'));
+
+  // Unrelated f-string calls do not block changes to this function.
+  const unrelated = 'def f(a, b):\n    return a - b\nprint(f"{other(2, 1)}")\nf(3, 4)\n';
+  const unrelatedPlan = planFor(unrelated, 'def f', 'python', (model) =>
+    edited(model, { order: [1, 0] }),
+  ).plan;
+  assert.equal(unrelatedPlan.ok, true, JSON.stringify(unrelatedPlan.errors));
+  assert.ok(applyEdits(unrelated, unrelatedPlan.edits).includes('f(4, 3)'));
+
+  // Adding a defaulted parameter, editing annotations, or renaming a
+  // parameter that does not appear as a keyword inside the f-string stays
+  // compatible and is not blocked.
+  const defaultPlan = planFor(text, 'def f', 'python', (model) =>
+    edited(model, { add: [{ name: 'c', type: 'int', defaultValue: '3', callArg: '' }] }),
+  ).plan;
+  assert.equal(defaultPlan.ok, true, JSON.stringify(defaultPlan.errors));
+  assert.ok(applyEdits(text, defaultPlan.edits).includes('def f(a, b, c: int = 3):'));
+
+  const annotationSource = 'def f(a):\n    return a\nprint(f"{f(1, 2)}")\n';
+  const annotationPlan = planFor(annotationSource, 'def f', 'python', (model) =>
+    edited(model, { returnType: 'int', types: { 0: 'int' } }),
+  ).plan;
+  assert.equal(annotationPlan.ok, true, JSON.stringify(annotationPlan.errors));
+
+  const positionalOnly = 'def f(a):\n    return a\nprint(f"{f(1)}")\n';
+  const positionalPlan = planFor(positionalOnly, 'def f', 'python', (model) =>
+    edited(model, { names: { 0: 'x' } }),
+  ).plan;
+  assert.equal(positionalPlan.ok, true, JSON.stringify(positionalPlan.errors));
+});
+
+test('Python parameter rename ignores header annotations, defaults and return annotations', () => {
+  const defaults = 'def g(x, y=x):\n    return y\n';
+  const defaultPlan = planFor(defaults, 'def g', 'python', (model) =>
+    edited(model, { names: { 0: 'a' } }),
+  ).plan;
+  assert.equal(defaultPlan.ok, true, JSON.stringify(defaultPlan.errors));
+  assert.equal(applyEdits(defaults, defaultPlan.edits), 'def g(a, y=x):\n    return y\n');
+
+  const annotated = 'def h(T, v: T) -> T:\n    return v\n';
+  const annotatedPlan = planFor(annotated, 'def h', 'python', (model) =>
+    edited(model, { names: { 0: 'U' } }),
+  ).plan;
+  assert.equal(annotatedPlan.ok, true, JSON.stringify(annotatedPlan.errors));
+  assert.equal(applyEdits(annotated, annotatedPlan.edits), 'def h(U, v: T) -> T:\n    return v\n');
+});
+
+test('Python parameter rename treats slice/dict/lambda/single-line suite colons as references', () => {
+  const slice = 'def window(items, start, end):\n    return items[start:end]\n';
+  const slicePlan = planFor(slice, 'def window', 'python', (model) =>
+    edited(model, { names: { 2: 'stop' } }),
+  ).plan;
+  assert.equal(slicePlan.ok, true, JSON.stringify(slicePlan.errors));
+  assert.equal(
+    applyEdits(slice, slicePlan.edits),
+    'def window(items, start, stop):\n    return items[start:stop]\n',
+  );
+
+  const dict = 'def f(x):\n    return {"k":x, key: x}\n';
+  const dictPlan = planFor(dict, 'def f', 'python', (model) =>
+    edited(model, { names: { 0: 'val' } }),
+  ).plan;
+  assert.equal(dictPlan.ok, true, JSON.stringify(dictPlan.errors));
+  assert.equal(applyEdits(dict, dictPlan.edits), 'def f(val):\n    return {"k":val, key: val}\n');
+
+  const lambda = 'def f(x):\n    return list(map(lambda q:x, [1]))\n';
+  const lambdaPlan = planFor(lambda, 'def f', 'python', (model) =>
+    edited(model, { names: { 0: 'src' } }),
+  ).plan;
+  assert.equal(lambdaPlan.ok, true, JSON.stringify(lambdaPlan.errors));
+  assert.equal(
+    applyEdits(lambda, lambdaPlan.edits),
+    'def f(src):\n    return list(map(lambda q:src, [1]))\n',
+  );
+
+  const suite = 'def f(c, x):\n    if c:x = 1\n    return x\n';
+  const suitePlan = planFor(suite, 'def f', 'python', (model) =>
+    edited(model, { names: { 1: 'val' } }),
+  ).plan;
+  assert.equal(suitePlan.ok, true, JSON.stringify(suitePlan.errors));
+  assert.equal(
+    applyEdits(suite, suitePlan.edits),
+    'def f(c, val):\n    if c:val = 1\n    return val\n',
+  );
+});
+
+test('Python parameter rename keeps member access and keyword labels untouched', () => {
+  const source = 'def f(self, x):\n    self.x = x\n    other(x=1)\n    return self.x + x\n';
+  const { plan } = planFor(source, 'def f', 'python', (model) =>
+    edited(model, { names: { 1: 'val' } }),
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan.errors));
+  assert.equal(
+    applyEdits(source, plan.edits),
+    'def f(self, val):\n    self.x = val\n    other(x=1)\n    return self.x + val\n',
+  );
+});
+
+test('Python usage counts slice references and excludes header annotations/defaults', () => {
+  const sliceText = 'def window(items, start, end):\n    return items[start:end]\n';
+  const slice = mustAnalyze(sliceText, 'def window', 'python');
+  const endUsage = findParameterUsages(sliceText, slice.mask, slice.model, 2);
+  assert.ok(endUsage.count > 0, 'slice upper bound counts as a usage');
+  assert.deepEqual(endUsage.lines, [2]);
+  assert.equal(endUsage.uncertain, false);
+
+  const annotatedText = 'def h(T, v: T) -> T:\n    return v\n';
+  const annotated = mustAnalyze(annotatedText, 'def h', 'python');
+  const tUsage = findParameterUsages(annotatedText, annotated.mask, annotated.model, 0);
+  const vUsage = findParameterUsages(annotatedText, annotated.mask, annotated.model, 1);
+  assert.equal(tUsage.count, 0, 'header annotation/return annotation references do not count as body usage');
+  assert.equal(vUsage.count, 1);
+
+  const defaultText = 'def g(x, y=x):\n    return y\n';
+  const defaulted = mustAnalyze(defaultText, 'def g', 'python');
+  assert.equal(findParameterUsages(defaultText, defaulted.mask, defaulted.model, 0).count, 0);
+  assert.equal(findParameterUsages(defaultText, defaulted.mask, defaulted.model, 1).count, 1);
+});
+
+test('Python scope chain: nested classes, local classes and nested functions do not link across parents', () => {
+  const nestedClasses = [
+    'class A:',
+    '    class C:',
+    '        def m(self, x, y): return x',
+    'class B:',
+    '    class C:',
+    '        def m(self, x, y): return y',
+    '',
+  ].join('\n');
+  const nc = mustAnalyze(nestedClasses, 'def m', 'python');
+  assert.deepEqual(
+    nc.declarations.map((decl) => [decl.qualifier, decl.syntax]),
+    [
+      ['A.C.', 'method'],
+      ['B.C.', 'method'],
+    ],
+  );
+  assert.notEqual(nc.declarations[0].scopeKey, nc.declarations[1].scopeKey);
+  const ncPlan = planFor(nestedClasses, 'def m', 'python', (model) =>
+    edited(model, { order: [0, 2, 1] }),
+  ).plan;
+  assert.equal(ncPlan.ok, true, JSON.stringify(ncPlan.errors));
+  assert.equal(ncPlan.stats.syncedDeclarations, 0);
+  const ncOut = applyEdits(nestedClasses, ncPlan.edits);
+  assert.equal((ncOut.match(/def m\(self, y, x\)/g) || []).length, 1);
+  assert.ok(ncOut.includes('class B:\n    class C:\n        def m(self, x, y): return y'));
+
+  const localClasses = [
+    'def f():',
+    '    class C:',
+    '        def m(self, x, y): return x',
+    'def g():',
+    '    class C:',
+    '        def m(self, x, y): return y',
+    '',
+  ].join('\n');
+  const lc = mustAnalyze(localClasses, 'def m', 'python');
+  assert.deepEqual(
+    lc.declarations.map((decl) => [decl.qualifier, decl.syntax]),
+    [
+      ['f.C.', 'method'],
+      ['g.C.', 'method'],
+    ],
+  );
+  const lcPlan = planFor(localClasses, 'def m', 'python', (model) =>
+    edited(model, { names: { 1: 'a' } }),
+  ).plan;
+  assert.equal(lcPlan.ok, true, JSON.stringify(lcPlan.errors));
+  assert.equal(lcPlan.stats.syncedDeclarations, 0);
+  const lcOut = applyEdits(localClasses, lcPlan.edits);
+  assert.ok(lcOut.includes('def m(self, a, y): return a'));
+  assert.ok(lcOut.includes('def g():\n    class C:\n        def m(self, x, y): return y'));
+
+  const nestedFns = [
+    'def f():',
+    '    def inner(x, y): return x',
+    'def g():',
+    '    def inner(x, y): return y',
+    '',
+  ].join('\n');
+  const nf = mustAnalyze(nestedFns, 'def inner', 'python');
+  assert.deepEqual(
+    nf.declarations.map((decl) => [decl.qualifier, decl.syntax]),
+    [
+      ['', 'function'],
+      ['', 'function'],
+    ],
+  );
+  assert.notEqual(nf.declarations[0].scopeKey, nf.declarations[1].scopeKey);
+  const nfPlan = planFor(nestedFns, 'def inner', 'python', (model) =>
+    edited(model, { order: [1, 0] }),
+  ).plan;
+  assert.equal(nfPlan.ok, true, JSON.stringify(nfPlan.errors));
+  assert.equal(nfPlan.stats.syncedDeclarations, 0);
+  const nfOut = applyEdits(nestedFns, nfPlan.edits);
+  assert.equal((nfOut.match(/def inner\(y, x\)/g) || []).length, 1);
+  assert.ok(nfOut.includes('def g():\n    def inner(x, y): return y'));
+
+  const duplicateClass = [
+    'class A:',
+    '    if flag:',
+    '        def m(self, x, y): return x',
+    '    else:',
+    '        def m(self, x, y): return y',
+    '',
+  ].join('\n');
+  const dc = mustAnalyze(duplicateClass, 'def m', 'python');
+  assert.deepEqual(
+    dc.declarations.map((decl) => [decl.qualifier, decl.syntax]),
+    [
+      ['A.', 'method'],
+      ['A.', 'method'],
+    ],
+  );
+  const dcPlan = planFor(duplicateClass, 'def m', 'python', (model) =>
+    edited(model, { order: [0, 2, 1] }),
+  ).plan;
+  assert.equal(dcPlan.ok, true, JSON.stringify(dcPlan.errors));
+  assert.equal(dcPlan.stats.syncedDeclarations, 1);
+  assert.equal((applyEdits(duplicateClass, dcPlan.edits).match(/def m\(self, y, x\)/g) || []).length, 2);
+
+  const duplicateFn = [
+    'def outer():',
+    '    if flag:',
+    '        def inner(x, y): return x',
+    '    else:',
+    '        def inner(x, y): return y',
+    '',
+  ].join('\n');
+  const df = mustAnalyze(duplicateFn, 'def inner', 'python');
+  assert.deepEqual(
+    df.declarations.map((decl) => [decl.qualifier, decl.syntax]),
+    [
+      ['', 'function'],
+      ['', 'function'],
+    ],
+  );
+  const dfPlan = planFor(duplicateFn, 'def inner', 'python', (model) =>
+    edited(model, { order: [1, 0] }),
+  ).plan;
+  assert.equal(dfPlan.ok, true, JSON.stringify(dfPlan.errors));
+  assert.equal(dfPlan.stats.syncedDeclarations, 1);
+  assert.equal((applyEdits(duplicateFn, dfPlan.edits).match(/def inner\(y, x\)/g) || []).length, 2);
+
+  const topAndClasses = [
+    'def run(x, y): return x',
+    'class A:',
+    '    def run(self, x, y): return x',
+    'class B:',
+    '    def run(self, x, y): return y',
+    '',
+  ].join('\n');
+  const rc = mustAnalyze(topAndClasses, 'def run', 'python');
+  assert.deepEqual(
+    rc.declarations.map((decl) => [decl.qualifier, decl.syntax]),
+    [
+      ['', 'function'],
+      ['A.', 'method'],
+      ['B.', 'method'],
+    ],
+  );
+});
+
+test('Python same-quote nested f-strings guard renames fail-closed', () => {
+  const source = 'def g(d, k):\n    return f"{d["k"]}"\n';
+  const paramPlan = planFor(source, 'def g', 'python', (model) =>
+    edited(model, { names: { 0: 'm' } }),
+  ).plan;
+  assert.equal(paramPlan.ok, false);
+  assert.ok(
+    paramPlan.errors.some(
+      (error) => /f-string/.test(error.message) && /2/.test(error.message) && /插值/.test(error.message),
+    ),
+    JSON.stringify(paramPlan.errors),
+  );
+  const functionPlan = planFor(source, 'def g', 'python', (model) =>
+    edited(model, { name: 'h' }),
+  ).plan;
+  assert.equal(functionPlan.ok, false);
+  assert.ok(functionPlan.errors.some((error) => /2/.test(error.message)));
+
+  const safe = 'def g(d, k):\n    return f"{d}"\n';
+  const safePlan = planFor(safe, 'def g', 'python', (model) =>
+    edited(model, { names: { 1: 'm' } }),
+  ).plan;
+  assert.equal(safePlan.ok, true, JSON.stringify(safePlan.errors));
+  const bodyRef = 'def g(d, k):\n    return f"{k}"\n';
+  const bodyRefPlan = planFor(bodyRef, 'def g', 'python', (model) =>
+    edited(model, { names: { 1: 'm' } }),
+  ).plan;
+  assert.equal(bodyRefPlan.ok, false);
+  assert.ok(bodyRefPlan.errors.some((error) => /f-string/.test(error.message)));
+});
+
+test('Python comment-only parameter blocks fail closed with a dedicated reason', () => {
+  const cases = [
+    'def f(\n    a,\n    b,  # last\n):\n    return a\n',
+    'def f(\n    a,\n    # note\n):\n    return a\n',
+    'def f(  # no params\n):\n    return 1\n',
+  ];
+  for (const source of cases) {
+    const analysis = analyze(source, 'def f', 'python');
+    assert.equal(analysis.ok, false, source);
+    assert.equal(analysis.code, 'not-a-function', source);
+    assert.match(analysis.message, /仅含注释|comment-only/i, analysis.message);
+    assert.ok(!/解包/.test(analysis.message), analysis.message);
+    assert.deepEqual(listDeclarations(source, classifyCode(source, 'py'), langInfo('python')), []);
+  }
+
+  const attached = 'def f(\n    a,\n    # note\n    b,\n):\n    return a\n';
+  const model = mustAnalyze(attached, 'def f', 'python').model;
+  assert.deepEqual(model.params.map((param) => param.name), ['a', 'b']);
+});
+
+test('Python multi-line decorators are scanned for forbidden property accessors', () => {
+  const propertyAbove = '@property\n@some.decorator(\n    arg\n)\ndef value(self, x):\n    return x\n';
+  const blocked = analyze(propertyAbove, 'def value', 'python');
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.code, 'not-a-function');
+  assert.match(blocked.message, /property/);
+
+  const trailingComment = '@property\n@decorator(\narg\n)  # comment\ndef value(self, x):\n    return x\n';
+  assert.equal(analyze(trailingComment, 'def value', 'python').ok, false);
+
+  const allowed = '@some.decorator(\n    arg\n)\ndef value(self, x):\n    return x\n';
+  const allowedAnalysis = mustAnalyze(allowed, 'def value', 'python');
+  assert.equal(allowedAnalysis.model.name, 'value');
+  assert.equal(allowedAnalysis.model.headStart, allowed.indexOf('def value'));
+
+  const allowedMulti = '@staticmethod\n@some.decorator(\narg\n)\ndef value(self, x):\n    return x\n';
+  assert.equal(mustAnalyze(allowedMulti, 'def value', 'python').model.name, 'value');
+});
+
+test('Python linked declarations: parameter rename fails closed on f-string bodies', () => {
+  const branch = [
+    'import sys',
+    'if sys.version_info >= (3, 10):',
+    '    def f(a):',
+    '        return a',
+    'else:',
+    '    def f(a):',
+    '        return f"{a}"',
+    '',
+  ].join('\n');
+  const { plan } = planFor(branch, 'def f', 'python', (model) =>
+    edited(model, { names: { 0: 'x' } }),
+  );
+  assert.equal(plan.ok, false);
+  assert.equal(plan.edits.length, 0);
+  assert.ok(
+    plan.errors.some((error) => /f-string/.test(error.message) && /7/.test(error.message)),
+    JSON.stringify(plan.errors),
+  );
+
+  // Linked declarations may use a different parameter name at the same slot.
+  const differing = 'def f(a):\n    return a\ndef f(b):\n    return f"{b}"\n';
+  const diffPlan = planFor(differing, 'def f', 'python', (model) =>
+    edited(model, { names: { 0: 'x' } }),
+  ).plan;
+  assert.equal(diffPlan.ok, false);
+  assert.ok(
+    diffPlan.errors.some((error) => /f-string/.test(error.message) && /4/.test(error.message)),
+    JSON.stringify(diffPlan.errors),
+  );
+
+  // Normal same-scope repeated definitions without f-strings still rename and
+  // synchronize both bodies.
+  const normal = 'def f(a):\n    return 1\ndef f(a):\n    return a + 2\n';
+  const normalPlan = planFor(normal, 'def f', 'python', (model) =>
+    edited(model, { names: { 0: 'x' } }),
+  ).plan;
+  assert.equal(normalPlan.ok, true, JSON.stringify(normalPlan.errors));
+  assert.equal(normalPlan.stats.syncedDeclarations, 1);
+  assert.equal(
+    applyEdits(normal, normalPlan.edits),
+    'def f(x):\n    return 1\ndef f(x):\n    return x + 2\n',
+  );
+});
+
+test('Python linked declarations: usage covers linked CODE and f-string bodies', () => {
+  const branch = [
+    'import sys',
+    'if sys.version_info >= (3, 10):',
+    '    def f(a):',
+    '        return 1',
+    'else:',
+    '    def f(a):',
+    '        return f"{a}"',
+    '',
+  ].join('\n');
+  const branchAnalysis = mustAnalyze(branch, 'def f', 'python');
+  const branchUsage = findParameterUsages(
+    branch,
+    branchAnalysis.mask,
+    branchAnalysis.model,
+    0,
+  );
+  assert.ok(branchUsage.count > 0, 'linked f-string body counts as a usage');
+  assert.deepEqual(branchUsage.lines, [7]);
+  assert.equal(branchUsage.uncertain, false);
+  assert.deepEqual(branchUsage.names, ['a']);
+
+  const code = 'def f(a):\n    return 1\ndef f(a):\n    return a + 2\n';
+  const codeAnalysis = mustAnalyze(code, 'def f', 'python');
+  const codeUsage = findParameterUsages(code, codeAnalysis.mask, codeAnalysis.model, 0);
+  assert.ok(codeUsage.count > 0, 'linked CODE body counts as a usage');
+  assert.deepEqual(codeUsage.lines, [4]);
+
+  const differing = 'def f(a):\n    return 1\ndef f(b):\n    return b\n';
+  const diffAnalysis = mustAnalyze(differing, 'def f', 'python');
+  const diffUsage = findParameterUsages(differing, diffAnalysis.mask, diffAnalysis.model, 0);
+  assert.ok(diffUsage.count > 0, 'linked declaration uses its own parameter name at the same slot');
+  assert.deepEqual(diffUsage.lines, [4]);
+  assert.deepEqual(diffUsage.names, ['a'], 'returned names stay the primary parameter names');
 });
 

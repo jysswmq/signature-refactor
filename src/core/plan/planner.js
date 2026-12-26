@@ -25,14 +25,26 @@ import {
   describeEditable,
   escapeRegExp,
   isMonotonicOrder,
+  paramChunkOptions,
 } from './editable.js';
 import {
   emptyListInsertionText,
   formatAddedParameter,
   makeListRegion,
+  previewSiteText,
   renderTree,
 } from './render.js';
 import { mapCallArguments } from './callsites.js';
+import {
+  classifyPyChunks,
+  findFStringCallMatch,
+  findFStringCallWithIdentifier,
+  findFStringInterpolationMatches,
+  findUnclosedFStringInterpolation,
+  keywordLabelAt,
+  mapPyCallArguments,
+  pyEffectiveChunks,
+} from '../pyargs.js';
 import { findDeclarations } from '../signature.js';
 import {
   emptyStats,
@@ -56,6 +68,7 @@ export function declarationsHaveSameSignature(a, b) {
   if (a.name !== b.name) return false;
   if (a.syntax !== b.syntax || a.style !== b.style) return false;
   if (collapse(a.qualifier || '') !== collapse(b.qualifier || '')) return false;
+  if (a.style === 'py' && String(a.scopeKey || '') !== String(b.scopeKey || '')) return false;
   const returnA = /** @type {any} */ (a.returnType || {});
   const returnB = /** @type {any} */ (b.returnType || {});
   if (Boolean(returnA.synthetic) !== Boolean(returnB.synthetic)) return false;
@@ -66,6 +79,7 @@ export function declarationsHaveSameSignature(a, b) {
     const left = a.params[index];
     const right = b.params[index];
     if (Boolean(left.variadic) !== Boolean(right.variadic)) return false;
+    if (String(left.star || '') !== String(right.star || '')) return false;
     if (Boolean(left.optional) !== Boolean(right.optional)) return false;
     if (Boolean(left.typeSynthetic) !== Boolean(right.typeSynthetic)) return false;
     if ((left.mode === 'pattern') !== (right.mode === 'pattern')) return false;
@@ -137,6 +151,7 @@ export function buildPlan(input) {
 
   const originalParams = model.params;
   const paramCount = originalParams.length;
+  const isPython = info.style === 'py' || model.style === 'py';
   const starts = lineStarts(text);
   const declarations = Array.isArray(input.declarations)
     ? input.declarations
@@ -222,8 +237,14 @@ export function buildPlan(input) {
       original.variadic || original.type === '...' || /\.\.\.\s*$/.test(original.type);
     if (additionsOpen) {
       // A new parameter is appended to the fixed list, i.e. before a trailing
-      // variadic. That variadic is the only survivor allowed after one.
-      if (!variadicTail || param !== edited.params[edited.params.length - 1]) {
+      // variadic. That variadic is the only survivor allowed after one. Python
+      // keeps its contiguous `*args` + `**kwargs` tail after additions; the
+      // exact tail order is validated below.
+      if (isPython) {
+        if (!variadicTail) {
+          errors.push({ message: m('core.plan.addOrder'), field: 'params' });
+        }
+      } else if (!variadicTail || param !== edited.params[edited.params.length - 1]) {
         errors.push({ message: m('core.plan.addOrder'), field: 'params' });
       }
     }
@@ -234,6 +255,46 @@ export function buildPlan(input) {
   if (permutation.length + removedParams.size !== paramCount) {
     errors.push({ message: m('core.plan.paramCountMismatch') });
     return { ok: false, errors, warnings, edits: [], previews: [], stats: emptyStats() };
+  }
+
+  if (isPython) {
+    // Pinned receiver: a leading `self` / `cls` must stay first and survive.
+    const head = originalParams[0];
+    if (
+      head &&
+      !head.variadic &&
+      !head.star &&
+      (head.name === 'self' || head.name === 'cls')
+    ) {
+      const receiverBad =
+        removedParams.has(0) ||
+        edited.params.length === 0 ||
+        edited.params[0].id !== 0;
+      if (receiverBad) {
+        errors.push({
+          message: m('core.plan.pyReceiverPinned', { name: head.name }),
+          field: 'params',
+        });
+      }
+    }
+    // Pinned variadic tail: contiguous trailing `*args` / `**kwargs` chain.
+    const tailStart = originalParams.findIndex(
+      (param) => param.variadic || param.star === '*' || param.star === '**',
+    );
+    if (tailStart >= 0) {
+      const tailIds = [];
+      for (let index = tailStart; index < paramCount; index++) tailIds.push(index);
+      let tailBad = tailIds.some((id) => removedParams.has(id));
+      if (!tailBad) {
+        const suffix = edited.params.slice(edited.params.length - tailIds.length);
+        tailBad =
+          suffix.length !== tailIds.length ||
+          suffix.some((param, index) => param.id !== tailIds[index]);
+      }
+      if (tailBad) {
+        errors.push({ message: m('core.plan.pyVariadicPinned'), field: 'params' });
+      }
+    }
   }
 
   // Only declarations whose *name token* cannot be located stay fully
@@ -459,13 +520,17 @@ export function buildPlan(input) {
     }
   }
 
-  const variadicParam = originalParams.findIndex((param) => param.variadic || param.type === '...');
-  if (
-    variadicParam >= 0 &&
-    !removedParams.has(variadicParam) &&
-    permutation[permutation.length - 1] !== variadicParam
-  ) {
-    errors.push({ message: m('core.plan.variadicLast') });
+  if (!isPython) {
+    const variadicParam = originalParams.findIndex(
+      (param) => param.variadic || param.type === '...',
+    );
+    if (
+      variadicParam >= 0 &&
+      !removedParams.has(variadicParam) &&
+      permutation[permutation.length - 1] !== variadicParam
+    ) {
+      errors.push({ message: m('core.plan.variadicLast') });
+    }
   }
 
   const stats = emptyStats();
@@ -545,6 +610,131 @@ export function buildPlan(input) {
 
   /* ----- function name ------------------------------------------- */
 
+  const headerScanStart = Math.min(model.headStart, model.nameStart);
+  const scanEnd = model.bodyEnd > 0 ? model.bodyEnd : model.headEnd;
+  // Python parameter references live in the body; annotations, defaults and
+  // the return annotation evaluate in the enclosing scope and must not be
+  // rewritten by a parameter rename.
+  const scanStart =
+    isPython && Number.isInteger(model.bodyStart) && model.bodyStart >= 0
+      ? model.bodyStart
+      : headerScanStart;
+
+  if (isPython) {
+    const lineOf = (offset) => lineTextAt(text, starts, offset).line + 1;
+    const guardLines = new Set();
+    const pushLineGuard = (offset, key, params, field) => {
+      const line = lineOf(offset);
+      if (guardLines.has(line)) return;
+      guardLines.add(line);
+      errors.push({ message: m(key, { ...params, line }), field });
+    };
+
+    // f-string interpolations are masked STRING as a whole. Renaming any
+    // identifier while the file contains an f-string with an unsupported /
+    // unclosed interpolation (e.g. Python 3.12 same-quote nesting) could
+    // rewrite string content exposed as CODE, so fail closed first.
+    const renamedOldNames = [];
+    const removedOldNames = [];
+    for (const param of edited.params) {
+      if (param.id < 0) continue;
+      const original = originalParams[param.id];
+      if (!original) continue;
+      const oldName = original.name;
+      const newName = String(param.name === undefined || param.name === null ? '' : param.name).trim();
+      if (oldName && newName && newName !== oldName) renamedOldNames.push(oldName);
+    }
+    for (const id of removedParams) {
+      const original = originalParams[id];
+      if (original && original.name) removedOldNames.push(original.name);
+    }
+    if (stats.nameChanged || renamedOldNames.length > 0) {
+      const unsafeAt = findUnclosedFStringInterpolation(text, mask);
+      if (unsafeAt >= 0) {
+        errors.push({
+          message: m('core.plan.pyFstringUnsafe', { line: lineOf(unsafeAt) }),
+          field: stats.nameChanged ? 'name' : 'params',
+        });
+      }
+    }
+
+    // Function rename scans the whole file for interpolated references.
+    if (stats.nameChanged && options.renameOccurrences !== false) {
+      const matches = findFStringInterpolationMatches(text, mask, model.name, 0, text.length);
+      if (matches.length > 0) {
+        pushLineGuard(
+          matches[0],
+          'core.plan.pyFstringRename',
+          { name: model.name },
+          'name',
+        );
+      }
+    }
+
+    // Parameter rename body guard: interpolated references inside the body.
+    for (const param of edited.params) {
+      if (param.id < 0) continue;
+      const original = originalParams[param.id];
+      if (!original) continue;
+      const oldName = original.name;
+      const newName = String(param.name === undefined || param.name === null ? '' : param.name).trim();
+      if (!oldName || !newName || newName === oldName) continue;
+      const matches = findFStringInterpolationMatches(
+        text,
+        mask,
+        oldName,
+        scanStart,
+        scanEnd,
+      );
+      if (matches.length > 0) {
+        pushLineGuard(
+          matches[0],
+          'core.plan.pyFstringRename',
+          { name: oldName },
+          'params',
+        );
+      }
+    }
+
+    // Calls inside f-string interpolations cannot be rewritten by call-site
+    // plans (they are masked STRING). Changing argument structure while such
+    // a call exists must fail closed instead of leaving stale arguments.
+    const addedCallsArgs = addedParams.some((param) => {
+      const callArg = String(param.callArg === undefined || param.callArg === null ? '' : param.callArg).trim();
+      const defaultValue = String(
+        param.defaultValue === undefined || param.defaultValue === null ? '' : param.defaultValue,
+      ).trim();
+      return callArg !== '' || defaultValue === '';
+    });
+    const callArgsChanged =
+      removedParams.size > 0 ||
+      addedCallsArgs ||
+      permutation.some((id, index) => id !== index);
+    if (callArgsChanged) {
+      const callAt = findFStringCallMatch(text, mask, model.name, 0, text.length);
+      if (callAt >= 0) {
+        pushLineGuard(callAt, 'core.plan.pyFstringCall', { name: model.name }, 'params');
+      }
+    }
+
+    // Renaming or deleting a parameter can stale keyword arguments inside
+    // any f-string call (e.g. module-level `f"{f(a=1)}"`).
+    const affectedOldNames = new Set([...renamedOldNames, ...removedOldNames]);
+    for (const oldName of affectedOldNames) {
+      const callAt = findFStringCallWithIdentifier(
+        text,
+        mask,
+        model.name,
+        oldName,
+        0,
+        text.length,
+      );
+      if (callAt >= 0) {
+        pushLineGuard(callAt, 'core.plan.pyFstringCall', { name: model.name }, 'params');
+      }
+    }
+  }
+
   if (stats.nameChanged) {
     if (editable.name) {
       addAtom(model.nameStart, model.nameEnd, edited.name.trim());
@@ -558,15 +748,13 @@ export function buildPlan(input) {
       while ((match = pattern.exec(text)) !== null) {
         if (mask[match.index] !== KIND.CODE) continue;
         if (excludedCallNameStarts.has(match.index)) continue;
+        if (isPython && keywordLabelAt(text, mask, match.index)) continue;
         addAtom(match.index, match.index + model.name.length, edited.name);
       }
     }
   }
 
   /* ----- parameter renames --------------------------------------- */
-
-  const scanStart = Math.min(model.headStart, model.nameStart);
-  const scanEnd = model.bodyEnd > 0 ? model.bodyEnd : model.headEnd;
 
   for (const param of edited.params) {
     if (param.id < 0) continue; // additions have no original spans to update
@@ -595,14 +783,16 @@ export function buildPlan(input) {
     while ((match = pattern.exec(text)) !== null && match.index < scanEnd) {
       if (mask[match.index] !== KIND.CODE) continue;
       if (match.index >= model.nameStart && match.index < model.nameEnd) continue;
+      if (isPython && keywordLabelAt(text, mask, match.index)) continue;
       const before = text[match.index - 1];
       const before2 = text[match.index - 2];
-      if (before === '.' || before === ':') continue; // member access / qualification
+      if (before === '.') continue; // member access / qualification
+      if (!isPython && before === ':') continue;
       if (before === '>' && before2 === '-') continue; // ->
       addAtom(match.index, match.index + oldName.length, newName);
       did++;
     }
-    if (did > 0) stats.renamedParams++;
+    if (did > 0 || (isPython && editable.paramNames[param.id])) stats.renamedParams++;
   }
 
   /* ----- parameter types ----------------------------------------- */
@@ -616,8 +806,9 @@ export function buildPlan(input) {
     if (!editable.paramTypes[param.id]) continue; // reported above; never guess spans
     if (original.type !== '') {
       addAtom(original.typeStart, original.typeEnd, newType);
-    } else if (model.style === 'ts' && original.nameStart >= 0) {
-      // JS parameter without an annotation: add `: T` after the name
+    } else if ((model.style === 'ts' || model.style === 'py') && original.nameStart >= 0) {
+      // Parameter without an annotation: add `: T` after the name
+      // (`*args` / `**kwargs` keep their star and gain `: T`).
       addAtom(original.nameEnd, original.nameEnd, `: ${newType}`);
     } else {
       addAtom(original.nameInsertPos, original.nameInsertPos, `${newType} `);
@@ -631,8 +822,12 @@ export function buildPlan(input) {
     const newReturnType = edited.returnType.trim();
     if (model.returnType.text !== '') {
       addAtom(model.returnType.start, model.returnType.end, newReturnType);
-    } else if (model.syntax !== 'constructor' && model.style === 'ts') {
-      addAtom(model.returnType.start, model.returnType.start, `: ${newReturnType}`);
+    } else if (model.syntax !== 'constructor' && (model.style === 'ts' || model.style === 'py')) {
+      addAtom(
+        model.returnType.start,
+        model.returnType.start,
+        model.style === 'py' ? ` -> ${newReturnType}` : `: ${newReturnType}`,
+      );
     } else if (model.syntax !== 'constructor') {
       addAtom(model.nameStart, model.nameStart, `${newReturnType} `);
     }
@@ -671,6 +866,7 @@ export function buildPlan(input) {
           mask,
           model.paramListOpen,
           model.paramListClose,
+          paramChunkOptions(model),
         );
         if (paramChunks.length !== paramCount) {
           errors.push({ message: listUnsafeMessage(false), field: 'params' });
@@ -756,8 +952,12 @@ export function buildPlan(input) {
       }
       if (decl.returnType.text !== '') {
         addAtom(decl.returnType.start, decl.returnType.end, newReturnType);
-      } else if (decl.syntax !== 'constructor' && decl.style === 'ts') {
-        addAtom(decl.returnType.start, decl.returnType.start, `: ${newReturnType}`);
+      } else if (decl.syntax !== 'constructor' && (decl.style === 'ts' || decl.style === 'py')) {
+        addAtom(
+          decl.returnType.start,
+          decl.returnType.start,
+          decl.style === 'py' ? ` -> ${newReturnType}` : `: ${newReturnType}`,
+        );
       } else if (decl.syntax !== 'constructor') {
         addAtom(decl.nameStart, decl.nameStart, `${newReturnType} `);
       }
@@ -769,6 +969,7 @@ export function buildPlan(input) {
     const targetNames = new Set();
     let unsafe = false;
     let conflictReported = false;
+    let errorReported = false;
     const reportConflict = (name) => {
       conflictReported = true;
       errors.push({
@@ -833,8 +1034,36 @@ export function buildPlan(input) {
             `${needsSpace ? ' ' : ''}${finalName}`,
           );
         } else {
+          if (isPython) {
+            const linkedBodyStart = decl.bodyStart;
+            const linkedBodyEnd = decl.bodyEnd > 0 ? decl.bodyEnd : decl.headEnd;
+            if (Number.isInteger(linkedBodyStart) && linkedBodyStart >= 0) {
+              const fstringHits = findFStringInterpolationMatches(
+                text,
+                mask,
+                oldName,
+                linkedBodyStart,
+                linkedBodyEnd,
+              );
+              if (fstringHits.length > 0) {
+                errors.push({
+                  message: m('core.plan.pyFstringRename', {
+                    name: oldName,
+                    line: lineTextAt(text, starts, fstringHits[0]).line + 1,
+                  }),
+                  field: 'params',
+                });
+                errorReported = true;
+                unsafe = true;
+                break;
+              }
+            }
+          }
           addAtom(targetParam.nameStart, targetParam.nameEnd, finalName);
-          const scanStart = Math.min(decl.headStart, decl.nameStart);
+          const scanStart =
+            isPython && Number.isInteger(decl.bodyStart) && decl.bodyStart >= 0
+              ? decl.bodyStart
+              : Math.min(decl.headStart, decl.nameStart);
           const scanEnd = decl.bodyEnd > 0 ? decl.bodyEnd : decl.headEnd;
           const pattern = new RegExp(`\\b${escapeRegExp(oldName)}\\b`, 'g');
           pattern.lastIndex = scanStart;
@@ -842,9 +1071,11 @@ export function buildPlan(input) {
           while ((match = pattern.exec(text)) !== null && match.index < scanEnd) {
             if (mask[match.index] !== KIND.CODE) continue;
             if (match.index >= decl.nameStart && match.index < decl.nameEnd) continue;
+            if (isPython && keywordLabelAt(text, mask, match.index)) continue;
             const before = text[match.index - 1];
             const before2 = text[match.index - 2];
-            if (before === '.' || before === ':') continue;
+            if (before === '.') continue;
+            if (!isPython && before === ':') continue;
             if (before === '>' && before2 === '-') continue;
             addAtom(match.index, match.index + oldName.length, finalName);
           }
@@ -862,7 +1093,10 @@ export function buildPlan(input) {
         }
         if (targetParam.type !== '') {
           addAtom(targetParam.typeStart, targetParam.typeEnd, newType);
-        } else if (decl.style === 'ts' && targetParam.nameStart >= 0) {
+        } else if (
+          (decl.style === 'ts' || decl.style === 'py') &&
+          targetParam.nameStart >= 0
+        ) {
           addAtom(targetParam.nameEnd, targetParam.nameEnd, `: ${newType}`);
         } else {
           addAtom(targetParam.nameInsertPos, targetParam.nameInsertPos, `${newType} `);
@@ -871,7 +1105,7 @@ export function buildPlan(input) {
       }
     }
     if (unsafe) {
-      if (!conflictReported) fail();
+      if (!conflictReported && !errorReported) fail();
       continue;
     }
 
@@ -909,6 +1143,7 @@ export function buildPlan(input) {
           mask,
           decl.paramListOpen,
           decl.paramListClose,
+          paramChunkOptions(decl),
         );
         if (chunks.length !== paramCount) {
           fail();
@@ -987,22 +1222,74 @@ export function buildPlan(input) {
     }
   }
 
+  const removedParamNames = new Set();
+  for (const id of removedParams) {
+    const param = originalParams[id];
+    if (param && param.name) removedParamNames.add(param.name);
+  }
+  const pyParamRenames = new Map();
+  if (isPython) {
+    for (const param of edited.params) {
+      if (param.id < 0) continue;
+      const original = originalParams[param.id];
+      if (!original) continue;
+      const oldName = original.name;
+      const newName = String(param.name === undefined || param.name === null ? '' : param.name).trim();
+      if (oldName && newName && newName !== oldName) pyParamRenames.set(oldName, newName);
+    }
+  }
+  const pyStyle = model.style === 'py';
+
   for (const site of sites) {
     const id = site.index;
-    if (stats.nameChanged && !excludedCallSites.has(id)) {
-      addAtom(site.nameStart, site.nameEnd, edited.name.trim());
-    }
-    const mapped = mapCallArguments(model, site, permutation, [...removedParams], callArgsForAdditions);
+    const mapped = pyStyle
+      ? mapPyCallArguments(
+          text,
+          mask,
+          model,
+          site,
+          permutation,
+          [...removedParams],
+          callArgsForAdditions,
+        )
+      : mapCallArguments(model, site, permutation, [...removedParams], callArgsForAdditions);
     const line = lineTextAt(text, starts, site.nameStart);
     const before = collapse(text.slice(site.nameStart, site.closeParen + 1));
-    const renamedText = stats.nameChanged
-      ? collapse(`${edited.name}${before.slice(model.name.length)}`)
-      : before;
+
+    // Function-name, keyword-label and argument-list edits are previewed
+    // together. Keyword labels only follow an explicit parameter rename.
+    const nameNode = stats.nameChanged
+      ? { kind: 'atom', start: site.nameStart, end: site.nameEnd, newText: edited.name.trim() }
+      : null;
+    /** @type {any[]} */
+    const labelNodes = [];
+    if (pyStyle) {
+      for (const entry of classifyPyChunks(text, mask, site.chunks)) {
+        if (entry.kind !== 'keyword') continue;
+        if (removedParamNames.has(entry.label)) continue;
+        const renamedLabel = pyParamRenames.get(entry.label);
+        if (renamedLabel) {
+          labelNodes.push({
+            kind: 'atom',
+            start: entry.labelStart,
+            end: entry.labelEnd,
+            newText: renamedLabel,
+          });
+        }
+      }
+    }
+    const renameEffect = stats.nameChanged || labelNodes.length > 0;
+    const basePreviewNodes = [];
+    if (nameNode) basePreviewNodes.push(nameNode);
+    for (const node of labelNodes) basePreviewNodes.push(node);
+    const renamedText =
+      basePreviewNodes.length > 0 ? previewSiteText(text, site, basePreviewNodes) : before;
 
     // Build the rebuilt argument region up-front: whether it can be built
     // also determines if this row is worth showing a checkbox for.
     let region = null;
     let regionReason = null;
+    const callChunks = pyStyle ? pyEffectiveChunks(text, site.chunks) : site.chunks;
     if (mapped.kind === 'reorder' && !listBlocked && applyToCalls) {
       if (site.args.length === 0 && callArgsForAdditions.length > 0) {
         // `f()` gains its first arguments; comments inside the parentheses win.
@@ -1024,17 +1311,17 @@ export function buildPlan(input) {
           end: site.closeParen,
           newText: '',
         };
-      } else if (site.chunks.length !== site.args.length) {
+      } else if (callChunks.length !== site.args.length) {
         // Empty/trailing chunks cannot be addressed by argument index.
         regionReason = 'chunks';
       } else {
-        const totalSources = site.chunks.length + callArgsForAdditions.length;
+        const totalSources = callChunks.length + callArgsForAdditions.length;
         const listResult = makeListRegion(
           text,
           mask,
           site.openParen,
           site.closeParen,
-          site.chunks,
+          callChunks,
           mapped.order,
           {
             partial: mapped.order.length < totalSources,
@@ -1046,7 +1333,7 @@ export function buildPlan(input) {
       }
     }
 
-    const selectable = stats.nameChanged || Boolean(region);
+    const selectable = stats.nameChanged || labelNodes.length > 0 || Boolean(region);
     const row = {
       id,
       line: line.line + 1,
@@ -1068,8 +1355,11 @@ export function buildPlan(input) {
       continue;
     }
 
+    if (nameNode) addAtom(nameNode.start, nameNode.end, nameNode.newText);
+    for (const node of labelNodes) addAtom(node.start, node.end, node.newText);
+
     if (mapped.kind === 'skip') {
-      if (stats.nameChanged) {
+      if (renameEffect) {
         stats.renamedCalls++;
         previews.push({
           ...row,
@@ -1093,7 +1383,7 @@ export function buildPlan(input) {
       continue;
     }
     if (mapped.kind === 'none') {
-      if (stats.nameChanged) {
+      if (renameEffect) {
         stats.renamedCalls++;
         previews.push({
           ...row,
@@ -1117,7 +1407,7 @@ export function buildPlan(input) {
     }
 
     if (listBlocked) {
-      if (stats.nameChanged) {
+      if (renameEffect) {
         stats.renamedCalls++;
         previews.push({
           ...row,
@@ -1142,7 +1432,7 @@ export function buildPlan(input) {
     }
 
     if (!applyToCalls) {
-      if (stats.nameChanged) {
+      if (renameEffect) {
         stats.renamedCalls++;
         previews.push({
           ...row,
@@ -1169,7 +1459,7 @@ export function buildPlan(input) {
     if (!region) {
       const commentUnsafe = regionReason === 'comments' || regionReason === 'comment-ambiguous';
       const detail = commentUnsafe ? listCommentUnsafeDetail : listUnsafeDetail;
-      if (stats.nameChanged) {
+      if (renameEffect) {
         stats.renamedCalls++;
         previews.push({
           ...row,
@@ -1199,7 +1489,7 @@ export function buildPlan(input) {
       ...row,
       status: 'reordered',
       before,
-      after: collapse(`${edited.name}(${renderTree(text, [region]).edits[0].newText})`),
+      after: previewSiteText(text, site, [...basePreviewNodes, region]),
       detail: '',
       code: 'reorder',
     });

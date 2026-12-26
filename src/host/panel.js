@@ -20,6 +20,7 @@ import {
   declarationsHaveSameSignature,
   describeEditable,
   findLinkedDeclarations,
+  isPinnedParam,
   previewSignature,
 } from '../core/plan.js';
 import { listDeclarations } from '../core/signature.js';
@@ -193,6 +194,8 @@ function buildBootState(document, analysis, settings, locale, options = {}) {
       type: param.type,
       mode: param.mode,
       variadic: param.variadic,
+      star: param.star || '',
+      pinned: isPinnedParam(model, param.index),
       optional: param.optional,
       defaultValue: param.defaultValue,
       nameEditable: Boolean(editable.paramNames[param.index]),
